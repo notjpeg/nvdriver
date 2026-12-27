@@ -60,6 +60,42 @@ pub struct Placement {
     /// and, for a loader client, the reservation that follows it.
     pub span_bytes: u32,
 }
+impl Placement {
+    pub(super) fn calculate(
+        cursor: u32,
+        image_bytes: u32,
+        embedded_boot_data: Option<u32>,
+    ) -> Result<Self, Error> {
+        let lsb_offset = align(cursor, 256)?;
+        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
+        let image_end = image_offset
+            .checked_add(image_bytes)
+            .ok_or(Error::Overflow)?;
+        Ok(match embedded_boot_data {
+            None => {
+                let bootloader_data_offset = align(image_end, 256)?;
+                let next_offset = bootloader_data_offset
+                    .checked_add(256)
+                    .ok_or(Error::Overflow)?;
+                Placement {
+                    lsb_offset,
+                    image_offset,
+                    bootloader_data_offset,
+                    next_offset,
+                    span_bytes: next_offset - image_offset,
+                }
+            }
+            Some(offset) => Placement {
+                lsb_offset,
+                image_offset,
+                bootloader_data_offset: image_offset.checked_add(offset).ok_or(Error::Overflow)?,
+                next_offset: image_end,
+                span_bytes: image_bytes,
+            },
+        })
+    }
+}
+
 /// The words of a loader descriptor that043182 and028607 read, named by their
 /// offset in the 0x28c-byte layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,8 +175,7 @@ pub struct Segments {
 impl Segments {
     /// Word 1 is the bootloader code size, words 2 and 3 the offset and size
     /// of its data, word 4 the segment count `n`; `n` pairs follow from word
-    /// 6, then `n` more, then one word. The sums are the original's, wrapping
-    /// as its 32-bit arithmetic does.
+    /// 6, then `n` more, then one word. The totals must fit the 32-bit header fields.
     pub fn parse(record: &[u8]) -> Result<Self, Error> {
         let word = |index: usize| field(record, index * 4);
         let count = word(4)? as usize;
@@ -149,15 +184,21 @@ impl Segments {
             .and_then(|n| n.checked_add(6))
             .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
             .ok_or(Error::Descriptor)?;
+        // Stock divergence SD-143: the original wraps these 32-bit segment totals;
+        // refuse an overflow instead of admitting a wrapped small image size.
         let bootloader_code_size = word(1)?;
         let mut ucode_size = bootloader_code_size;
         let mut data_size = word(3)?;
         for index in 0..count {
-            ucode_size = ucode_size.wrapping_add(word(6 + 2 * index)?);
-            data_size = data_size.wrapping_add(word(2 * count + 6 + 2 * index)?);
+            ucode_size = ucode_size
+                .checked_add(word(6 + 2 * index)?)
+                .ok_or(Error::Overflow)?;
+            data_size = data_size
+                .checked_add(word(2 * count + 6 + 2 * index)?)
+                .ok_or(Error::Overflow)?;
         }
         Ok(Self {
-            ucode_size: ucode_size.wrapping_add(word(last)?),
+            ucode_size: ucode_size.checked_add(word(last)?).ok_or(Error::Overflow)?,
             data_size,
             bootloader_code_size,
             bootloader_data_offset: word(2)?,
@@ -249,35 +290,11 @@ impl<'a> Entry<'a> {
     /// 256-byte bootloader-data area after its image; a segment-table client
     /// keeps the bootloader data inside the image and reserves nothing.
     pub fn place(&mut self, cursor: u32) -> Result<Placement, Error> {
-        let lsb_offset = align(cursor, 256)?;
-        let image_offset = align(lsb_offset.checked_add(240).ok_or(Error::Overflow)?, 4096)?;
-        let image_end = image_offset
-            .checked_add(self.image_bytes)
-            .ok_or(Error::Overflow)?;
-        let placement = match self.format {
-            Format::Loader(_) => {
-                let bootloader_data_offset = align(image_end, 256)?;
-                let next_offset = bootloader_data_offset
-                    .checked_add(256)
-                    .ok_or(Error::Overflow)?;
-                Placement {
-                    lsb_offset,
-                    image_offset,
-                    bootloader_data_offset,
-                    next_offset,
-                    span_bytes: next_offset - image_offset,
-                }
-            }
-            Format::Segments(segments) => Placement {
-                lsb_offset,
-                image_offset,
-                bootloader_data_offset: image_offset
-                    .checked_add(segments.bootloader_data_offset)
-                    .ok_or(Error::Overflow)?,
-                next_offset: image_end,
-                span_bytes: self.image_bytes,
-            },
+        let embedded_boot_data = match self.format {
+            Format::Loader(_) => None,
+            Format::Segments(segments) => Some(segments.bootloader_data_offset),
         };
+        let placement = Placement::calculate(cursor, self.image_bytes, embedded_boot_data)?;
         self.placement = Some(placement);
         Ok(placement)
     }
@@ -501,4 +518,43 @@ pub fn write_boot_descriptor(
         None,
         output,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::{Error, Segments};
+    use std::vec::Vec;
+
+    fn table(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn segment_totals_reject_overflow() {
+        // Count 1: ucode at word 6, data at word 8, trailing word at word 10.
+        let parse = |words: [u32; 11]| Segments::parse(&table(&words));
+        assert_eq!(
+            parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            parse([0, u32::MAX - 1, 0, u32::MAX, 1, 0, 1, 0, 0, 0, 0]),
+            Ok(Segments {
+                ucode_size: u32::MAX,
+                data_size: u32::MAX,
+                bootloader_code_size: u32::MAX - 1,
+                bootloader_data_offset: 0,
+                bootloader_data_size: u32::MAX,
+            })
+        );
+    }
 }
