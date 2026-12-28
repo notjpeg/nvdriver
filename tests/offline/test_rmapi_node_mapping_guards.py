@@ -6,7 +6,6 @@ kernel calls it makes, the way test_rmapi_workqueues.py does.
 
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -18,19 +17,11 @@ _VM_TESTS = str(ROOT / "tests/vm")
 if _VM_TESTS not in sys.path:
     sys.path.insert(0, _VM_TESTS)
 from cc_helper import cc_cmd  # noqa: E402
-SOURCE = ROOT / "kernel-open/nvidia/rmapi_node.c"
+from test_rmapi_dma_o1_sync_and_single_seg import RMAPI_NODE_C, extract_c_function  # noqa: E402
 
 
 def function(name):
-    """The definition of `name` in rmapi_node.c, from its first line to its closing brace."""
-    source = SOURCE.read_text()
-    found = re.search(
-        rf"(?m)^(?:static )?(?:noinline )?[A-Za-z_][\w \*]*?\b{name}\([^;{{]*\)\n\{{[\s\S]*?\n\}}\n",
-        source,
-    )
-    if not found:
-        raise AssertionError(f"{name} not found in {SOURCE}")
-    return found.group()
+    return extract_c_function(RMAPI_NODE_C.read_text(), name, static_only=False)
 
 
 def run_fixture(test, name, *parts):
@@ -128,8 +119,8 @@ int main(void)
 {
     run(-1, -1, PAGES);       /* nobody else: all pooled, as before */
     run(-1, 0, 0);            /* retention off: none pooled */
-    run(PAGES - 1, -1, 0);    /* the first page pushed is shared */
-    run(5, -1, 2);            /* pages 7 and 6 pooled, 5 and below released */
+    run(PAGES - 1, -1, PAGES - 1); /* shared at the start of the reverse walk */
+    run(5, -1, PAGES - 1);         /* shared between eligible pages */
     run(0, -1, PAGES - 1);    /* only the last one pushed is shared */
     return 0;
 }

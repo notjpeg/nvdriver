@@ -3874,7 +3874,7 @@ static void nv_rs_rmapi_free_page_array(struct page **pages, u64 count);
 
 static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int retain_mb)
 {
-    u64 index = 0;
+    u64 index = 0, pooled = 0;
     u64 cap_pages = retain_mb > 0 ? (((u64)(unsigned int)retain_mb << 20) >> PAGE_SHIFT)
                                     : (retain_mb < 0 ? U64_MAX : 0ULL);
 
@@ -3884,13 +3884,19 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
     while (index < count && nv_rs_sysmem_pool_len() < cap_pages) {
         struct page *page = pages[count - 1 - index];
 
-        if (page_ref_count(page) != 1 || !nv_rs_sysmem_pool_push(page))
-            break;
+        if (page_ref_count(page) == 1) {
+            if (!nv_rs_sysmem_pool_push(page))
+                break;
+            pooled++;
+        } else {
+            /* Keep skipped pages adjacent to the unvisited prefix for bulk release. */
+            pages[count - 1 - index + (index - pooled)] = page;
+        }
         index++;
     }
     mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (index < count)
-        nv_rs_rmapi_free_page_array(pages, count - index);
+    if (pooled < count)
+        nv_rs_rmapi_free_page_array(pages, count - pooled);
 }
 
 /*
