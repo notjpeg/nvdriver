@@ -66,7 +66,8 @@ static void mutex_unlock(struct mutex *lock) { CHECK(lock->held); lock->held = 0
 POOL_FIXTURE = r"""
 struct page { int refs; int pooled; int freed; };
 static struct mutex nv_rs_sysmem_pool_lock;
-static u64 pool_len;
+static u64 pool_len, fail_at;
+#define swap(a, b) do { struct page *tmp = (a); (a) = (b); (b) = tmp; } while (0)
 static int page_ref_count(const struct page *page) { return page->refs; }
 static u64 nv_rs_sysmem_pool_len(void) { return pool_len; }
 static bool nv_rs_sysmem_pool_push(void *ptr)
@@ -74,6 +75,8 @@ static bool nv_rs_sysmem_pool_push(void *ptr)
     struct page *page = ptr;
 
     CHECK(nv_rs_sysmem_pool_lock.held);
+    if (pool_len == fail_at)
+        return false;
     page->pooled++;
     pool_len++;
     return true;
@@ -97,7 +100,8 @@ static void run(int shared_index, int retain_mb, u64 expect_pooled)
     u64 pooled = 0;
     int i;
 
-    pool_len = 0;
+    pool_len = retain_mb == 1 ? 255 : 0;
+    fail_at = retain_mb == -1 && expect_pooled == 1 ? 1 : U64_MAX;
     for (i = 0; i < PAGES; i++) {
         store[i] = (struct page){ .refs = 1 };
         pages[i] = &store[i];
@@ -120,6 +124,8 @@ int main(void)
     run(-1, -1, PAGES);       /* nobody else: all pooled, as before */
     run(-1, 0, 0);            /* retention off: none pooled */
     run(PAGES - 1, -1, PAGES - 1); /* shared at the start of the reverse walk */
+    run(PAGES - 1, 1, 1);     /* one slot left under the 1 MiB cap */
+    run(PAGES - 1, -1, 1);    /* second push fails */
     run(5, -1, PAGES - 1);         /* shared between eligible pages */
     run(0, -1, PAGES - 1);    /* only the last one pushed is shared */
     return 0;
@@ -251,6 +257,7 @@ class RmapiNodeMappingGuards(unittest.TestCase):
 
     def test_scatter_video_mapping_is_refused_on_a_pascal_runtime_gpu(self):
         run_fixture(self, "map-video-scatter", COMMON, SCATTER_FIXTURE,
+                    function("nv_rs_rmapi_pascal_runtime"),
                     function("nv_rs_rmapi_os_map_video_scatter"), SCATTER_CHECKS)
 
     def test_pool_never_takes_a_page_with_another_holder(self):

@@ -3889,8 +3889,8 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
                 break;
             pooled++;
         } else {
-            /* Keep skipped pages adjacent to the unvisited prefix for bulk release. */
-            pages[count - 1 - index + (index - pooled)] = page;
+            /* Keep skipped pages at the end of the release prefix, even on early exit. */
+            swap(pages[count - 1 - index], pages[count - 1 - pooled]);
         }
         index++;
     }
@@ -10957,6 +10957,11 @@ u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descript
     return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
+static bool nv_rs_rmapi_pascal_runtime(const struct nv_rs_rmapi_file *context)
+{
+    return nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines();
+}
+
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
  * device-node file and returns BAR1 + offset. Sub-page lengths/offsets (e.g. 0x200-byte
  * Volta USERD) are rounded to enclosing pages for remap_pfn_range while returning the exact
@@ -10984,7 +10989,7 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+    } else if (nv_rs_rmapi_pascal_runtime(context)) {
         /* Do not create an identity-window mapping before or after BAR1 takeover. */
         status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
@@ -11118,7 +11123,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+    if (nv_rs_rmapi_pascal_runtime(context)) {
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
@@ -14561,7 +14566,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+    if (nv_rs_rmapi_pascal_runtime(context)) {
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
