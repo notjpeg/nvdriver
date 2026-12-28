@@ -3887,10 +3887,9 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
         if (page_ref_count(page) == 1) {
             if (!nv_rs_sysmem_pool_push(page))
                 break;
-            pooled++;
-        } else {
-            /* Keep skipped pages at the end of the release prefix, even on early exit. */
+            /* Only successful pushes leave the release prefix, even on early exit. */
             swap(pages[count - 1 - index], pages[count - 1 - pooled]);
+            pooled++;
         }
         index++;
     }
