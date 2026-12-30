@@ -115,6 +115,7 @@ pub mod gp100_acr;
 pub mod gp100_app_clock;
 pub mod gp100_board_ids;
 pub mod gp100_clock_domains;
+pub mod gp100_clock_move;
 pub mod gp100_clock_plan;
 pub mod gp100_clock_tables;
 pub mod gp100_cold_devinit;
