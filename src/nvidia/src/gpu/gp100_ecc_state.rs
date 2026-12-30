@@ -36,21 +36,29 @@
 //!   zero overrides match stock); otherwise the unit state is unknown (`None`) rather than
 //!   guessed, while the independent `0xc0e10108` mask still answers from `0x9a050c` bit 4 and
 //!   the hardwired `FB+0x1332`. The supported bytes `0x28c`/`0x2a0`/`0x2a2` remain unknown;
-//!   the `0x2080012f` reply uses the observed `0x0001_0101` word for enabled GP100 records.
+//!   the `0x2080012f` reply uses the observed `0x0001_0101` word for enabled GP100 records, and
+//!   only the recorded Tesla P100 PCIe 16 GB (`10de:15f8`) falls back to the observed five
+//!   records when the decode is unknown but ECC is on and the VBIOS gate is open.
 //! - Child object field `0x318` semantics are unknown.
 //! - The formulas are static; the runtime values on a P100 were not captured in this slice and
 //!   no live BAR0 access happens here.
+//! - [`read_gp100_ecc_activation`] retries each failed or PRI-fault read once, like
+//!   `refresh_ecc_enabled_with`, and can reuse an already-read valid `0x9a050c` word.
 //!
 //! `0x2080b402` on GP100 (`_nv057610rm`): units 0, 5 and 6 go to `_nv031951rm` and are
 //! GPC/TPC-bounded (`_nv033002rm` gives the TPC count of a GPC). Units 8 and 9 go to
 //! `_nv044862rm`, which gates unit 8 on the unit 1 record (`FB+0x1820`) and unit 9 on the unit 0
-//! record (`FB+0x17f8`), answering `NV_ERR_NOT_SUPPORTED` when the record is disabled. All other
-//! units that reach `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`.
+//! record (`FB+0x17f8`), answering `NV_ERR_NOT_SUPPORTED` when the record is disabled. Unit 8
+//! bounds its LTC location to an active partition and its sublocation to one of the two LTC
+//! slices; unit 9's FB-method bounds are not modelled. All other units that reach
+//! `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`. nvdriver has no GP100 SRAM count source, so
+//! `0x2080b402` replies for units 0/5/6 keep `flags = 0`; unit 8 fills the live per-partition/
+//! slice LTC counts when the live sample is valid and unit 9 fills the live FBPA DRAM counts.
 //!
 //! Follow-ups for `0x2080b402` outside this slice:
-//! - Unit 8/9 also check FB-method location/sublocation bounds (`FB+0xb10`, `0xb28`, `0xb30`,
-//!   `FB+0x1348`) and read records (`FB+0x18b8`, `FB+0x18c0`); those need a wider FB
-//!   topology/record model, so an enabled unit 8/9 answers `OK` here.
+//! - Unit 9 also checks FB-method location/sublocation bounds (`FB+0xb10`, `0xb28`, `0xb30`,
+//!   `FB+0x1348`) and reads records (`FB+0x18c0`); those need a wider FB topology/record model,
+//!   so an enabled unit 9 answers `OK` here.
 //! - Unit 6 checks its request word `+0xc` against FB method `0x9e8`; only its GPC/TPC bounds
 //!   are checked here.
 //! - Units `0x19`/`0x1a` and the Nvlink dispatch for `0x20..0x23` are not modelled.
@@ -149,21 +157,43 @@ pub fn gp100_zero_overrides_exact(fecs: u32) -> bool {
     bit(3) && bit(7) && bit(11) && flag_8cba && flag_8cbb
 }
 
-/// Reads `0x409658`, `0x9a0470` and `0x9a050c` for GP100 runtime activation.
+/// Reads `0x409658`, `0x9a0470` and `0x9a050c` for GP100 runtime activation, retrying each
+/// failed or PRI-fault read once (matching `refresh_ecc_enabled_with`).
 ///
-/// Returns `None` on a failed read, all-ones (`0xffff_ffff`) or a PRI fault word in any of the
-/// three words, matching the fail-closed policy: stock would decode arbitrary bits. `decoded` is
+/// Returns `None` when a word still fails, is all-ones (`0xffff_ffff`) or a PRI fault word after
+/// its retry, matching the fail-closed policy: stock would decode arbitrary bits. `decoded` is
 /// `Some` only when [`gp100_zero_overrides_exact`] holds; otherwise the unit state is unknown
 /// (`None`) rather than guessed from the unavailable GPU config bytes. `enabled_mask` is the
 /// stock `0xc0e10108` answer from `0x9a050c` bit 4 (physical only) and the hardwired `FB+0x1332`.
 pub fn read_gp100_ecc_activation(
-    mut rd32: impl FnMut(u64) -> Option<u32>,
+    rd32: impl FnMut(u64) -> Option<u32>,
     virtual_gpu: bool,
 ) -> Option<Gp100EccState> {
-    let mut read = |addr: u64| rd32(addr).filter(|&word| !is_pri_fault_word(word));
+    read_gp100_ecc_activation_with_control(rd32, virtual_gpu, None)
+}
+
+/// As [`read_gp100_ecc_activation`], reusing `control` as the valid `0x9a050c` word when the
+/// caller already read it for `ecc_enabled` (the legacy activation path reads that register
+/// first). A missing or faulted `control` falls back to the same two-try read.
+pub fn read_gp100_ecc_activation_with_control(
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+    virtual_gpu: bool,
+    control: Option<u32>,
+) -> Option<Gp100EccState> {
+    let mut read = |addr: u64| -> Option<u32> {
+        for _ in 0..2 {
+            if let Some(word) = rd32(addr).filter(|&word| !is_pri_fault_word(word)) {
+                return Some(word);
+            }
+        }
+        None
+    };
     let fecs = read(FECS_ECC_READOUT)?;
     let reg_9a0470 = read(FBPA_ECC_STATE)?;
-    let reg_9a050c = read(FBPA_ECC_CONTROL)?;
+    let reg_9a050c = match control {
+        Some(word) if !is_pri_fault_word(word) => word,
+        _ => read(FBPA_ECC_CONTROL)?,
+    };
     let decoded = gp100_ecc_decode(
         fecs,
         reg_9a0470,
@@ -274,12 +304,15 @@ pub fn read_gp100_ecc_state_with_overrides(
 /// GP100 `0x2080b402` place rule for the units `_nv031951rm` and `_nv044862rm` handle.
 ///
 /// `decoded` supplies the unit 0/1 record enables that gate units 9/8. `gr` is the active
-/// GPC/TPC floorsweeping; without it no graphics place exists. Returns `OK` when the place
-/// exists, `NOT_SUPPORTED` (`0x56`) for a disabled unit 8 or 9, and `INVALID_ARGUMENT` (`0x1f`)
-/// for an unsupported unit or an out-of-range graphics location/sublocation.
+/// GPC/TPC floorsweeping; without it no graphics place exists. `partitions` is the active FBPA
+/// partition mask: unit 8's location is an active partition (LTC) and its sublocation one of
+/// the two LTC slices. Returns `OK` when the place exists, `NOT_SUPPORTED` (`0x56`) for a
+/// disabled unit 8 or 9, and `INVALID_ARGUMENT` (`0x1f`) for an unsupported unit or an
+/// out-of-range location/sublocation.
 pub fn gp100_ecc_place(
     decoded: &Gp100EccDecoded,
     gr: Option<&GrFloorsweeping>,
+    partitions: u32,
     unit: u32,
     loc: u32,
     subloc: u32,
@@ -296,9 +329,9 @@ pub fn gp100_ecc_place(
             if !decoded.unit1_enabled {
                 return status::NOT_SUPPORTED;
             }
-            // Follow-up: `_nv044862rm` also checks FB method 0xb10/0xb28 bounds and reads
-            // `FB+0x18b8` records; not modelled here.
-            true
+            // `_nv044862rm` LTC bounds: an active partition and one of its two slices.
+            crate::gpu::gr_init::nth_set_bit(partitions, loc).is_some()
+                && (subloc as usize) < crate::gpu::gp100_ltc_ecc::LTC_MAX_SLICES
         }
         9 => {
             if !decoded.unit0_enabled {
@@ -560,32 +593,32 @@ mod tests {
         let d = gp100_ecc_decode(0, 0, 0, false, false, overrides());
         for unit in [0, 5, 6] {
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 6),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 0, 6),
                 status::OK,
                 "unit {unit} valid place"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 7),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 0, 7),
                 status::INVALID_ARGUMENT,
                 "unit {unit} subloc past TPC count"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 4, 5),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 4, 5),
                 status::OK,
                 "unit {unit} GPC with 6 TPCs"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 4, 6),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 4, 6),
                 status::INVALID_ARGUMENT,
                 "unit {unit} subloc past that GPC's TPC count"
             );
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 6, 0),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 6, 0),
                 status::INVALID_ARGUMENT,
                 "unit {unit} inactive GPC"
             );
             assert_eq!(
-                gp100_ecc_place(&d, None, unit, 0, 0),
+                gp100_ecc_place(&d, None, 0xffff, unit, 0, 0),
                 status::INVALID_ARGUMENT,
                 "unit {unit} without topology"
             );
@@ -601,7 +634,7 @@ mod tests {
         let d = gp100_ecc_decode(0, 0, 0, false, false, overrides());
         for unit in [1, 2, 3, 4, 7, 0xa, 0xb] {
             assert_eq!(
-                gp100_ecc_place(&d, Some(&gr), unit, 0, 0),
+                gp100_ecc_place(&d, Some(&gr), 0xffff, unit, 0, 0),
                 status::INVALID_ARGUMENT,
                 "unit {unit}"
             );
@@ -616,19 +649,39 @@ mod tests {
         };
         let disabled = gp100_ecc_decode(0, 0, 0, false, false, overrides());
         assert_eq!(
-            gp100_ecc_place(&disabled, Some(&gr), 8, 0, 0),
+            gp100_ecc_place(&disabled, Some(&gr), 0xffff, 8, 0, 0),
             status::NOT_SUPPORTED
         );
         assert_eq!(
-            gp100_ecc_place(&disabled, Some(&gr), 9, 0, 0),
+            gp100_ecc_place(&disabled, Some(&gr), 0xffff, 9, 0, 0),
             status::NOT_SUPPORTED
         );
 
         // fecs 0x98000 with 0x9a0470 bit 0 enables units 0 and 1.
         let enabled = gp100_ecc_decode(0x0009_8000, 1, 0, false, false, overrides());
         assert!(enabled.unit0_enabled && enabled.unit1_enabled);
-        assert_eq!(gp100_ecc_place(&enabled, Some(&gr), 8, 0, 0), status::OK);
-        assert_eq!(gp100_ecc_place(&enabled, Some(&gr), 9, 0, 0), status::OK);
+        assert_eq!(
+            gp100_ecc_place(&enabled, Some(&gr), 0xffff, 8, 0, 0),
+            status::OK
+        );
+        assert_eq!(
+            gp100_ecc_place(&enabled, Some(&gr), 0xffff, 8, 15, 1),
+            status::OK
+        );
+        // Unit 8 bounds: location must be an active partition, sublocation one of two slices.
+        assert_eq!(
+            gp100_ecc_place(&enabled, Some(&gr), 0x0fff, 8, 12, 0),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            gp100_ecc_place(&enabled, Some(&gr), 0xffff, 8, 0, 2),
+            status::INVALID_ARGUMENT
+        );
+        // Unit 9's FB-method bounds are not modelled: record gating only.
+        assert_eq!(
+            gp100_ecc_place(&enabled, Some(&gr), 0xffff, 9, 0, 0),
+            status::OK
+        );
     }
 
     #[test]
@@ -700,6 +753,99 @@ mod tests {
             assert!(state.decoded.is_none(), "fecs {fecs:#x}");
             assert_eq!(state.enabled_mask, 3, "fecs {fecs:#x}");
         }
+    }
+
+    #[test]
+    fn activation_reader_retries_transient_failed_and_pri_reads_once() {
+        let valid = |addr: u64| match addr {
+            FECS_ECC_READOUT => Some((1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000),
+            FBPA_ECC_STATE => Some(1),
+            FBPA_ECC_CONTROL => Some(0x10),
+            _ => Some(0),
+        };
+        for fault in [None, Some(u32::MAX), Some(0xbadf_5040)] {
+            for target in [FECS_ECC_READOUT, FBPA_ECC_STATE, FBPA_ECC_CONTROL] {
+                let mut first = true;
+                let state = read_gp100_ecc_activation(
+                    |addr| {
+                        if addr == target && first {
+                            first = false;
+                            fault
+                        } else {
+                            valid(addr)
+                        }
+                    },
+                    false,
+                )
+                .expect("second read decodes");
+                assert!(state.decoded.is_some(), "{target:#x} {fault:x?}");
+                assert_eq!(state.enabled_mask, 3, "{target:#x} {fault:x?}");
+            }
+        }
+        // A word that stays bad through both tries still fails closed.
+        for fault in [None, Some(u32::MAX), Some(0xbad0_0000)] {
+            for target in [FECS_ECC_READOUT, FBPA_ECC_STATE, FBPA_ECC_CONTROL] {
+                let mut reads = vec::Vec::new();
+                let state = read_gp100_ecc_activation(
+                    |addr| {
+                        reads.push(addr);
+                        if addr == target {
+                            fault
+                        } else {
+                            valid(addr)
+                        }
+                    },
+                    false,
+                );
+                assert!(state.is_none(), "{target:#x} {fault:x?}");
+                assert_eq!(
+                    reads.iter().filter(|&&addr| addr == target).count(),
+                    2,
+                    "{target:#x} {fault:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activation_reader_reuses_pre_read_0x9a050c_word() {
+        let mut reads = vec::Vec::new();
+        let state = read_gp100_ecc_activation_with_control(
+            |addr| {
+                reads.push(addr);
+                Some(match addr {
+                    FECS_ECC_READOUT => (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000,
+                    FBPA_ECC_STATE => 1,
+                    _ => panic!("0x9a050c must be reused, not read"),
+                })
+            },
+            false,
+            Some(0x10),
+        )
+        .expect("valid words decode");
+        assert_eq!(reads, vec![FECS_ECC_READOUT, FBPA_ECC_STATE]);
+        assert_eq!(state.enabled_mask, 3);
+        // A faulted pre-read word is not reused.
+        let mut reads = vec::Vec::new();
+        let state = read_gp100_ecc_activation_with_control(
+            |addr| {
+                reads.push(addr);
+                Some(match addr {
+                    FECS_ECC_READOUT => (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000,
+                    FBPA_ECC_STATE => 1,
+                    FBPA_ECC_CONTROL => 0x10,
+                    _ => 0,
+                })
+            },
+            false,
+            Some(0xbadf_5040),
+        )
+        .expect("valid words decode");
+        assert_eq!(
+            reads,
+            vec![FECS_ECC_READOUT, FBPA_ECC_STATE, FBPA_ECC_CONTROL]
+        );
+        assert_eq!(state.enabled_mask, 3);
     }
 
     #[test]
