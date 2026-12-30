@@ -1866,8 +1866,9 @@ fn pwr_policy_checks_channel_and_tgp_selector_against_the_emitted_sets() {
 
 #[test]
 fn pwr_device_refuses_channel_classes_other_than_empty_physical_and_summation() {
-    // Only class nibble 0 is an empty row; channel classes 0x03 and 0x11 are refused.
-    for ty in [0x03u8, 0x11] {
+    // Only type 0 is an empty row; channel types 0x03, 0x10 and 0x11 are refused.
+    // 0x10 has nonzero mode bits with a zero class nibble and must not be dropped.
+    for ty in [0x03u8, 0x10, 0x11] {
         let mut bad = Image::new();
         bad.rom[TOPOLOGY + 6 + 22 * 7] = ty;
         assert_none(&bad, 7);
