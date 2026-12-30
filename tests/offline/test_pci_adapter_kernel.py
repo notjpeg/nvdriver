@@ -1244,6 +1244,76 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_signed_gr_gate(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    assert(!nv_rs_pci_signed_gr_active(p));
+    assert(!nv_rs_pci_signed_gr_busy(p));
+    assert(!nv_rs_pci_signed_gr_live(p));
+    assert(nv_rs_pci_signed_gr_step(p) == 0);
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    assert(nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_busy(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    assert(nv_rs_pci_signed_gr_step(p) == 0);
+    nv_rs_pci_cancel_signed_gr(p);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_signed_gr_end(p);
+    /* The firmware phase ended, but the handoff to runtime readiness is still
+     * open: quiesce keeps waiting and a new start stays refused. */
+    assert(!nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_busy(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == -ESHUTDOWN);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_clear_signed_gr_cancel(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    nv_rs_pci_signed_gr_handoff_done(p, false);
+    assert(!nv_rs_pci_signed_gr_busy(p));
+    assert(!nv_rs_pci_signed_gr_live(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    assert(nv_rs_pci_signed_gr_busy(p));
+    nv_rs_pci_signed_gr_end(p);
+    assert(!nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_busy(p));
+    /* A ready signed start leaves a live session that refuses another start
+     * until the runtime worker retires it. */
+    nv_rs_pci_signed_gr_handoff_done(p, true);
+    assert(!nv_rs_pci_signed_gr_busy(p));
+    assert(nv_rs_pci_signed_gr_live(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    nv_rs_pci_signed_gr_session_done(p);
+    assert(!nv_rs_pci_signed_gr_live(p));
+    /* Calling handoff_done without an open handoff leaves the state alone. */
+    nv_rs_pci_signed_gr_handoff_done(p, true);
+    assert(!nv_rs_pci_signed_gr_live(p));
+    /* The nonblocking publication refuses a new start and every later firmware
+     * step without taking p->access, and the nonblocking clear re-admits steps. */
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    nv_rs_pci_publish_signed_gr_cancel(p);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    assert(nv_rs_pci_signed_gr_step(p) == 0);
+    nv_rs_pci_publish_signed_gr_cancel(p);
+    nv_rs_pci_signed_gr_end(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == -ESHUTDOWN);
+    nv_rs_pci_publish_signed_gr_clear_cancel(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    nv_rs_pci_signed_gr_handoff_done(p, false);
+    assert(!nv_rs_pci_signed_gr_busy(p));
+    pdev.disconnected = true;
+    assert(nv_rs_pci_signed_gr_begin(p) == -ENODEV);
+    assert(nv_rs_pci_signed_gr_step(p) == -ENODEV);
+    pdev.disconnected = false;
+    nv_rs_pci_put(p);
+    assert(mock_active_mutex_locks == 0);
+}
+
 static void test_retention_and_aer_recovery_hooks(void)
 {
     reset_mock();
@@ -1296,6 +1366,8 @@ int main(void)
     test_bar_mmio_and_config_access();
     assert(mock_active_mutex_locks == 0);
     test_retention_and_aer_recovery_hooks();
+    assert(mock_active_mutex_locks == 0);
+    test_signed_gr_gate();
     assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;
