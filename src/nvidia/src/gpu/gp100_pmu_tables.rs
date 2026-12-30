@@ -43,7 +43,9 @@ use super::gp100_perf_tables::{
     THERM_CHANNEL_DEVICE, THERM_DEVICE_GPU, THERM_DEVICE_INVALID, VAR_PRODUCT, VAR_SENSED_FUSE,
     VAR_SENSED_TEMP, VAR_VOLTAGE,
 };
-use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset, pwr_poll_mask};
+use super::gv100_pmu_tables::{
+    contiguous_count, i2c_transaction_config, pmu_rom_offset, pwr_poll_mask,
+};
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbI2cEntry};
 use crate::le;
@@ -398,8 +400,8 @@ struct Ccb<'a> {
 
 impl Ccb<'_> {
     /// The PMGR I2C port and transaction config of an external-device row's bus
-    /// selector (byte 2 bit 4). The config follows the CCB 4.1 speed with the
-    /// same ranges as the GV100 serializer (`gv100_pmu_tables::i2c_pmu_port`).
+    /// selector (byte 2 bit 4). The config follows the CCB 4.1 speed through the
+    /// GV100 serializer's helper (`gv100_pmu_tables::i2c_transaction_config`).
     fn port_config(&self, row: &[u8]) -> Option<(u8, u32)> {
         let bus = (row.get(2)? >> 4) & 1;
         let selector = if bus == 0 {
@@ -416,13 +418,7 @@ impl Ccb<'_> {
         let entry = self.body.get(start..start + self.entry_len)?;
         let entry = DcbI2cEntry::decode_v41(le::get::u32(entry, 0)?);
         let port = entry.pmgr_i2c_port()?;
-        let config = match entry.bus_speed_khz(true, true) {
-            0..=199 => 0x628,
-            200..=299 => 0x828,
-            300..=399 => 0xa28,
-            _ => 0xc28,
-        };
-        Some((port, config))
+        Some((port, i2c_transaction_config(entry.bus_speed_khz(true, true))))
     }
 }
 
