@@ -831,6 +831,20 @@ pub trait Engine {
     /// Pre-GSP chips stay on this no-op, and their alloc path still zeroes synchronously.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// True when `register_semsurf_notify(gpu, notify_index)` can route `notify_index` on `gpu`
+    /// without arming hardware interrupts yet.
+    fn supports_semsurf_notify(&self, _gpu: u32, _notify_index: u32) -> bool {
+        false
+    }
+
+    /// Called when the first surface binding references this GPU and notification index.
+    fn register_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Called when the last surface binding for this GPU and notification index is removed.
+    fn unregister_semsurf_notify(&mut self, _gpu: u32, _notify_index: u32) {}
+
     /// True when frees of `gpu` must be marked SCRUBBING instead of zeroed at the next alloc.
     fn video_scrub_active(&mut self, _gpu: u32) -> bool {
         false
@@ -2316,6 +2330,11 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    /// Whether the channel has an object whose engine is `ENGINE_GR0`. Compute objects count, so
+    /// a channel of the graphics copy engine may also contain one. False when the channel has no
+    /// `ENGINE_GR0` object, including when it has no engine objects or its last graphics object
+    /// has been freed.
+    pub has_graphics_object: bool,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -7255,6 +7274,11 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            has_graphics_object: self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel.handle
+                    && object.engine == ENGINE_GR0
+            }),
         })
     }
 }
