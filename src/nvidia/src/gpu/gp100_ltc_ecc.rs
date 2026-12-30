@@ -412,15 +412,15 @@ fn update_ltc_counter(
             // status event bit is still owed as a delayed acknowledgement.
             count = count.saturating_add(1);
             *pending_ack = !event;
-        } else if event {
-            if *pending_ack {
-                // The status bit arrived after the sentinel was already counted: this is the
-                // delayed acknowledgement of that event, not a second event.
-                *pending_ack = false;
-            } else {
-                // A new status bit while the count stays at 0xff is a genuine second event.
+        } else {
+            // A status bit while the count stays at 0xff is a genuine second event, unless it is
+            // the delayed acknowledgement of the sentinel counted on the previous sample. That
+            // acknowledgement must show on the very next sample, so the owed state ends here
+            // either way.
+            if event && !*pending_ack {
                 count = count.saturating_add(1);
             }
+            *pending_ack = false;
         }
         *base = LTC_COUNTER_SENTINEL;
     } else if raw >= *base {
@@ -736,6 +736,31 @@ mod tests {
         assert_eq!(acc.dbe_pending_ack_mask & 1, 0);
         acc.update_from_snapshot(&snap, 0x3);
         assert_eq!(acc.dbe[0][0], 3);
+    }
+
+    #[test]
+    fn accumulator_expires_owed_sentinel_ack_that_never_arrives() {
+        let mut acc = Gp100LtcEccAccumulator::new();
+        let mut snap = Gp100LtcEccSnapshot::zero();
+        snap.valid = true;
+        snap.valid_slice_mask = 0x3;
+        acc.update_from_snapshot(&snap, 0x3);
+
+        // Sentinel sampled without its status bit: counted once, acknowledgement owed.
+        snap.sbe[0][0] = LTC_COUNTER_SENTINEL;
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!(acc.sbe[0][0], 1);
+        assert_ne!(acc.sbe_pending_ack_mask & 1, 0);
+
+        // The next sample has no status bit, so the owed acknowledgement is dropped.
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!(acc.sbe[0][0], 1);
+        assert_eq!(acc.sbe_pending_ack_mask & 1, 0);
+
+        // A genuine event bit with the count still at 0xff counts a second event.
+        snap.sbe_event_mask = 0x1;
+        acc.update_from_snapshot(&snap, 0x3);
+        assert_eq!(acc.sbe[0][0], 2);
     }
 
     #[test]
