@@ -3121,6 +3121,34 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
 }
 
+/// Polls the GP100 FBPA ECC fault-address registers and publishes the sample into the
+/// persistent per-GPU fault FIFO state. Kept out of line so the small sample stays in this
+/// frame instead of widening `poll_and_publish_legacy_fbpa_ecc`'s snapshot frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn poll_and_publish_gp100_fbpa_faults(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    partition_mask: u16,
+) {
+    let mut sample = nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultSample::zero();
+    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        // SAFETY: `pci` is an active registered PCI token for this runtime; an all-invalid
+        // sample fails closed while preserving previously recorded FIFO entries.
+        unsafe { crate::rmapi_node::update_live_fbpa_faults(pci, &sample) };
+        return;
+    };
+    nv_rs_core::gpu::gp100_fbpa_ecc::poll_gp100_fbpa_ecc_faults_into(
+        &mut regs,
+        partition_mask,
+        &mut sample,
+    );
+    drop(regs);
+    // SAFETY: `pci` is an active registered PCI token for this runtime.
+    unsafe { crate::rmapi_node::update_live_fbpa_faults(pci, &sample) };
+}
+
 #[inline(never)]
 #[cfg(any(not(nv_rs_edu_guest), test))]
 fn probe_gp104_fb_for_startup<F>(
@@ -3758,7 +3786,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
-            let gp100_ltc_poll = profile.id == ChipId::Gp100;
+            let gp100_ecc_poll = profile.id == ChipId::Gp100;
             #[cfg(not(nv_rs_edu_guest))]
             let mut gp102_events_started = false;
             if park_err.is_none() {
@@ -3797,7 +3825,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     init_power_mw,
                 );
                 if pascal_ecc_mask != 0 {
-                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask, gp100_ltc_poll);
+                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask, gp100_ecc_poll);
+                    if gp100_ecc_poll {
+                        // SAFETY: `lease` and `pci` are the active runtime pair.
+                        poll_and_publish_gp100_fbpa_faults(lease, pci, pascal_ecc_mask);
+                    }
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(what) = profile.id.no_compute_log() {
@@ -3928,8 +3960,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         lease,
                                         pci,
                                         pascal_ecc_mask,
-                                        gp100_ltc_poll,
+                                        gp100_ecc_poll,
                                     );
+                                    if gp100_ecc_poll {
+                                        // SAFETY: `lease` and `pci` are the active runtime pair.
+                                        poll_and_publish_gp100_fbpa_faults(
+                                            lease,
+                                            pci,
+                                            pascal_ecc_mask,
+                                        );
+                                    }
                                 }
                                 #[cfg(not(nv_rs_edu_guest))]
                                 if gp102_events_started {

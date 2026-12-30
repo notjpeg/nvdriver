@@ -21,8 +21,8 @@
 //! counted sentinel: a delayed event bit acknowledges the same event instead of adding a second
 //! one, while a later event bit with the count still at `0xff` counts a genuine second event. A
 //! status event bit that arrives without a count change does not invent a count; counts come from
-//! the `+0x51c` fields. Fault-address FIFOs and the latest-address ring remain unwired and fail
-//! closed in `nvml_ctrl.rs` (SD-148).
+//! the `+0x51c` fields. FBPA SBE/DBE fault-address FIFOs and the latest-address ring are
+//! wired in `gp100_fbpa_ecc.rs` (SD-148).
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;

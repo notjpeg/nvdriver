@@ -80,6 +80,9 @@ pub struct GpuTable {
     /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
     /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
     pbl_entries: [PblEntries; MAX_GPUS],
+    /// Optional live GP100 FBPA fault-state provider, kept out of `GpuFacts`/`GpuTable`
+    /// payloads so the large persistent FIFOs never grow the stack-copied node state.
+    fbpa_fault_provider: Option<&'static dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider>,
     /// Per-GPU clock changes since the last activation (`0x20809040`).
     clock_logs: [ClockLog; MAX_GPUS],
     /// Per-GPU board power readings since the last activation (0x2080a60b).
@@ -119,6 +122,7 @@ impl GpuTable {
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
             pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
+            fbpa_fault_provider: None,
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
             init_status: [None; MAX_GPUS],
@@ -507,6 +511,19 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
+    }
+    /// Installs the live GP100 FBPA fault-state provider (`None` keeps the base fail-closed path).
+    pub fn set_fbpa_fault_provider(
+        &mut self,
+        provider: Option<&'static dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider>,
+    ) {
+        self.fbpa_fault_provider = provider;
+    }
+    /// The installed live GP100 FBPA fault-state provider, if any.
+    pub fn fbpa_fault_provider(
+        &self,
+    ) -> Option<&'static dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider> {
+        self.fbpa_fault_provider
     }
     /// Records the InfoROM `PBL` retired-page entries that are now in force for `gpu_id`, or why
     /// there are none; this replaces what was recorded. The entries are copied field by field so
