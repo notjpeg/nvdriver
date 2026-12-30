@@ -6,7 +6,9 @@
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
 //! [`REQUESTS`]. The default start sends no further request and shuts the transport down. A caller
 //! that needs read-only requests afterwards uses [`request_graphics_keeping_transport`] and
-//! [`PmuIo`], and shuts the transport down before [`stop`](super::stop). It writes no clock,
+//! [`PmuIo`], and shuts the transport down before [`stop`](super::stop); a runtime GR reset sends
+//! only the two bootstrap requests again over that transport ([`rebootstrap_graphics`]). It writes
+//! no clock,
 //! voltage, power or fan register (stock divergence SD-262). The firmware could change the voltage
 //! by itself, so every step compares it first.
 use super::{
@@ -62,6 +64,13 @@ enum Request {
 }
 const REQUESTS: [Request; 3] = [
     Request::Region,
+    Request::Bootstrap(FALCON_FECS),
+    Request::Bootstrap(FALCON_GPCCS),
+];
+
+/// The requests of a runtime GR reset: FECS and GPCCS are loaded again out of the still protected
+/// region, without asking for the region again.
+const REBOOTSTRAP_REQUESTS: [Request; 2] = [
     Request::Bootstrap(FALCON_FECS),
     Request::Bootstrap(FALCON_GPCCS),
 ];
@@ -349,6 +358,73 @@ pub fn request_graphics_keeping_transport<H: Host>(
         transport.shut_down();
     }
     result
+}
+
+/// Sends only [`REBOOTSTRAP_REQUESTS`] over the retained transport of the running PMU firmware:
+/// no region request, no reset of the PMU and no shutdown of the transport. Each request is
+/// preceded and followed by a comparison of the voltage words. A failure returns the error and,
+/// when a voltage comparison stopped the PMU, its outcome; the caller marks the session and
+/// shuts the transport down at teardown.
+#[inline(never)]
+pub(super) fn rebootstrap_graphics<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+) -> Result<(), (Error, Option<Result<(), Error>>)> {
+    let mut result = Ok(());
+    for request in REBOOTSTRAP_REQUESTS {
+        result = check_transport(transport)
+            .map_err(|error| (error, None))
+            .and_then(|()| {
+                voltage::compare(host, before).map_err(|(error, stopped)| (error, Some(stopped)))
+            })
+            .and_then(|()| send_runtime(host, surface, before, transport, request));
+        if result.is_err() {
+            break;
+        }
+    }
+    note_queue(host, transport);
+    if result.is_ok() {
+        result = graphics_sctl(host).map_err(|error| (error, None));
+    }
+    result
+}
+
+/// One bootstrap request of a runtime GR reset over a retained transport. Unlike [`send`], the
+/// reply must be full and clean, the transport ready and neither irregular nor refused messages
+/// seen, as for a post-start request; the request is preceded and followed by a voltage check.
+#[inline(never)]
+fn send_runtime<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+    request: Request,
+) -> Result<(), (Error, Option<Result<(), Error>>)> {
+    let (code, mut bytes) = match request {
+        Request::Region => (note::REGION_REQUEST, region_request(1, 0)),
+        Request::Bootstrap(falcon) => (note::BOOTSTRAP_REQUEST, bootstrap_request(falcon, true)),
+    };
+    let mut queues = PmuIo::new(host, surface, before);
+    let outcome = transport.execute_outcome(&mut queues, &mut bytes);
+    let stopped = queues.voltage_stop();
+    let answered = queues.finish(code, outcome.status);
+    host.note(note::REPLY_COPY, outcome.reply_copy as u32);
+    if let Err(error) = answered {
+        return Err((error, stopped));
+    }
+    let clean = outcome.published
+        && outcome.has_clean_caller_reply()
+        && transport.is_ready()
+        && !transport.has_failed()
+        && !transport.is_falcon_halted()
+        && transport.irregular_messages == 0
+        && transport.rejected_messages == 0;
+    if !clean {
+        return Err((Error::PmuFirmware, None));
+    }
+    voltage::compare(host, before).map_err(|(error, stopped)| (error, Some(stopped)))
 }
 
 /// What the queue has seen: messages with a number or checksum out of order, refused ones, and the

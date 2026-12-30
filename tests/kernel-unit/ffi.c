@@ -2721,8 +2721,28 @@ void *nv_rs_pci_pdev(void *) { abort(); }
 int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
 u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
 void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
+static bool fixture_runtime_gr_reset_complete_on = false;
+static int fixture_runtime_gr_reset_complete_rc = 0;
+static u32 fixture_runtime_gr_reset_complete_calls = 0;
+void fixture_runtime_gr_reset_complete_mock(bool on)
+{
+    fixture_runtime_gr_reset_complete_on = on;
+    fixture_runtime_gr_reset_complete_rc = 0;
+    fixture_runtime_gr_reset_complete_calls = 0;
+}
+void fixture_runtime_gr_reset_complete_last(int *rc, u32 *calls)
+{
+    *rc = fixture_runtime_gr_reset_complete_rc;
+    *calls = fixture_runtime_gr_reset_complete_calls;
+}
 int nv_rs_runtime_park_wait(void *) { abort(); }
-void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
+void nv_rs_runtime_gr_reset_complete(void *, int rc)
+{
+    if (!fixture_runtime_gr_reset_complete_on)
+        abort();
+    fixture_runtime_gr_reset_complete_rc = rc;
+    fixture_runtime_gr_reset_complete_calls++;
+}
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }

@@ -582,7 +582,12 @@ impl RegisterIo for Card {
             PMC_ENABLE if self.graphics_stays_on => value | self.get(PMC_ENABLE) & GRAPHICS,
             _ => value,
         };
+        let old = self.get(register);
         self.set(register, value);
+        if register == 0x40_0100 {
+            // NV_PGRAPH_INTR is write-1-to-clear.
+            self.set(register, old & !value);
+        }
         let due = |after: &mut (_, _)| after.0 == (register, value);
         if let Some((_, bad)) = self.bad_after.take_if(due) {
             self.bad_reads = Some(bad);

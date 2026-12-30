@@ -759,6 +759,40 @@ impl SignedGr {
         outcome
     }
 
+    /// Resets GR and re-bootstraps FECS and GPCCS over the still running PMU firmware, then
+    /// re-asserts the GP100 events and flushes the bus. `host` holds the locked registers and
+    /// `pci` is the adapter token for the event entry. Returns `0` or a negative errno. The
+    /// transport is kept for teardown on every path; only a firmware or voltage failure marks
+    /// the session unusable.
+    #[inline(never)]
+    pub(super) fn reset_gr<H: Host>(&mut self, host: &mut H, pci: *mut c_void) -> i32 {
+        if !pci.is_null() {
+            // SAFETY: the caller passes the token of the live adapter it holds.
+            match unsafe { nv_rs_gp100_check_stopped(pci) } {
+                0 => {}
+                error => return error,
+            }
+        }
+        let Self {
+            sizes,
+            firmware,
+            pmu,
+            ..
+        } = self;
+        let state = pmu.get();
+        match secure_boot::reset_graphics(
+            host,
+            &mut state.session,
+            firmware.sw_nonctx(),
+            *sizes,
+            &mut state.transport,
+            || crate::gp100_events::rearm_after_gr_reset(pci),
+        ) {
+            Ok(()) => 0,
+            Err(error) => error.errno(),
+        }
+    }
+
     /// Shuts the retained transport down without touching registers, for a teardown that cannot
     /// lock them. Board power polling stops first.
     pub(super) fn shut_down_transport(&mut self) {

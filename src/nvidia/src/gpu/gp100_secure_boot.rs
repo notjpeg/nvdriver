@@ -13,7 +13,8 @@ use super::{
     acr_wpr_region::INDEXED_REGISTER as WPR_INFO,
     bar0_poll::is_pri_fault_word,
     gp100_cold_devinit_pio::{MAILBOX1, SCTL},
-    gp100_gr_init::GR_CONFIG,
+    gp100_gr_init::{self, GR_CONFIG},
+    gp100_gr_reset::{self, ResetInputs},
     gr_golden::FECS_MAILBOX0,
     gv11b_acr,
     legacy_hal::pre_gsp_boot::{
@@ -368,6 +369,34 @@ impl Session {
         self.voltage.as_ref()
     }
 
+    /// Whether a runtime GR reset may run: the PMU's firmware runs, no failure mark is set, the
+    /// layout and voltage baseline are present, the region is released and the retained transport
+    /// is still ready.
+    pub fn reset_ready(&self, transport: &Transport) -> Result<(), Error> {
+        if self.distrusted || self.unreadable || !self.pmu_runs {
+            return Err(Error::PmuFirmware);
+        }
+        if self.still_protected() {
+            return Err(Error::Protected);
+        }
+        if self.layout.is_none() || self.voltage.is_none() {
+            return Err(Error::PmuFirmware);
+        }
+        firmware::check_transport(transport)
+    }
+
+    /// A reset of GR failed while the PMU's firmware was asked to re-bootstrap FECS/GPCCS or
+    /// while the voltage was compared. Marks the session and stops the PMU's firmware as a failed
+    /// post-start request does. A failure of the register reset itself leaves no mark.
+    fn reset_failed<H: Host>(
+        &mut self,
+        host: &mut H,
+        error: Error,
+        stopped: Option<Result<(), Error>>,
+    ) {
+        self.post_start_failed(host, error, stopped);
+    }
+
     /// A handle for read-only requests after [`start_keeping_transport`]. It refuses a marked or
     /// not running session, and a transport that is not ready.
     pub fn post_start<'t>(
@@ -704,6 +733,81 @@ fn run<H: Host>(
         voltage::check(host, &before)?;
         Ok(sizes)
     })
+}
+
+/// Adapts a [`Host`] to the pure GR reset core: a register that does not read answers as
+/// `u32::MAX`, which every step of the core refuses before a later write.
+struct ResetIo<'a, H: Host> {
+    host: &'a mut H,
+}
+
+impl<H: Host> crate::gpu::gr_golden::Io for ResetIo<'_, H> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        self.host.read32(offset).unwrap_or(u32::MAX)
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        let _ = self.host.write32(offset, value);
+    }
+    fn delay_us(&mut self, microseconds: u32) {
+        self.host.delay_us(microseconds);
+    }
+}
+
+/// Resets GR and re-initializes PGRAPH, re-bootstraps FECS and GPCCS over the retained
+/// transport of the still running PMU firmware, starts the falcons again and verifies that they
+/// report the same context sizes as the original start. `sw_nonctx` is PGRAPH's register list.
+/// The PMU's firmware is not reset, the region stays protected and the transport is never shut
+/// down here; teardown owns both.
+///
+/// A failure returns the error. A failure after the GR reset was requested (re-bootstrap,
+/// falcon start, context-size mismatch, flush or voltage) marks the session `distrusted` or
+/// `unreadable` and stops the PMU's firmware; a failure of the register reset itself leaves the
+/// session marks unchanged. `reassert_events` runs after the falcons report matching sizes.
+#[inline(never)]
+pub fn reset_graphics<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    sw_nonctx: &[u8],
+    expected: ContextSizes,
+    transport: &mut Transport,
+    reassert_events: impl FnOnce(),
+) -> Result<(), Error> {
+    session.reset_ready(transport)?;
+    if !gp100_gr_init::sw_nonctx_ok(sw_nonctx) {
+        return Err(Error::Firmware);
+    }
+    let gr_pmc_bit = devices(host)?.graphics;
+    let before = *session.baseline_voltage().ok_or(Error::PmuFirmware)?;
+    let surface = session.surface().ok_or(Error::PmuFirmware)?;
+    let inputs = ResetInputs {
+        gr_pmc_bit,
+        sw_nonctx,
+        clear_engine_faults: true,
+    };
+    let mut io = ResetIo { host };
+    if let Err(status) = gp100_gr_reset::reset_and_reinit(&mut io, &inputs) {
+        return Err(if status == TIMEOUT {
+            Error::Timeout
+        } else {
+            Error::Fault
+        });
+    }
+    let result = (|| -> Result<(), (Error, Option<Result<(), Error>>)> {
+        firmware::rebootstrap_graphics(host, surface, &before, transport)?;
+        let sizes = graphics::start_falcons(host, &before).map_err(|error| (error, None))?;
+        voltage::compare(host, &before).map_err(|(error, stopped)| (error, Some(stopped)))?;
+        if sizes != expected {
+            return Err((Error::Fault, None));
+        }
+        reassert_events();
+        graphics::flush_bus(host, &before).map_err(|error| (error, None))?;
+        voltage::compare(host, &before).map_err(|(error, stopped)| (error, Some(stopped)))
+    })();
+    if let Err((error, stopped)) = result {
+        session.reset_failed(host, error, stopped);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// [`start`] with the choice of whether the transport stays ready after `Ok`.
