@@ -2966,8 +2966,7 @@ impl LiveEccState {
             && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
         let expected_ltc_slices =
             crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(active_subps);
-        self.ltc
-            .update_from_snapshot(&snap.ltc, expected_ltc_slices);
+        self.ltc.update_from_snapshot(&snap.ltc, expected_ltc_slices);
     }
 
     /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
@@ -2975,10 +2974,9 @@ impl LiveEccState {
     /// `dram_*` totals from the remaining subpartitions.
     #[inline(never)]
     pub fn reconcile_expected_mask(&mut self, expected_subp_mask: u32) {
-        self.ltc
-            .reconcile_expected_mask(crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(
-                expected_subp_mask,
-            ));
+        let expected_ltc_slices =
+            crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(expected_subp_mask);
+        self.ltc.reconcile_expected_mask(expected_ltc_slices);
         if expected_subp_mask == 0 {
             return;
         }
