@@ -43,7 +43,7 @@ use super::gp100_perf_tables::{
     THERM_CHANNEL_DEVICE, THERM_DEVICE_GPU, THERM_DEVICE_INVALID, VAR_PRODUCT, VAR_SENSED_FUSE,
     VAR_SENSED_TEMP, VAR_VOLTAGE,
 };
-use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset};
+use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset, pwr_poll_mask};
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbI2cEntry};
 use crate::le;
@@ -402,11 +402,12 @@ impl Ccb<'_> {
     /// same ranges as the GV100 serializer (`gv100_pmu_tables::i2c_pmu_port`).
     fn port_config(&self, row: &[u8]) -> Option<(u8, u32)> {
         let bus = (row.get(2)? >> 4) & 1;
-        let index = usize::from(if bus == 0 {
-            self.primary & 0x0f
-        } else {
-            self.secondary & 0x0f
-        });
+        let selector = if bus == 0 { self.primary } else { self.secondary };
+        // The selector names one of the table's 15 port entries; refuse anything else.
+        if selector >= 15 {
+            return None;
+        }
+        let index = usize::from(selector);
         let start = index.checked_mul(self.entry_len)?;
         let entry = self.body.get(start..start + self.entry_len)?;
         let entry = DcbI2cEntry::decode_v41(le::get::u32(entry, 0)?);
@@ -438,16 +439,14 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
     }
 
     fn u16(&mut self, at: usize, v: u16) -> Option<()> {
-        let b = v.to_le_bytes();
-        self.u8(at, b[0])?;
-        self.u8(at.checked_add(1)?, b[1])
+        self.u8(at, v as u8)?;
+        self.u8(at.checked_add(1)?, (v >> 8) as u8)
     }
 
     fn u32(&mut self, at: usize, v: u32) -> Option<()> {
-        let b = v.to_le_bytes();
         let mut i = 0;
         while i < 4 {
-            self.u8(at.checked_add(i)?, b[i])?;
+            self.u8(at.checked_add(i)?, (v >> (8 * i)) as u8)?;
             i += 1;
         }
         Some(())
@@ -807,16 +806,18 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
             return None;
         }
         let next = usize::from(vb.b(e + 2)?);
-        if next != 0xff && next >= v.ne {
+        if next != 0xff && !v.serialized(vb, next)? {
             return None;
         }
         if ty == EQU_MINMAX
-            && (usize::from(vb.b(e + 11)?) >= v.ne || usize::from(vb.b(e + 12)?) >= v.ne)
+            && (!v.serialized(vb, usize::from(vb.b(e + 11)?))?
+                || !v.serialized(vb, usize::from(vb.b(e + 12)?))?)
         {
             return None;
         }
         if ty == EQU_COMPARE
-            && (usize::from(vb.b(e + 15)?) >= v.ne || usize::from(vb.b(e + 16)?) >= v.ne)
+            && (!v.serialized(vb, usize::from(vb.b(e + 15)?))?
+                || !v.serialized(vb, usize::from(vb.b(e + 16)?))?)
         {
             return None;
         }
@@ -870,6 +871,12 @@ impl Vfe {
 
     fn equ(&self, i: usize) -> usize {
         self.at + self.hdr + self.var_n * self.var_sz + i * self.equ_sz
+    }
+
+    /// Whether equation `k` is written to the group: an enabled entry that `vfe_equ`
+    /// does not skip (type-4 FXP entries are omitted).
+    fn serialized(&self, vb: &Vbios<'_>, k: usize) -> Option<bool> {
+        Some(k < self.ne && vb.b(self.equ(k))? != EQU_QUADRATIC_FXP)
     }
 }
 
@@ -1399,7 +1406,11 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
         usize::from(count),
         VOLT_DEVICE_BYTES,
     )?;
-    let vmax = vb.u32(volt + VOLT_DEVICE_HEADER_BYTES + 12)?; // [O] volt device 0 max uV
+    // [O] volt device 0 max uV at +12; byte 15 of the 24-byte entry is reserved and must be zero.
+    let vmax = vb.u32(volt + VOLT_DEVICE_HEADER_BYTES + 12)?;
+    if vmax >> 24 != 0 {
+        return None;
+    }
     let &[_, hs, es, n, ..] = vb.rom.get(t..)?.first_chunk::<4>()?;
     let (hs, es, n) = (usize::from(hs), usize::from(es), usize::from(n));
     if hs < 4 || es < PWR_EQUATION_MIN_ENTRY_BYTES || n > MAX_PWR_EQUATIONS {
@@ -1433,7 +1444,7 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
         }
         i += 1;
     }
-    o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
+    o.e32_header(0x26, pwr_device_slots(mask), mask, 0)
 }
 
 /// PWR_SENSOR table 2.0 (BIT 'P' slot 0x28) as both the sensor encoder and the
@@ -1462,13 +1473,14 @@ impl PwrSensors {
         Some(Self { t, hs, es, n })
     }
 
+    /// Offset of sensor row `index`, if the table has that row.
+    fn row(&self, index: usize) -> Option<usize> {
+        (index < self.n).then(|| self.t + self.hs + index * self.es)
+    }
+
     /// A physical channel's source byte +14 must name an enabled sensor row.
     fn require_enabled(&self, vb: &Vbios<'_>, index: u8) -> Option<()> {
-        let index = usize::from(index);
-        if index >= self.n {
-            return None;
-        }
-        (vb.b(self.t + self.hs + index * self.es)? != 0).then_some(())
+        (vb.b(self.row(usize::from(index))?)? != 0).then_some(())
     }
 }
 
@@ -1611,7 +1623,9 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
                     return None;
                 }
             }
-            _ => {}
+            // Class nibble 0 is an empty row; any other channel class is refused.
+            ty if ty & 0x0f == 0 => {}
+            _ => return None,
         }
         i += 1;
     }
@@ -1719,6 +1733,20 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+/// The PWR_DEVICE poll mask (`+0x1c`), built by the helper GV100 uses: a physical channel
+/// is polled when its sensor row is an I2C device of type 0x4e (INA3221).
+fn pwr_channel_poll_mask(vb: &Vbios<'_>, d: &PwrDevices) -> Option<u32> {
+    pwr_poll_mask(d.mask, d.phys_mask, d.n, |i| {
+        let sensors = PwrSensors::read(vb)?;
+        let row = sensors.row(usize::from(vb.b(d.t + d.hs + i * d.es + 14)?))?;
+        if vb.b(row)? != 0x01 {
+            return Some(false);
+        }
+        let devices = vb.dcb_i2c_devices()?;
+        Some(devices.row(usize::from(vb.b(row + 1)?))?[0] == 0x4e)
+    })
+}
+
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
 
@@ -1815,13 +1843,13 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
     // Header extras verified against stock super-surface captures (`0x203b0`):
     // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
-    // +0x18 = physicalChannelMask (type-1 channels), +0x1c = low-8 channel mask,
-    // +0x20..+0x24 = five 0xff selectors.
+    // +0x18 = physicalChannelMask (type-1 channels), +0x1c = poll mask
+    // (`pwr_channel_poll_mask`), +0x20..+0x24 = five 0xff selectors.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, d.mask & 0xff)?;
+    o.u32(0x1c, pwr_channel_poll_mask(vb, &d)?)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -1869,14 +1897,30 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW). Returns `None` if
 /// the table is absent, unsupported, `tgpPolicyIdx` is unset/out-of-range, or limits
 /// fail sanity bounds.
-pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
-    let t = vb.table(PWR_POLICY_TABLE)?;
+/// The Power Policy 3.x header shared by the policy encoder and the TGP reader: major
+/// version, minimum header and entry sizes, at most 32 rows, and the extent inside the
+/// image. Returns `(header, entry, rows)`.
+fn pwr_policy_header(
+    vb: &Vbios<'_>,
+    t: usize,
+    min_header: usize,
+    min_entry: usize,
+) -> Option<(usize, usize, usize)> {
     let &[version, hs, es, n, ..] = vb.rom.get(t..)?.first_chunk::<4>()?;
     let (hs, es, n) = (usize::from(hs), usize::from(es), usize::from(n));
-    if version & 0xf0 != PWR_POLICY_VERSION_MAJOR || hs <= 0x0a || es < 14 || n == 0 || n > 32 {
+    if version & 0xf0 != PWR_POLICY_VERSION_MAJOR || hs < min_header || es < min_entry || n > 32 {
         return None;
     }
     vb.table_end(t, hs, n, es)?;
+    Some((hs, es, n))
+}
+
+pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
+    let t = vb.table(PWR_POLICY_TABLE)?;
+    let (hs, es, n) = pwr_policy_header(vb, t, 0x0b, 14)?;
+    if n == 0 {
+        return None;
+    }
     let tgp_idx = usize::from(vb.b(t + 0x0a)?);
     if tgp_idx >= n {
         return None;
@@ -1910,16 +1954,8 @@ fn pwr_policy_empty(ty: u8) -> bool {
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(PWR_POLICY_TABLE)?;
-    let &[version, hs, es, n, ..] = vb.rom.get(t..)?.first_chunk::<4>()?;
-    let (hs, es, n) = (usize::from(hs), usize::from(es), usize::from(n));
-    if version & 0xf0 != PWR_POLICY_VERSION_MAJOR
-        || hs < 0x1f
-        || es < PWR_POLICY_MIN_ENTRY_BYTES
-        || n > 32
-    {
-        return None;
-    }
-    vb.table_end(t, hs, n, es)?;
+    let (hs, es, n) = pwr_policy_header(vb, t, 0x1f, PWR_POLICY_MIN_ENTRY_BYTES)?;
+    let devices = pwr_devices(vb)?;
     let mut mask = 0u32;
     let mut i = 0;
     while i < n {
@@ -1934,6 +1970,15 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             _ => return None,
         };
+        // The PMU policy table has PWR_POLICY_SLOTS slots; a populated row past them is refused.
+        if i >= usize::from(PWR_POLICY_SLOTS) {
+            return None;
+        }
+        // The policy's channel must be a PWR_DEVICE channel in the emitted mask.
+        let channel = vb.b(v + 1)?;
+        if channel >= 32 || devices.mask & (1u32 << channel) == 0 {
+            return None;
+        }
         mask |= 1 << i;
         let e = 0xa0 + i * 0x1e0;
         o.u32(e, pmu_type)?;
@@ -1965,6 +2010,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             o.u8(e + 0xca, vb.b(v + 16)?)?;
         }
         i += 1;
+    }
+    // The TGP selector (header +0x0a, written at +0x12) names an emitted policy, or is unset.
+    let tgp = vb.b(t + 0x0a)?;
+    if tgp != 0xff && (u16::from(tgp) >= PWR_POLICY_SLOTS || mask & (1u32 << tgp) == 0) {
+        return None;
     }
     o.e32_header(0x29, PWR_POLICY_SLOTS, mask, 0)?;
     // Header extras. Derived: +0x24/+0x26 = VBIOS header u16s at 4/6; +0x28 mask of
@@ -2015,7 +2065,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let rel = vb.table(PWR_POLICY_REL_TABLE)?;
     let &[_, rhs, res, rn, ..] = vb.rom.get(rel..)?.first_chunk::<4>()?;
     let (rhs, res, rn) = (usize::from(rhs), usize::from(res), usize::from(rn));
-    if res < 3 || rn > 32 {
+    if rhs < 4 || res < 3 || rn > 32 {
         return None;
     }
     vb.table_end(rel, rhs, rn, res)?;
@@ -2107,16 +2157,14 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
 /// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
 pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
     const SUB: usize = 0x10 + 32 * 0x60;
-    let m = mask.to_le_bytes();
-    let c = count.to_le_bytes();
     match i {
         0 | SUB => 0x01,
         1 => 0xff,
         2 => COPY_OUT.class,
         4 => pwr_device_slots(mask) as u8,
-        8..=11 => m[i - 8],
+        8..=11 => (mask >> (8 * (i - 8))) as u8,
         _ if i == SUB + 1 || i == SUB + 2 => 0xff,
-        _ if i == SUB + 4 || i == SUB + 5 => c[i - SUB - 4],
+        _ if i == SUB + 4 || i == SUB + 5 => (count >> (8 * (i - SUB - 4))) as u8,
         _ => 0,
     }
 }
