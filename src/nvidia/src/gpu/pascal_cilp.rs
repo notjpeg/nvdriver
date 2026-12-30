@@ -40,6 +40,7 @@
 //!
 //! Everything here is pure; the kernel/engine hooks in later slices do the register accesses.
 
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::cilp_preempt::ComputePreemptMode;
 
 /// MAIN image `compute_preemption_options` (nvgpu `hw_ctxsw_prog_gp10b.h`).
@@ -132,10 +133,11 @@ pub fn teardown_note_values(
 /// What the GR interrupt service does for a `PGRAPH_INTR` value with CILP on: `Some(bits)` when
 /// FECS_ERROR is set and the FECS host status shows CTXSW_INTR1; `bits` is the value to write to
 /// `FECS_HOST_INT_CLEAR`. Anything else in the host status is left to the existing path. A failed
-/// host-status read (`u32::MAX`) clears nothing.
+/// or PRI-faulted `gr_intr` or host-status read (see [`is_pri_fault_word`]) clears nothing.
 pub const fn fecs_intr1_clear(gr_intr: u32, host_status: u32) -> Option<u32> {
-    if gr_intr & PGRAPH_INTR_FECS_ERROR != 0
-        && host_status != u32::MAX
+    if !is_pri_fault_word(gr_intr)
+        && !is_pri_fault_word(host_status)
+        && gr_intr & PGRAPH_INTR_FECS_ERROR != 0
         && host_status & FECS_HOST_INT_CTXSW_INTR1 != 0
     {
         Some(FECS_HOST_INT_CTXSW_INTR1)
@@ -236,6 +238,10 @@ mod tests {
         assert_eq!(fecs_intr1_clear(0x8_0000, 0x1), None);
         assert_eq!(fecs_intr1_clear(0x10, 0x2), None);
         assert_eq!(fecs_intr1_clear(0x8_0000, u32::MAX), None);
+        assert_eq!(fecs_intr1_clear(0x8_0000, 0xbadf_ffff), None);
+        assert_eq!(fecs_intr1_clear(0x8_0000, 0xbad0_0000), None);
+        assert_eq!(fecs_intr1_clear(u32::MAX, 0x2), None);
+        assert_eq!(fecs_intr1_clear(0xbadf_ffff, 0x2), None);
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0x2), 0x10);
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0x8_0002), 0x8_0010);
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0), 0x8_0010);
