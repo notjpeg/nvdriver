@@ -15198,6 +15198,11 @@ static mut LIVE_ECC_GENERATION: [u64; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ECC_STATES: [nv_rs_core::rmapi::gpu::LiveEccState; LIVE_ECC_SLOTS] =
     [nv_rs_core::rmapi::gpu::LiveEccState::EMPTY; LIVE_ECC_SLOTS];
+/// Persistent GP100 FBPA ECC fault-address FIFOs, updated under `nv_rs_live_ecc_lock` from the
+/// BAR0 poll and copied into the per-GPU table before `0xc0e1` dispatch.
+#[cfg(not(nv_rs_edu_guest))]
+static mut LIVE_FBPA_FAULTS: [nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultState; LIVE_ECC_SLOTS] =
+    [const { nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultState::EMPTY }; LIVE_ECC_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ECC_EXPECTED_MASKS: [u32; LIVE_ECC_SLOTS] = [0; LIVE_ECC_SLOTS];
 /// Whether `LIVE_ECC_EXPECTED_MASKS[slot]` holds a decoded hardware mask (including `u32::MAX`
@@ -15234,6 +15239,59 @@ static mut LIVE_ECC_EVICTED_OVERFLOW_FLOOR: u64 = 0;
 /// preventing a delayed poller for an evicted removed GPU from reclaiming a live telemetry slot.
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ECC_EVICTED_RETIRED_FLOOR: u64 = 0;
+
+/// Kernel provider of the persistent GP100 FBPA fault FIFOs to `0xc0e1` replies. The
+/// persistent state lives in [`LIVE_FBPA_FAULTS`], updated by the BAR0 poll under the leaf
+/// lock, so `GpuFacts`/`GpuTable` never carry the multi-kilobyte FIFO payload.
+#[cfg(not(nv_rs_edu_guest))]
+struct KernelFbpaFaultProvider;
+
+#[cfg(not(nv_rs_edu_guest))]
+static KERNEL_FBPA_FAULT_PROVIDER: KernelFbpaFaultProvider = KernelFbpaFaultProvider;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultProvider for KernelFbpaFaultProvider {
+    fn fbpa_fault_fifo(
+        &self,
+        gpu_id: u32,
+        phys: usize,
+        subp: usize,
+        dbe: bool,
+    ) -> Option<nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultFifo> {
+        // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` protects `LIVE_FBPA_FAULTS`.
+        unsafe { nv_rs_live_ecc_lock_acquire() };
+        // SAFETY: `nv_rs_live_ecc_lock` is held while reading the slot; the view copies the
+        // requested entries by value so no reference escapes the lock.
+        let view = if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+            unsafe { (&(&*ptr::addr_of!(LIVE_FBPA_FAULTS))[slot]).fifo_view(phys, subp, dbe) }
+        } else {
+            nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultFifo::EMPTY
+        };
+        // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+        unsafe { nv_rs_live_ecc_lock_release() };
+        Some(view)
+    }
+
+    fn fbpa_fault_ring_into(
+        &self,
+        gpu_id: u32,
+        out: &mut [u8],
+    ) -> Option<nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultRing> {
+        // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` protects `LIVE_FBPA_FAULTS`.
+        unsafe { nv_rs_live_ecc_lock_acquire() };
+        // SAFETY: `nv_rs_live_ecc_lock` is held while reading the slot; `write_ring_reply`
+        // copies the small header and writes only into the caller-owned reply slice, so no
+        // reference to the persistent state escapes the lock.
+        let view = if let Some(slot) = unsafe { live_ecc_slot_for(gpu_id, false) } {
+            unsafe { (&(&*ptr::addr_of!(LIVE_FBPA_FAULTS))[slot]).write_ring_reply(out) }
+        } else {
+            nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultRing::EMPTY
+        };
+        // SAFETY: Balances `nv_rs_live_ecc_lock_acquire`.
+        unsafe { nv_rs_live_ecc_lock_release() };
+        Some(view)
+    }
+}
 
 /// Records an evicted `(gpu_id, retired_gen)` pair in `LIVE_ECC_EVICTED_RETIRED_ENTRIES`
 /// (`nv_rs_live_ecc_lock` held).
@@ -15479,6 +15537,7 @@ unsafe fn live_ecc_prepare_slot_for_generation(
         // SAFETY: Caller holds `nv_rs_live_ecc_lock`; clearing slot before resetting expected mask/generation.
         unsafe {
             (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot].clear();
             if reset_expected_mask {
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot] = false;
@@ -15613,6 +15672,54 @@ unsafe fn update_live_ecc_with_generation(
     unsafe { nv_rs_live_ecc_lock_release() };
 }
 
+/// Updates the persistent GP100 FBPA fault-address FIFOs for the GPU owned by `pci` under the
+/// same leaf spinlock and generation validation as the live ECC counters.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn update_live_fbpa_faults(
+    pci: *mut core::ffi::c_void,
+    sample: &nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultSample,
+) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
+        return;
+    };
+    // SAFETY: `generation_for_pci` verified `pci` is an active registered device.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    // SAFETY: Caller passed a valid sample for `gpu_id` at `generation`.
+    unsafe { update_live_fbpa_faults_with_generation(gpu_id, generation, sample) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn update_live_fbpa_faults_with_generation(
+    gpu_id: u32,
+    generation: u64,
+    sample: &nv_rs_core::gpu::gp100_fbpa_ecc::FbpaFaultSample,
+) {
+    if gpu_id == u32::MAX || generation == 0 {
+        return;
+    }
+    let live_in_registry = crate::gpu_registry::is_generation_live(generation);
+    // SAFETY: Leaf spinlock `nv_rs_live_ecc_lock` does not nest any RMAPI lock.
+    unsafe { nv_rs_live_ecc_lock_acquire() };
+    let prepared =
+        // SAFETY: `nv_rs_live_ecc_lock` is held for exclusive access to `LIVE_FBPA_FAULTS`.
+        unsafe { live_ecc_prepare_active_slot_locked(gpu_id, generation, live_in_registry, true) };
+    if let Some((slot, _)) = prepared {
+        // SAFETY: Same leaf lock protects `LIVE_ECC_EXPECTED_MASKS[slot]`.
+        let expected_mask = unsafe { (*ptr::addr_of!(LIVE_ECC_EXPECTED_MASKS))[slot] };
+        // SAFETY: Same leaf lock protects `LIVE_FBPA_FAULTS[slot]`.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot]
+                .update_from_sample(sample, expected_mask)
+        };
+    }
+    // SAFETY: Balances `nv_rs_live_ecc_lock_acquire` above.
+    unsafe { nv_rs_live_ecc_lock_release() };
+}
+
 /// Returns `true` if `pci`'s live ECC slot has not yet established a known active subpartition
 /// mask for its generation. Note that `u32::MAX` (`0xffff_ffff`) is a valid known mask on
 /// un-floorswept 16-partition GPUs (such as GV100/GP100) and is tracked via
@@ -15684,6 +15791,8 @@ pub(crate) unsafe fn ensure_live_ecc_expected_mask_for_pci(
             unsafe {
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
                     .reconcile_expected_mask(expected_mask);
+                (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot]
+                    .reconcile_expected_mask(expected_mask);
             }
         }
     }
@@ -15717,6 +15826,8 @@ unsafe fn set_live_ecc_expected_mask(gpu_id: u32, generation: u64, known_mask: O
         // SAFETY: Protected by `nv_rs_live_ecc_lock`.
         unsafe {
             (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot]
+                .reconcile_expected_mask(expected_mask);
+            (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot]
                 .reconcile_expected_mask(expected_mask);
         }
     }
@@ -15767,6 +15878,7 @@ unsafe fn release_live_ecc_slot_for_generation(gpu_id: u32, expected_generation:
             // SAFETY: Same lock exclusivity covers clearing slot arrays.
             unsafe {
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+                (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot].clear();
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
                 (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASK_KNOWN))[slot] = false;
                 gens[slot] = 0;
@@ -15829,6 +15941,9 @@ unsafe fn sync_live_ecc_into_facts(
                     // SAFETY: Protected by `nv_rs_live_ecc_lock`.
                     let states = unsafe { &mut *ptr::addr_of_mut!(LIVE_ECC_STATES) };
                     states[slot].reconcile_expected_mask(mask);
+                    // SAFETY: Protected by `nv_rs_live_ecc_lock`.
+                    let faults = unsafe { &mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS) };
+                    faults[slot].reconcile_expected_mask(mask);
                 }
             } else if !slot_known {
                 // SAFETY: Protected by `nv_rs_live_ecc_lock`.
@@ -17422,6 +17537,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
             nv_rs_core::rmapi::client::rm_instance_id_at(now.seconds, now.microseconds);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            (&mut *node)
+                .gpus
+                .set_fbpa_fault_provider(Some(&KERNEL_FBPA_FAULT_PROVIDER));
             RMAPI_NODE_PTR = node;
         }
         0
@@ -28710,6 +28828,197 @@ mod live_ecc_tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn fbpa_fault_state_updates_publishes_generation_and_clears() {
+        use nv_rs_core::gpu::gp100_fbpa_ecc::{
+            FBPA_ECC_ADDR_OFF, FBPA_ECC_AUX_OFF, FBPA_ECC_EVENT_OFF, FBPA_ECC_STATUS_SBE,
+            FbpaFaultProvider, FbpaFaultSample, fbpa_fault_register,
+            poll_gp100_fbpa_ecc_faults_into,
+        };
+        use nv_rs_core::gpu::hbm_clock::{
+            FBPA_ECC_DED_COUNT_OFF, FBPA_ECC_SEC_COUNT_OFF, FBPA_ECC_STATUS_OFF,
+        };
+        use nv_rs_core::gpu::registers::RegisterIo;
+
+        use nv_rs_core::gpu::gp100_fbpa_ecc::{
+            FBPA_RING_BYTES, FBPA_STRAP_DRAM_CONFIG1_REG, FBPA_STRAP_ECC_GEOMETRY_REG,
+            FBPA_STRAP_LTC_REG, FBPA_STRAP_M22458_REG, FBPA_STRAP_M2245C_REG,
+        };
+
+        struct FakeFaultIo {
+            status: u32,
+            sec: u32,
+            ded: u32,
+            event: u32,
+            addr: u32,
+            aux: u32,
+        }
+        impl RegisterIo for FakeFaultIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let reg = |off: u32| fbpa_fault_register(0, 0, off);
+                if offset == reg(FBPA_ECC_STATUS_OFF) {
+                    Ok(self.status)
+                } else if offset == reg(FBPA_ECC_SEC_COUNT_OFF) {
+                    Ok(self.sec)
+                } else if offset == reg(FBPA_ECC_DED_COUNT_OFF) {
+                    Ok(self.ded)
+                } else if offset == reg(FBPA_ECC_EVENT_OFF) {
+                    Ok(self.event)
+                } else if offset == reg(FBPA_ECC_ADDR_OFF) {
+                    Ok(self.addr)
+                } else if offset == reg(FBPA_ECC_AUX_OFF) {
+                    Ok(self.aux)
+                } else if offset == FBPA_STRAP_LTC_REG {
+                    Ok(0x10)
+                } else if offset == FBPA_STRAP_M2245C_REG {
+                    Ok(0x2)
+                } else if offset == FBPA_STRAP_M22458_REG {
+                    Ok(0x2)
+                } else if offset == FBPA_STRAP_DRAM_CONFIG1_REG {
+                    Ok(0x0200_9000)
+                } else if offset == FBPA_STRAP_ECC_GEOMETRY_REG {
+                    Ok(3)
+                } else {
+                    Ok(0)
+                }
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let _pool = lock_test_engine_pool();
+        let gpu_id = 0x4300;
+        // SAFETY: Serialized test holds `_pool`; reset the slot under the leaf lock.
+        unsafe {
+            nv_rs_live_ecc_lock_acquire();
+            let slot = live_ecc_slot_for(gpu_id, true).expect("live ecc slot");
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_STATES))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_FBPA_FAULTS))[slot].clear();
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_EXPECTED_MASKS))[slot] = 0;
+            (&mut *ptr::addr_of_mut!(LIVE_ECC_GENERATION))[slot] = 0;
+            nv_rs_live_ecc_lock_release();
+        }
+
+        let mut io = FakeFaultIo {
+            status: FBPA_ECC_STATUS_SBE,
+            sec: 1,
+            ded: 0,
+            event: 0,
+            addr: 0x1234,
+            aux: 0xaa,
+        };
+        let mut sample = FbpaFaultSample::zero();
+        let fifo = |gpu_id: u32| -> (bool, u8, [u32; 16]) {
+            let view = KERNEL_FBPA_FAULT_PROVIDER
+                .fbpa_fault_fifo(gpu_id, 0, 0, false)
+                .expect("provider view");
+            (view.valid, view.count, view.entries)
+        };
+        poll_gp100_fbpa_ecc_faults_into(&mut io, 0b1, &mut sample);
+        // SAFETY: Serialized test holds `_pool`; helpers acquire `nv_rs_live_ecc_lock` internally.
+        unsafe {
+            set_live_ecc_expected_mask(gpu_id, 1, Some(0x3));
+            update_live_fbpa_faults_with_generation(gpu_id, 1, &sample);
+        }
+        let (valid, count, entries) = fifo(gpu_id);
+        assert!(valid);
+        assert_eq!(count, 1);
+        assert_eq!(entries[0], 0x1234);
+        let mut ring_out = [0xa5u8; FBPA_RING_BYTES];
+        let ring = KERNEL_FBPA_FAULT_PROVIDER
+            .fbpa_fault_ring_into(gpu_id, &mut ring_out)
+            .expect("provider ring");
+        assert!(ring.valid);
+        assert_eq!((ring.total, ring.next, ring.stored), (1, 1, 1));
+        assert_eq!(
+            u64::from_le_bytes(ring_out[0..8].try_into().unwrap()),
+            nv_rs_core::gpu::gp100_fbpa_ecc::gp100_fbpa_ring_key(
+                0x1234, 0xaa, 0, 0, 9
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            u32::from_le_bytes(ring_out[0x08..0x0c].try_into().unwrap()),
+            0x1234
+        );
+        assert_eq!(
+            u32::from_le_bytes(ring_out[0x0c..0x10].try_into().unwrap()),
+            0xaa
+        );
+        assert_eq!(
+            u32::from_le_bytes(ring_out[0x1c..0x20].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(ring_out[0x28..0x2c].try_into().unwrap()),
+            0
+        );
+        assert!(ring_out[0x30..].iter().all(|&b| b == 0));
+
+        io.sec = 2;
+        io.addr = 0x2345;
+        poll_gp100_fbpa_ecc_faults_into(&mut io, 0b1, &mut sample);
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            update_live_fbpa_faults_with_generation(gpu_id, 1, &sample);
+        }
+        let (valid, count, entries) = fifo(gpu_id);
+        assert!(valid);
+        assert_eq!(count, 2);
+        assert_eq!(&entries[..2], &[0x1234, 0x2345]);
+
+        // Reprobe at generation 2 discards the old FIFOs and baseline.
+        io.sec = 5;
+        io.addr = 0x3456;
+        poll_gp100_fbpa_ecc_faults_into(&mut io, 0b1, &mut sample);
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            set_live_ecc_expected_mask(gpu_id, 2, Some(0x3));
+            update_live_fbpa_faults_with_generation(gpu_id, 2, &sample);
+        }
+        let (valid, count, entries) = fifo(gpu_id);
+        assert!(valid);
+        assert_eq!(count, 1);
+        assert_eq!(entries[0], 0x3456);
+
+        // A stale generation-1 poll/teardown must not wipe generation 2.
+        io.sec = 99;
+        io.addr = 0x9999;
+        poll_gp100_fbpa_ecc_faults_into(&mut io, 0b1, &mut sample);
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            update_live_fbpa_faults_with_generation(gpu_id, 1, &sample);
+            release_live_ecc_slot_for_generation(gpu_id, Some(1));
+        }
+        let (valid, count, entries) = fifo(gpu_id);
+        assert!(valid);
+        assert_eq!(count, 1);
+        assert_eq!(entries[0], 0x3456);
+
+        // Runtime stop/suspend clears the slot and the provider fails closed.
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            release_live_ecc_slot_for_generation(gpu_id, Some(2));
+        }
+        let (valid, count, _) = fifo(gpu_id);
+        assert!(!valid);
+        assert_eq!(count, 0);
+        ring_out.fill(0xa5);
+        let ring = KERNEL_FBPA_FAULT_PROVIDER
+            .fbpa_fault_ring_into(gpu_id, &mut ring_out)
+            .expect("provider ring");
+        assert!(!ring.valid);
+        assert!(ring_out.iter().all(|&b| b == 0xa5));
+
+        // Full removal also leaves no state behind.
+        // SAFETY: Serialized test holds `_pool`.
+        unsafe {
+            release_live_ecc_slot(gpu_id);
+        }
+        assert!(!fifo(gpu_id).0);
     }
 
     #[test]

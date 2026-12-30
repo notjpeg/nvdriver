@@ -2137,6 +2137,163 @@ fn gp100_ecc_counts_come_from_c0e1_with_live_ltc_counts() {
     }
 }
 
+#[test]
+fn gp100_fault_address_replies_use_fault_fifo_state_and_fail_closed() {
+    use super::{channel::NoEngine, ctrl_ext10};
+    const REFUSED: u32 = status::NOT_SUPPORTED.0;
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x15f8;
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+    facts.ecc_enabled = true;
+    facts.live_ecc.valid = true;
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    struct TestFaultProvider(std::sync::Mutex<crate::gpu::gp100_fbpa_ecc::FbpaFaultState>);
+    impl crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider for TestFaultProvider {
+        fn fbpa_fault_fifo(
+            &self,
+            _gpu_id: u32,
+            phys: usize,
+            subp: usize,
+            dbe: bool,
+        ) -> Option<crate::gpu::gp100_fbpa_ecc::FbpaFaultFifo> {
+            Some(self.0.lock().unwrap().fifo_view(phys, subp, dbe))
+        }
+        fn fbpa_fault_ring_into(
+            &self,
+            _gpu_id: u32,
+            out: &mut [u8],
+        ) -> Option<crate::gpu::gp100_fbpa_ecc::FbpaFaultRing> {
+            Some(self.0.lock().unwrap().write_ring_reply(out))
+        }
+    }
+    let provider: &'static TestFaultProvider =
+        std::boxed::Box::leak(std::boxed::Box::new(TestFaultProvider(
+            std::sync::Mutex::new(crate::gpu::gp100_fbpa_ecc::FbpaFaultState::EMPTY),
+        )));
+    node.gpus.set_fbpa_fault_provider(Some(provider));
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let (rc, object) = alloc(&mut node, &who, subdevice, 0xc0e1, &[]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let ask = |node: &mut Node, cmd: u32, params: &mut [u8]| {
+        let (engine, at) = (&mut NoEngine, [client, object]);
+        capability_control(node, engine, &call, at, cmd, params, &mut [])
+    };
+
+    {
+        let mut faults = provider.0.lock().unwrap();
+        faults.valid = true;
+        faults.valid_subp_mask = 0x3;
+        faults.sbe_count[0][0] = 1;
+        faults.sbe_fifo[0][0][0] = 0xdead_1000;
+        faults.dbe_count[0][1] = 1;
+        faults.dbe_fifo[0][1][0] = 0xdead_2000;
+    }
+    let mut sbe = [0xa5u8; 76];
+    sbe[0..8].fill(0);
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0103, &mut sbe),
+        status::OK.0
+    );
+    assert_eq!(word(&sbe, 8), 1);
+    assert_eq!(word(&sbe, 0x0c), 0xdead_1000);
+    assert!(sbe[0x10..].iter().all(|&b| b == 0xa5));
+
+    let mut dbe = [0xa5u8; 76];
+    dbe[0..4].fill(0);
+    dbe[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0104, &mut dbe),
+        status::OK.0
+    );
+    assert_eq!(word(&dbe, 8), 1);
+    assert_eq!(word(&dbe, 0x0c), 0xdead_2000);
+
+    // Invalid fault state fails closed without touching the caller buffer.
+    provider.0.lock().unwrap().valid = false;
+    let mut invalid = [0xa5u8; 76];
+    invalid[0..8].fill(0);
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0103, &mut invalid),
+        REFUSED
+    );
+    assert!(invalid[8..].iter().all(|&b| b == 0xa5));
+
+    // 0xc0e10106 fails closed while the ring strap capture is unavailable, even when empty.
+    {
+        let mut faults = provider.0.lock().unwrap();
+        faults.valid = true;
+        faults.ring_total = 0;
+        faults.ring_next = 0;
+        faults.ring_stored = 0;
+        faults.ring_strap = crate::gpu::gp100_fbpa_ecc::FbpaRingStrapState::Unavailable;
+    }
+    let mut latest = [0xa5u8; 1544];
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0106, &mut latest),
+        REFUSED
+    );
+    assert!(latest.iter().all(|&b| b == 0xa5));
+
+    // With a valid strap capture an empty ring returns the zeroed reply.
+    let strap =
+        crate::gpu::gp100_fbpa_ecc::FbpaRingStrap::from_registers(0x10, 0x2, 0x2, 0x0200_9000, 3);
+    provider.0.lock().unwrap().ring_strap =
+        crate::gpu::gp100_fbpa_ecc::FbpaRingStrapState::Valid(strap);
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0106, &mut latest),
+        status::OK.0
+    );
+    assert!(latest.iter().all(|&b| b == 0));
+
+    // A recorded ring slot is copied at params+8 with total in params[4] and count in params[0].
+    {
+        let mut faults = provider.0.lock().unwrap();
+        faults.ring_slots[0] = crate::gpu::gp100_fbpa_ecc::FbpaRingSlot {
+            key: 0x0000_0008_d147_ec78,
+            addr: 0x1234_5678,
+            aux: 0,
+            zero: 0,
+            partition: 0,
+            subpartition: 0,
+            normal: 0,
+            alt20: 0,
+            alt24: 0,
+            alt28: 0x41,
+            pad2c: 0,
+        };
+        faults.ring_total = 1;
+        faults.ring_next = 1;
+        faults.ring_stored = 1;
+    }
+    latest.fill(0xa5);
+    assert_eq!(
+        ask(&mut node, ctrl_ext10::CMD_CLS_C0E1_0106, &mut latest),
+        status::OK.0
+    );
+    assert_eq!(word(&latest, 0), 1);
+    assert_eq!(word(&latest, 4), 1);
+    assert_eq!(
+        u64::from_le_bytes(latest[8..16].try_into().unwrap()),
+        0x0000_0008_d147_ec78
+    );
+    assert_eq!(word(&latest, 8 + 8), 0x1234_5678);
+    assert_eq!(word(&latest, 8 + 0x28), 0x41);
+    assert!(latest[8 + 0x30..].iter().all(|&b| b == 0));
+}
+
 /// `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): an unknown GPU is
 /// OBJECT_NOT_FOUND whatever the flags; only a GPU that exists refuses a non-SHA1 type with INVALID_FLAGS.
 #[test]
@@ -48189,6 +48346,8 @@ fn gp100_floorswept_c0e1_geometry_respects_active_subp_mask() {
             mask,
             true,
             &facts.live_ecc.per_subp_sbe,
+            None,
+            false,
             &mut addr,
         ),
         status::INVALID_ARGUMENT
@@ -48536,13 +48695,17 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
     let mut fs_p1 = [0u8; 76];
     fs_p1[0..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p1,),
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            fs_geo, 0xf3, true, &fs_sbe, None, false, &mut fs_p1,
+        ),
         status::NOT_SUPPORTED
     );
     let mut fs_p2 = [0u8; 76];
     fs_p2[0..4].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(
-        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(fs_geo, 0xf3, true, &fs_sbe, &mut fs_p2,),
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            fs_geo, 0xf3, true, &fs_sbe, None, false, &mut fs_p2,
+        ),
         status::OK
     );
     let mut fs_p3_only = [[0u64; 2]; 16];
@@ -48555,6 +48718,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
             true,
             &fs_p3_only,
             &fs_dbe,
+            None,
             &mut fs_latest,
         ),
         status::NOT_SUPPORTED
@@ -49096,6 +49260,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 fs_facts.c0e1_active_subp_mask(),
                 true,
                 &[[0; 2]; 16],
+                None,
+                false,
                 &mut half_addrs,
             ),
             status::INVALID_ARGUMENT
@@ -49107,6 +49273,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 fs_facts.c0e1_active_subp_mask(),
                 true,
                 &[[0; 2]; 16],
+                None,
+                false,
                 &mut half_addrs,
             ),
             status::OK
@@ -49241,6 +49409,8 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
                 0,
                 true,
                 &[[0; 2]; 16],
+                None,
+                false,
                 &mut unavail_addrs
             ),
             status::NOT_SUPPORTED
@@ -49401,11 +49571,15 @@ fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
     let mut addr = [0xa5u8; 76];
     addr[0..8].fill(0);
     assert_eq!(
-        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &zero, &mut addr),
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            geo, mask, false, &zero, None, false, &mut addr,
+        ),
         status::NOT_SUPPORTED
     );
     assert_eq!(
-        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, true, &counts, &mut addr),
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            geo, mask, true, &counts, None, false, &mut addr,
+        ),
         status::NOT_SUPPORTED
     );
     let mut latest = [0xa5u8; 1544];
@@ -49416,6 +49590,7 @@ fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
             false,
             &counts,
             &counts,
+            None,
             &mut latest,
         ),
         status::NOT_SUPPORTED
@@ -49430,7 +49605,9 @@ fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
     let mut addr = [0xa5u8; 76];
     addr[0..8].fill(0);
     assert_eq!(
-        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(geo, mask, false, &counts, &mut addr),
+        crate::rmapi::nvml_ctrl::fb_c0e1_get_ecc_addresses(
+            geo, mask, false, &counts, None, false, &mut addr,
+        ),
         status::OK
     );
     assert_eq!(&addr[8..12], &[0; 4]);
@@ -49443,6 +49620,7 @@ fn pascal_c0e1_ecc_addresses_require_raw_hardware_ecc_off() {
             false,
             &counts,
             &counts,
+            None,
             &mut latest,
         ),
         status::OK

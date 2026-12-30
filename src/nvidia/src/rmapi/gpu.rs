@@ -19979,6 +19979,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return self.nvlink_local_device_info(entry.gpu_id, params);
         }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
+        let fbpa_fault_provider = self.gpus.fbpa_fault_provider();
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
@@ -20817,9 +20818,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | ctrl_ext10::CMD_CLS_C0E1_0109
             | ctrl_ext10::CMD_CLS_C0E1_010A
             | ctrl_ext10::CMD_CLS_C0E1_010B
-            | ctrl_ext10::CMD_CLS_C0E1_010C => {
-                dispatch_c0e1_control(object.class, gpu, method.id, params)
-            }
+            | ctrl_ext10::CMD_CLS_C0E1_010C => dispatch_c0e1_control(
+                object.class,
+                entry.gpu_id,
+                gpu,
+                fbpa_fault_provider,
+                method.id,
+                params,
+            ),
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => dispatch_fb_info(
                 gpu,
                 &mut self.classes.memory,
@@ -23103,7 +23109,9 @@ fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
 #[inline(never)]
 fn dispatch_c0e1_control(
     object_class: u32,
+    gpu_id: u32,
     gpu: &GpuFacts,
+    fbpa_fault_provider: Option<&dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider>,
     method_id: u32,
     params: &mut [u8],
 ) -> NvStatus {
@@ -23143,6 +23151,8 @@ fn dispatch_c0e1_control(
                 active_subp_mask,
                 gpu.live_ecc.valid,
                 counts,
+                fbpa_fault_provider.map(|provider| (provider, gpu_id)),
+                method_id == ctrl_ext10::CMD_CLS_C0E1_0104,
                 params,
             )
         }
@@ -23161,6 +23171,7 @@ fn dispatch_c0e1_control(
             gpu.live_ecc.valid,
             &gpu.live_ecc.per_subp_sbe,
             &gpu.live_ecc.per_subp_dbe,
+            fbpa_fault_provider.map(|provider| (provider, gpu_id)),
             params,
         ),
         ctrl_ext10::CMD_CLS_C0E1_0108 => {

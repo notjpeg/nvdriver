@@ -2133,17 +2133,24 @@ pub fn fb_c0e1_get_ecc_counts(
 }
 
 /// 0xc0e10103 `_nv029287rm` -> `_nv045111rm` (`SBE`) and 0xc0e10104 `_nv029271rm` -> `_nv044836rm` (`DBE`),
-/// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`,
-/// else `NV_ERR_INVALID_ARGUMENT` (`0x1f`); returns empty `status::OK` (writing `addressCount = 0`
-/// at `params[8..12]` without overwriting `params[12..76]`, matching `_nv045111rm`/`_nv044836rm`)
-/// when the unmodified `0x9a050c` hardware read says ECC is off, or when live ECC counts are valid and
-/// the mapped physical `(partition, subpartition)` count is known `0`; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// 76 = 0x4c bytes. Validates `partition < partition_count && subpartition < subpartition_count`
+/// and the active physical subpartition mapping, else `NV_ERR_INVALID_ARGUMENT` (`0x1f`).
+/// Returns empty `status::OK` (writing `addressCount = 0` at `params[8..12]` without overwriting
+/// `params[12..76]`, matching `_nv045111rm`/`_nv044836rm`) when the unmodified `0x9a050c`
+/// hardware read says ECC is off. With a valid live GP100 fault FIFO sample, writes
+/// `addressCount = min(fifo_count, 16)` at `params[8..12]` and copies that many u32 fault
+/// addresses to `params[0xc..]`; a zero count leaves `params[0xc..]` untouched and returns
+/// `status::OK`. Without a valid FIFO sample, fails closed with `NV_ERR_NOT_SUPPORTED` on
+/// GP100 ECC-enabled GPUs, or preserves the base zero-count reply when live ECC counts are
+/// valid and the mapped physical subpartition count is known `0`.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_addresses(
     geo: C0e1EccGeometry,
     active_subp_mask: u32,
     live_ecc_valid: bool,
     per_subp_counts: &[[u64; 2]; 16],
+    faults: Option<(&dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider, u32)>,
+    dbe: bool,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 76 {
@@ -2165,7 +2172,24 @@ pub fn fb_c0e1_get_ecc_addresses(
         put(params, 0x08, 0);
         return status::OK;
     }
-    // stock divergence SD-148: fault-address entries are not tracked; fail closed when nonzero ECC errors exist.
+    if let Some((provider, gpu_id)) = faults
+        && let Some(fifo) = provider.fbpa_fault_fifo(gpu_id, phys, subpartition as usize, dbe)
+    {
+        if fifo.valid {
+            let count = usize::from(fifo.count).min(crate::gpu::gp100_fbpa_ecc::FBPA_ECC_REPLY_CAP);
+            put(params, 0x08, count as u32);
+            let mut i = 0usize;
+            while i < count {
+                put(params, 0x0c + i * 4, fifo.entries[i]);
+                i += 1;
+            }
+            return status::OK;
+        }
+        if geo.is_gp100 && geo.dram_ecc_enabled {
+            return status::NOT_SUPPORTED;
+        }
+    }
+    // stock divergence SD-148: without a valid live fault sample, fail closed on nonzero counts.
     if !live_ecc_valid || per_subp_counts[phys][subpartition as usize] != 0 {
         return status::NOT_SUPPORTED;
     }
@@ -2221,9 +2245,15 @@ pub fn fb_c0e1_get_aggregate_ecc_counts(
 }
 
 /// 0xc0e10106 `_nv029283rm` -> `_nv044983rm` (`GET_LATEST_ECC_ADDRESSES`, 1544 = 0x608 B).
-/// Zeroes `[..1544]` and returns empty `status::OK` when the unmodified `0x9a050c` hardware read
-/// says ECC is off, or when live ECC counts are valid and all active subpartitions have `0`
-/// SBE/DBE counts; else `NV_ERR_NOT_SUPPORTED` (`0x56`).
+/// Returns the empty `status::OK` reply (zeroing `[..1544]`) when the unmodified `0x9a050c`
+/// hardware read says ECC is off. With a valid GP100 fault state and strap capture, zeroes
+/// `params[8..1544]`, writes `params[0] = min(stored, 32)` and `params[4] = total`, and
+/// copies the 48-byte ring slots oldest-to-newest from `(stored > 31) ? next : 0` (GP100's
+/// `OBJFB+0xe58` filter accepts every entry). A stored count of 0 returns the zeroed reply.
+/// If the GP100 fault state or strap capture is unavailable/refused, fails closed with
+/// `NV_ERR_NOT_SUPPORTED` and leaves the caller buffer untouched. Without a GP100 fault
+/// sample, preserves the base reply: zeroes `[..1544]` only when live ECC counts are valid
+/// and all active subpartitions have `0` SBE/DBE counts.
 #[inline(never)]
 pub fn fb_c0e1_get_latest_ecc_addresses(
     geo: C0e1EccGeometry,
@@ -2231,6 +2261,7 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
     live_ecc_valid: bool,
     per_subp_sbe: &[[u64; 2]; 16],
     per_subp_dbe: &[[u64; 2]; 16],
+    faults: Option<(&dyn crate::gpu::gp100_fbpa_ecc::FbpaFaultProvider, u32)>,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 1544 {
@@ -2239,8 +2270,27 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
     if !geo.geometry_valid {
         return status::NOT_SUPPORTED;
     }
-    if !geo.ecc_disabled_known && !live_ecc_valid {
+    if geo.ecc_disabled_known {
+        zero_slice(&mut params[..1544]);
+        return status::OK;
+    }
+    if !live_ecc_valid {
         return status::NOT_SUPPORTED;
+    }
+    if let Some((provider, gpu_id)) = faults
+        && let Some(ring) = provider.fbpa_fault_ring_into(gpu_id, &mut params[8..1544])
+    {
+        if ring.valid {
+            let limit = ring
+                .stored
+                .min(crate::gpu::gp100_fbpa_ecc::FBPA_ECC_RING_SLOTS as u8);
+            put(params, 0x00, u32::from(limit));
+            put(params, 0x04, ring.total);
+            return status::OK;
+        }
+        if geo.is_gp100 && geo.dram_ecc_enabled {
+            return status::NOT_SUPPORTED;
+        }
     }
     let parts = geo.partition_count.min(16) as usize;
     let subps = geo.subpartition_count.min(2) as usize;
@@ -2249,8 +2299,9 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
         let phys = nth_active_phys_fbpa(active_subp_mask, p);
         let mut s = 0usize;
         while s < subps {
-            if is_subp_active(active_subp_mask, phys, s) && !geo.ecc_disabled_known {
-                // stock divergence SD-148: latest fault-address entries are not tracked; fail closed on nonzero errors.
+            if is_subp_active(active_subp_mask, phys, s) {
+                // stock divergence SD-148: without a GP100 fault sample, latest fault-address
+                // entries are not tracked; fail closed on nonzero errors.
                 if per_subp_sbe[phys][s] != 0 || per_subp_dbe[phys][s] != 0 {
                     return status::NOT_SUPPORTED;
                 }
@@ -22879,14 +22930,22 @@ pub(crate) mod tests {
         put(&mut addr, 0, 0);
         put(&mut addr, 4, 0);
         assert_eq!(
-            fb_c0e1_get_ecc_addresses(disabled, 0, false, &counts, &mut addr),
+            fb_c0e1_get_ecc_addresses(disabled, 0, false, &counts, None, false, &mut addr),
             status::OK
         );
         assert_eq!(get(&addr, 8), 0);
         assert_eq!(&addr[12..76], &[0xa5u8; 64]);
         let mut latest = [0xa5u8; 1544];
         assert_eq!(
-            fb_c0e1_get_latest_ecc_addresses(disabled, 0, false, &counts, &counts, &mut latest),
+            fb_c0e1_get_latest_ecc_addresses(
+                disabled,
+                0,
+                false,
+                &counts,
+                &counts,
+                None,
+                &mut latest,
+            ),
             status::OK
         );
         assert!(latest.iter().all(|&byte| byte == 0));
@@ -22900,14 +22959,14 @@ pub(crate) mod tests {
         put(&mut addr, 0, 0);
         put(&mut addr, 4, 0);
         assert_eq!(
-            fb_c0e1_get_ecc_addresses(unknown, 0, false, &zero, &mut addr),
+            fb_c0e1_get_ecc_addresses(unknown, 0, false, &zero, None, false, &mut addr),
             status::NOT_SUPPORTED
         );
         assert_eq!(&addr[..8], &[0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(addr[8..].iter().all(|&byte| byte == 0x5a));
         let mut latest = [0x5au8; 1544];
         assert_eq!(
-            fb_c0e1_get_latest_ecc_addresses(unknown, 0, false, &zero, &zero, &mut latest),
+            fb_c0e1_get_latest_ecc_addresses(unknown, 0, false, &zero, &zero, None, &mut latest,),
             status::NOT_SUPPORTED
         );
         assert!(latest.iter().all(|&byte| byte == 0x5a));
@@ -22932,21 +22991,414 @@ pub(crate) mod tests {
 
         let mut buf = [0xa5u8; 1544];
         assert_eq!(
-            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, false, &zero, &zero, &mut buf),
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, false, &zero, &zero, None, &mut buf),
             status::NOT_SUPPORTED
         );
         assert!(buf.iter().all(|&b| b == 0xa5));
 
         assert_eq!(
-            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &sbe, &zero, &mut buf),
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &sbe, &zero, None, &mut buf),
             status::NOT_SUPPORTED
         );
         assert!(buf.iter().all(|&b| b == 0xa5));
 
         assert_eq!(
-            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &zero, &zero, &mut buf),
+            fb_c0e1_get_latest_ecc_addresses(geo, 0x3, true, &zero, &zero, None, &mut buf),
             status::OK
         );
+        assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn c0e1_ecc_addresses_uses_gp100_fault_fifo_bounds_clamp_and_zero_count() {
+        let mut geo = C0e1EccGeometry {
+            partition_count: 3,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: true,
+            is_gp100: true,
+            geometry_valid: true,
+            ecc_disabled_known: false,
+            ltc_valid: true,
+        };
+        // Sparse floorswept mask 0xf3: logical 1 -> physical 2.
+        let active_subp_mask = 0xf3;
+        let mut faults = crate::gpu::gp100_fbpa_ecc::FbpaFaultState::EMPTY;
+        faults.valid = true;
+        faults.valid_subp_mask = active_subp_mask;
+        faults.sbe_count[2][1] = 20;
+        let mut i = 0u32;
+        while (i as usize) < crate::gpu::gp100_fbpa_ecc::FBPA_ECC_FIFO_CAP {
+            faults.sbe_fifo[2][1][i as usize] = 0x100 + i;
+            i += 1;
+        }
+        faults.dbe_count[2][1] = 2;
+        faults.dbe_fifo[2][1][0] = 0xbeef_0001;
+        faults.dbe_fifo[2][1][1] = 0xbeef_0002;
+        let zero = [[0u64; 2]; 16];
+
+        let mut sbe = [0xa5u8; 76];
+        put(&mut sbe, 0x00, 1); // logical partition 1 -> physical 2
+        put(&mut sbe, 0x04, 1);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut sbe,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&sbe, 0x08), 16);
+        let mut i = 0u32;
+        while i < 16 {
+            assert_eq!(get(&sbe, 0x0c + (i as usize) * 4), 0x100 + i);
+            i += 1;
+        }
+
+        let mut dbe = [0xa5u8; 76];
+        put(&mut dbe, 0x00, 1);
+        put(&mut dbe, 0x04, 1);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                true,
+                &mut dbe,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&dbe, 0x08), 2);
+        assert_eq!(get(&dbe, 0x0c), 0xbeef_0001);
+        assert_eq!(get(&dbe, 0x10), 0xbeef_0002);
+        assert!(dbe[0x14..].iter().all(|&b| b == 0xa5));
+
+        // Zero count leaves the 16 address slots untouched.
+        let mut empty = [0xa5u8; 76];
+        put(&mut empty, 0x00, 0);
+        put(&mut empty, 0x04, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut empty,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&empty, 0x08), 0);
+        assert!(empty[0x0c..].iter().all(|&b| b == 0xa5));
+
+        // Bounds and active mapping are checked before the FIFO lookup.
+        let mut out_of_range = [0xa5u8; 76];
+        put(&mut out_of_range, 0x00, 3);
+        put(&mut out_of_range, 0x04, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut out_of_range,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert!(out_of_range[8..].iter().all(|&b| b == 0xa5));
+
+        let mut bad_subp = [0xa5u8; 76];
+        put(&mut bad_subp, 0x00, 0);
+        put(&mut bad_subp, 0x04, 2);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut bad_subp,
+            ),
+            status::INVALID_ARGUMENT
+        );
+
+        // Mask 0x4f enables physical FBPAs 0, 1 and 3 with partition 3 half-width, so
+        // logical 2 -> physical 3 and physical 3 subpartition 1 is inactive.
+        let mut inactive = [0xa5u8; 76];
+        put(&mut inactive, 0x00, 2);
+        put(&mut inactive, 0x04, 1);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                0x4f,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut inactive,
+            ),
+            status::INVALID_ARGUMENT
+        );
+
+        // Invalid GP100 fault state fails closed and leaves the buffer untouched.
+        faults.valid = false;
+        let mut invalid = [0xa5u8; 76];
+        put(&mut invalid, 0x00, 0);
+        put(&mut invalid, 0x04, 0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut invalid,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(invalid[8..].iter().all(|&b| b == 0xa5));
+
+        // ECC disabled: the GP100 fault state is not required and the base zero-count reply stands.
+        geo.dram_ecc_enabled = false;
+        geo.ltc_ecc_enabled = false;
+        let mut ecc_off = [0xa5u8; 76];
+        ecc_off[0..8].fill(0);
+        assert_eq!(
+            fb_c0e1_get_ecc_addresses(
+                geo,
+                active_subp_mask,
+                true,
+                &zero,
+                Some((&faults, 0)),
+                false,
+                &mut ecc_off,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&ecc_off, 0x08), 0);
+        assert!(ecc_off[0x0c..].iter().all(|&b| b == 0xa5));
+    }
+
+    fn gp100_latest_ring_geo() -> C0e1EccGeometry {
+        C0e1EccGeometry {
+            partition_count: 1,
+            subpartition_count: 2,
+            ltc_slice_count: 2,
+            dram_ecc_enabled: true,
+            ltc_ecc_enabled: true,
+            is_gp100: true,
+            geometry_valid: true,
+            ecc_disabled_known: false,
+            ltc_valid: true,
+        }
+    }
+
+    fn gp100_valid_ring_strap() -> crate::gpu::gp100_fbpa_ecc::FbpaRingStrap {
+        crate::gpu::gp100_fbpa_ecc::FbpaRingStrap::from_registers(0x10, 0x2, 0x2, 0x0200_9000, 3)
+    }
+
+    #[test]
+    fn c0e1_latest_ecc_addresses_fails_closed_on_invalid_ring_or_gp100_state() {
+        use crate::gpu::gp100_fbpa_ecc::{FbpaFaultState, FbpaRingStrap, FbpaRingStrapState};
+        let geo = gp100_latest_ring_geo();
+        let mut sbe = [[0u64; 2]; 16];
+        sbe[0][0] = 5;
+        let zero = [[0u64; 2]; 16];
+        let mut faults = FbpaFaultState::EMPTY;
+        faults.valid = true;
+        faults.ring_strap = FbpaRingStrapState::Valid(gp100_valid_ring_strap());
+
+        // Valid state and strap with an empty ring returns the stock zero reply even with nonzero counts.
+        let mut buf = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &sbe,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::OK
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // An unavailable strap capture fails closed and leaves the caller buffer untouched.
+        faults.ring_strap = FbpaRingStrapState::Unavailable;
+        buf.fill(0xa5);
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &sbe,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        // A captured strap that fails a key precondition is refused the same way.
+        faults.ring_strap = FbpaRingStrapState::Refused(FbpaRingStrap {
+            m2245c: 4,
+            ..gp100_valid_ring_strap()
+        });
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &sbe,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+
+        // Unavailable GP100 fault state is fail-closed too.
+        faults.ring_strap = FbpaRingStrapState::Valid(gp100_valid_ring_strap());
+        faults.valid = false;
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &zero,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::NOT_SUPPORTED
+        );
+        assert!(buf.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn c0e1_latest_ecc_addresses_copies_ring_oldest_to_newest_with_wrap_and_limit() {
+        use crate::gpu::gp100_fbpa_ecc::{
+            FbpaFaultState, FbpaRingSlot, FbpaRingStrapState, FBPA_ECC_RING_SLOTS,
+        };
+        let geo = gp100_latest_ring_geo();
+        let zero = [[0u64; 2]; 16];
+        let mut faults = FbpaFaultState::EMPTY;
+        faults.valid = true;
+        faults.ring_strap = FbpaRingStrapState::Valid(gp100_valid_ring_strap());
+
+        // 40 events total: stored clamps to 32, next wraps to 8. Slot i has addr 0x2000+i.
+        let mut slot = 0usize;
+        while slot < FBPA_ECC_RING_SLOTS {
+            faults.ring_slots[slot] = FbpaRingSlot {
+                key: 0x1000_0000u64 + slot as u64,
+                addr: 0x2000 + slot as u32,
+                aux: slot as u32,
+                zero: 0,
+                partition: 0,
+                subpartition: slot as u32 & 1,
+                normal: slot as u32 & 1,
+                alt20: 0x20 + slot as u32,
+                alt24: 0,
+                alt28: 0x40 + slot as u32,
+                pad2c: 0,
+            };
+            slot += 1;
+        }
+        faults.ring_total = 40;
+        faults.ring_next = 8;
+        faults.ring_stored = 32;
+
+        let mut buf = [0xa5u8; 1544];
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &zero,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x00), 32);
+        assert_eq!(get(&buf, 0x04), 40);
+        // Oldest-to-newest starts at next (8): 8..31 then 0..7.
+        let mut i = 0usize;
+        while i < FBPA_ECC_RING_SLOTS {
+            let expected_slot = (8 + i) & 31;
+            let off = 8 + i * 0x30;
+            assert_eq!(get(&buf, off), 0x1000_0000 + expected_slot as u32);
+            assert_eq!(get(&buf, off + 0x08), 0x2000 + expected_slot as u32);
+            assert_eq!(get(&buf, off + 0x0c), expected_slot as u32);
+            assert_eq!(get(&buf, off + 0x10), 0);
+            assert_eq!(get(&buf, off + 0x14), 0);
+            assert_eq!(get(&buf, off + 0x18), expected_slot as u32 & 1);
+            assert_eq!(get(&buf, off + 0x1c), expected_slot as u32 & 1);
+            assert_eq!(get(&buf, off + 0x20), 0x20 + expected_slot as u32);
+            assert_eq!(get(&buf, off + 0x24), 0);
+            assert_eq!(get(&buf, off + 0x28), 0x40 + expected_slot as u32);
+            assert_eq!(get(&buf, off + 0x2c), 0);
+            i += 1;
+        }
+
+        // Fewer than 32 stored starts at slot 0 and zeroes the unused payload tail.
+        faults.ring_total = 2;
+        faults.ring_next = 2;
+        faults.ring_stored = 2;
+        buf.fill(0xa5);
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &zero,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x00), 2);
+        assert_eq!(get(&buf, 0x04), 2);
+        assert_eq!(get(&buf, 8), 0x1000_0000);
+        assert_eq!(get(&buf, 8 + 0x30), 0x1000_0001);
+        assert!(buf[8 + 2 * 0x30..].iter().all(|&b| b == 0));
+
+        // Stored == 0 returns the zeroed reply with total reported.
+        faults.ring_total = 0;
+        faults.ring_next = 0;
+        faults.ring_stored = 0;
+        buf.fill(0xa5);
+        assert_eq!(
+            fb_c0e1_get_latest_ecc_addresses(
+                geo,
+                0x3,
+                true,
+                &zero,
+                &zero,
+                Some((&faults, 0)),
+                &mut buf,
+            ),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x00), 0);
+        assert_eq!(get(&buf, 0x04), 0);
         assert!(buf.iter().all(|&b| b == 0));
     }
 
