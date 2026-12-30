@@ -130,6 +130,7 @@ pub mod gp100_pmu_survey;
 pub mod gp100_pmu_tables;
 pub mod gp100_pmu_volt_therm_clk;
 pub mod gp100_power_sensor;
+pub mod gp100_rail_target;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_secure_boot;
