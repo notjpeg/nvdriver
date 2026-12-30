@@ -64,6 +64,8 @@ pub const VOLTAGE_AT_REST: Voltage = [
     0xa0, 0x50, 0xa0, 0x3b, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000,
 ];
 pub const BOOT_VECTOR: u32 = 0x100;
+/// The rail voltages a P100 reads back at rest: both rails at 668.75 mV.
+pub const RAILS_AT_REST: [u32; 2] = [668_750, 668_750];
 
 /// What the PMU's firmware does wrong.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -181,8 +183,8 @@ pub struct Card {
     /// Optional reply to an `RM_PMU_UNIT_I2C` RX_QUEUE request: `(7-bit address, register) -> word`
     /// written big-endian at the I2C surface offset before the answer is posted.
     pub i2c_reply: Option<fn(u8, u8) -> u16>,
-    /// Rail replies of a read-only PMU survey, in µV.
-    pub survey_rails_uv: [u32; 2],
+    /// What `VOLT_RAIL_GET_VOLTAGE` answers for each rail, in microvolts.
+    pub rails_uv: [u32; 2],
     /// Clock replies of a read-only PMU survey, in the order of `gp100_pmu_survey::DOMAINS`.
     pub survey_clocks_khz: [u32; 4],
     messages: u32,
@@ -251,7 +253,7 @@ impl Card {
             back_at: None,
             requests: Vec::new(),
             i2c_reply: None,
-            survey_rails_uv: [668_750, 668_750],
+            rails_uv: RAILS_AT_REST,
             survey_clocks_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
             messages: 0,
             firmware_started_at: 0,
@@ -424,8 +426,8 @@ impl Card {
         self.requests.push(call);
         match (call.0, call.1) {
             (0x0e, 0x04) => {
-                let rail = self.surface_get(request + 0x14) as usize;
-                let uv = self.survey_rails_uv.get(rail).copied().unwrap_or(0);
+                let rail = usize::from(flag);
+                let uv = self.rails_uv.get(rail).copied().unwrap_or(0);
                 self.surface_put(request + 0x10, &uv.to_le_bytes());
             }
             (0x0d, 0x09) => {

@@ -416,11 +416,25 @@ Existing entries keep their original numbers.
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. The default start
-  then shuts the transport down; `start_keeping_transport` keeps it ready only for read-only post-start
-  `RM_PMU_UNIT_I2C` receive requests through `PostStart`. Such a request requires a ready transport, a full clean caller
-  reply and no irregular message, compares the same voltage baseline during its waits and at the end, and stops the PMU
-  and marks the session like a failed start on any error. The caller shuts the transport down before `stop`. No clock,
-  voltage, power or fan write is sent. No register of the board's two voltage regulators is written.
+  then shuts the transport down; `start_keeping_transport` keeps it ready for post-start requests through `PostStart`.
+  By default `PostStart` is read-only and accepts only `RM_PMU_UNIT_I2C` receive requests. In the read-only path such a
+  request requires a ready transport, a full clean caller reply and no irregular message, compares the same voltage
+  baseline during its waits and at the end, and stops the PMU and marks the session like a failed start on any error.
+  `Session::post_start_write` and `VoltageGuard` add an explicit write mode with its own allowlist: exact
+  `VOLT_SET_VOLTAGE`, `VOLT_LOAD`, `VOLT_RAIL_GET_VOLTAGE`, `VOLT_SANITY_CHECK`, `CLK_LOAD`, `CLK_SET`, `CLK_MEASURE`
+  and `BOARDOBJ_GRP_CMD` table SET/copy-out requests for the known VOLT, THERM, CLK, PERF and PMGR group classes, plus
+  the existing I2C receive request; any other unit, function, length or envelope is refused before the transport.
+  `boardobj_group_request` builds only the 0x14-byte envelope with byte 4 left zero for the transport's status preset,
+  and `PostStart::write_surface` writes pre-encoded caller bytes to the surface after bounds, alignment and non-empty
+  word checks. No table bytes are fabricated and there is no live caller. Every request, in either mode, requires a
+  ready transport, a full clean caller reply, no irregular or rejected message and no Falcon halt; the caller shuts the
+  transport down before `stop`. In the write mode a `VOLT_SET_VOLTAGE` target must lie in its rail's allowed window and
+  becomes the new baseline only after a `VOLT_RAIL_GET_VOLTAGE` reply equals it; a readback outside the window or
+  different from the baseline or pending target marks the session `distrusted`. Any post-start failure shuts the
+  transport down, stops the PMU and marks the session like a failed start; no request is accepted after it. A caller
+  that changed clocks or rails restores the boot point through its `PostStart` handle and verifies it before shutting
+  the transport down and calling `stop`. No power or fan register is written. No register of the board's two voltage
+  regulators is written in the read-only path.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
@@ -443,20 +457,22 @@ Existing entries keep their original numbers.
   session. A bounded runtime stop clears the cancellation once it owns `runtime_lock` and its stop request has
   been posted, while a stop still waiting on `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. No unload image for GP100 is known in 580.178.04. No channel has been validated on hardware behind this
-  start, nor another memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
-  memory, and whether that is good would only show after it is protected. What stock does about a retired page there is
-  not known. After the driver's shutdown callback nobody would stop the firmware again, and the region would stay
-  protected.
+  damage the card. The write mode has no live caller, no validated P100 clock/voltage/thermal table encoders and no
+  hardware run of a move or restore yet. No unload image for GP100 is known in 580.178.04. No channel has been
+  validated on hardware behind this start, nor another memory clock. The firmware may use the sensor's I2C bus. The
+  region has one place here, at the end of the video memory, and whether that is good would only show after it is
+  protected. What stock does about a retired page there is not known. After the driver's shutdown callback nobody
+  would stop the firmware again, and the region would stay protected.
 - **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
 - **Suspect it when:** with `gp100_signed_gr=1` a CUDA context is not created, an open fails with a `gp100_signed_gr:`
   line in the kernel log or no board power is shown; a P100 is slower than with the stock driver or stays at one clock;
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
   still protected and the stock driver cannot start the card).
-- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
-  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
+- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`, `check_read_only`, `check_write_request`,
+  `boardobj_group_request`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs` (`check`),
+  `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `PostStart`, `VoltageGuard`, `Session::distrusted`,
+  `Session::voltage_changed`, `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). If the golden graphics context

@@ -691,8 +691,9 @@ pub(super) struct SignedGr {
     topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
-    /// The session and the transport kept ready by the start; [`retire`] shuts the transport down
-    /// before [`secure_boot::stop`].
+    /// The session and the transport kept ready by the start; a write session restores the boot
+    /// clocks and rail voltages through its post-start handle and verifies them before [`retire`]
+    /// shuts the transport down and then calls [`secure_boot::stop`].
     pmu: Heap<PmuSession>,
 }
 
@@ -1188,7 +1189,9 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, mut gr: SignedGr) -> Result
         mut pmu,
         ..
     } = gr;
-    // The caller contract: the retained transport is shut down before the start is stopped.
+    // The caller contract: a write session first restores the boot point through its post-start
+    // handle and verifies it (no live caller yet), then the retained transport is shut down before
+    // the start is stopped.
     pmu.get().transport.shut_down();
     let session = &mut pmu.get().session;
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
