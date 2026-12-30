@@ -4,6 +4,7 @@ use super::gp100_power_sensor::{
     allowed_pointer, board_mw, bus_reg, shunt_reg, Layout, Reading, DIE_ID_INA3221, MFG_ID_TI,
     REG_DIE_ID, REG_MFG_ID,
 };
+use super::gp100_secure_boot::{Error as PostStartError, Host, PostStart};
 use super::pmgr_i2c::{ina3221_read_board_power_with, I2cError, Ina3221Reading};
 use super::pmu_fbq::{self, Queue, Transport};
 use crate::mmu::{gp106_sec2, K4};
@@ -15,6 +16,8 @@ pub const RPC_RX_BYTES: usize = 0x20;
 pub const SCRATCH_ALIGNED_REG16_BYTES: usize = 4;
 /// Offset in the PMU super-surface where `RX_QUEUE` returns read payload bytes (`_nv013725rm` `+0x1b8f0`).
 pub const SURFACE_I2C_OFFSET: u32 = 0x1_b8f0;
+/// I2C clock for the P100 board power sensor (the recorded stock speed).
+pub const P100_I2C_SPEED_KHZ: u16 = 100;
 
 const RX_FLAGS_BASE: u32 = 0x0f;
 const FLAGS_INDEX_LEN_SHIFT: u32 = 5;
@@ -138,6 +141,26 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
     layout: &Layout,
     speed_khz: u16,
 ) -> Result<P100BoardPower, I2cError> {
+    p100_read_board_power_with(
+        &mut |port, addr_7bit, reg, speed| {
+            pmu_i2c_read_reg16_be(io, transport, port, addr_7bit, reg, speed)
+        },
+        layout,
+        speed_khz,
+    )
+}
+
+/// [`p100_read_board_power`] over a caller-supplied register reader: `read` is called for each
+/// of the six read-only registers, in the same order. A retained post-start session passes
+/// [`post_start_i2c_read_reg16`] here.
+pub fn p100_read_board_power_with<R>(
+    read: &mut R,
+    layout: &Layout,
+    speed_khz: u16,
+) -> Result<P100BoardPower, I2cError>
+where
+    R: FnMut(u32, u8, u8, u16) -> Result<u16, I2cError>,
+{
     let port = u32::from(layout.port);
     let primary_sensor = layout.board[0].sensor;
     let primary = layout
@@ -148,8 +171,8 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
     if layout.board[1].sensor != primary_sensor {
         return Err(I2cError::InvalidSample);
     }
-    let mfg_id = pmu_i2c_read_reg16_be(io, transport, port, primary, REG_MFG_ID, speed_khz)?;
-    let die_id = pmu_i2c_read_reg16_be(io, transport, port, primary, REG_DIE_ID, speed_khz)?;
+    let mfg_id = read(port, primary, REG_MFG_ID, speed_khz)?;
+    let die_id = read(port, primary, REG_DIE_ID, speed_khz)?;
     let mut inputs = [Reading::default(); 2];
     for (k, input) in layout.board.iter().enumerate() {
         if input.input > 2 {
@@ -164,11 +187,11 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
         if !allowed_pointer(shunt) || !allowed_pointer(bus) {
             return Err(I2cError::InvalidSample);
         }
-        let shunt_raw = pmu_i2c_read_reg16_be(io, transport, port, sensor.addr, shunt, speed_khz)?;
+        let shunt_raw = read(port, sensor.addr, shunt, speed_khz)?;
         if shunt_raw == 0xffff {
             return Err(I2cError::InvalidSample);
         }
-        let bus_raw = pmu_i2c_read_reg16_be(io, transport, port, sensor.addr, bus, speed_khz)?;
+        let bus_raw = read(port, sensor.addr, bus, speed_khz)?;
         if bus_raw == 0xffff {
             return Err(I2cError::InvalidSample);
         }
@@ -181,6 +204,44 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
         inputs,
         total_mw,
     })
+}
+
+/// Reads a big-endian 16-bit register through a retained post-start session's read-only
+/// `RM_PMU_UNIT_I2C` request. A firmware NACK (`0x30`/`0x31`) is a sensor-level failure that
+/// leaves the session running for the poller's retry; a firmware timeout or bus error marks
+/// the session failed and stops the PMU firmware, as does any transport, framing or voltage
+/// failure inside [`PostStart`].
+#[inline(never)]
+pub fn post_start_i2c_read_reg16<H: Host>(
+    post: &mut PostStart<'_, '_>,
+    host: &mut H,
+    port: u32,
+    addr_7bit: u8,
+    reg: u8,
+    speed_khz: u16,
+) -> Result<u16, I2cError> {
+    if port >= super::pmgr_i2c::PMGR_I2C_MAX_PORTS {
+        return Err(I2cError::InvalidPort);
+    }
+    let mut req = encode_rx_reg16(port, addr_7bit, reg, speed_khz);
+    let (status, fw_status) = match post.call_reply(host, &mut req, SCRATCH_ALIGNED_REG16_BYTES) {
+        Ok(reply) => reply,
+        Err(PostStartError::Timeout) => return Err(I2cError::Timeout),
+        Err(_) => return Err(I2cError::BusError),
+    };
+    if status != NvStatus::OK {
+        let error = map_pmu_status(status, fw_status);
+        if error != I2cError::NoAck {
+            post.fail(host, PostStartError::PmuFirmware);
+        }
+        return Err(error);
+    }
+    let mut raw = [0u8; 4];
+    match post.read(host, SURFACE_I2C_OFFSET, &mut raw) {
+        Ok(()) => Ok(u16::from_be_bytes([raw[0], raw[1]])),
+        Err(PostStartError::Timeout) => Err(I2cError::Timeout),
+        Err(_) => Err(I2cError::BusError),
+    }
 }
 
 /// Consecutive sensor-level failures (NACK, bad IDs, implausible reading) before polling stops.
@@ -304,6 +365,16 @@ impl P100PowerPoller {
         P100Poll::Stopped(reason)
     }
 
+    /// Stops polling with `reason`; a poller that had already stopped returns
+    /// [`P100Poll::AlreadyStopped`] and keeps its first reason.
+    pub fn stop(&mut self, reason: u8) -> P100Poll {
+        if self.stopped.is_some() {
+            P100Poll::AlreadyStopped
+        } else {
+            self.stop_now(reason)
+        }
+    }
+
     /// Reads the board power once. Does nothing after a stop.
     pub fn poll<S: pmu_fbq::Io>(
         &mut self,
@@ -319,7 +390,26 @@ impl P100PowerPoller {
         if transport.has_failed() {
             return self.stop_now(P100_STOP_TRANSPORT);
         }
-        match p100_read_board_power(io, transport, layout, speed_khz) {
+        self.poll_with(
+            |port, addr_7bit, reg, speed| {
+                pmu_i2c_read_reg16_be(io, transport, port, addr_7bit, reg, speed)
+            },
+            layout,
+            speed_khz,
+        )
+    }
+
+    /// Reads the board power once over a caller-supplied register reader. Does nothing after a
+    /// stop.
+    pub fn poll_with<R>(&mut self, mut read: R, layout: &Layout, speed_khz: u16) -> P100Poll
+    where
+        R: FnMut(u32, u8, u8, u16) -> Result<u16, I2cError>,
+    {
+        if self.stopped.is_some() {
+            return P100Poll::AlreadyStopped;
+        }
+        self.last_error = None;
+        match p100_read_board_power_with(&mut read, layout, speed_khz) {
             Ok(reading) => {
                 if reading.mfg_id != MFG_ID_TI || reading.die_id != DIE_ID_INA3221 {
                     return self.sensor_failure(P100_STOP_IDENTITY);

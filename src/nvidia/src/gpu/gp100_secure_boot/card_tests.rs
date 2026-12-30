@@ -16,8 +16,8 @@ use crate::{
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
         pmu_fbq::{
             tests::{init_message, message_element},
-            Transport, COMMAND_ELEMENT, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET,
-            REQUEST_OFFSET,
+            Transport, COMMAND_ELEMENT, ELEMENTS, LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD,
+            MSGQ_OFFSET, REQUEST_OFFSET,
         },
         pmu_irq_service::{BIT_HALT, BIT_MESSAGE, IRQSTAT},
     },
@@ -89,6 +89,8 @@ pub enum Wrong {
     Event(usize),
     /// The answer to request `.0` has a bad checksum.
     Irregular(usize),
+    /// The answer to request `.0` carries this firmware status byte.
+    FwStatus(u8, usize),
     /// The PMU halts at request `.0`.
     Halts(usize),
     /// The voltage moves `.0` ms after the start.
@@ -176,6 +178,9 @@ pub struct Card {
     /// Unit, function and the first parameter of every request to the PMU's firmware, and its reset
     /// flag.
     pub requests: Vec<(u8, u8, u32, u8)>,
+    /// Optional reply to an `RM_PMU_UNIT_I2C` RX_QUEUE request: `(7-bit address, register) -> word`
+    /// written big-endian at the I2C surface offset before the answer is posted.
+    pub i2c_reply: Option<fn(u8, u8) -> u16>,
     messages: u32,
     firmware_started_at: u64,
 }
@@ -241,6 +246,7 @@ impl Card {
             blip: None,
             back_at: None,
             requests: Vec::new(),
+            i2c_reply: None,
             messages: 0,
             firmware_started_at: 0,
         }
@@ -371,10 +377,10 @@ impl Card {
     }
 
     fn post(&mut self, message: &[u8]) {
-        let index = self.messages;
+        let index = self.messages % ELEMENTS;
         self.messages += 1;
         self.surface_put(MSGQ_OFFSET + index * MESSAGE_ELEMENT, message);
-        self.set(MSGQ_HEAD, index + 1);
+        self.set(MSGQ_HEAD, (index + 1) % ELEMENTS);
         self.set(IRQSTAT, BIT_MESSAGE);
     }
 
@@ -400,7 +406,7 @@ impl Card {
 
     /// A command queue's head moved: take the command and answer it.
     fn take_command(&mut self, head: u32) {
-        let element = LPQ_OFFSET + (head - 1) * COMMAND_ELEMENT;
+        let element = LPQ_OFFSET + (head + ELEMENTS - 1) % ELEMENTS * COMMAND_ELEMENT;
         let sequence = (self.surface_get(element + 8) >> 24) as u8;
         let request = element + REQUEST_OFFSET;
         let word = self.surface_get(request);
@@ -410,6 +416,12 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
+        if let Some(reply) = self.i2c_reply {
+            let addr7 = ((parameter & 0xff) >> 1) as u8;
+            let reg = self.surface_get(request + 0x18) as u8;
+            let value = reply(addr7, reg);
+            self.surface_put(0x1_b8f0, &[(value >> 8) as u8, value as u8, 0, 0]);
+        }
         let number = index as u16 + 1;
         let flags = if self.wrong == Wrong::Short(index) {
             2
@@ -428,6 +440,13 @@ impl Card {
             Wrong::Refuses(at) if at == index => {
                 let status = self.surface_get(request + 4) | 1 << 8;
                 self.surface_put(request + 4, &status.to_le_bytes());
+            }
+            Wrong::FwStatus(status, at) if at == index => {
+                let word = self.surface_get(request + 4) & 0xff;
+                self.surface_put(
+                    request + 4,
+                    &((word | u32::from(status) << 8).to_le_bytes()),
+                );
             }
             Wrong::VoltageAt(at) if at == index => self.change_voltage(),
             _ => {}
