@@ -2807,6 +2807,9 @@ bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
 static u32 fixture_gv100_cg;
 void fixture_gv100_cg_set(u32 value) { fixture_gv100_cg = value; }
 u32 nv_rs_gv100_cg(void) { return fixture_gv100_cg; }
+static bool fixture_gp100_pmu_i2c;
+void fixture_gp100_pmu_i2c_set(bool on) { fixture_gp100_pmu_i2c = on; }
+bool nv_rs_gp100_pmu_i2c(void) { return fixture_gp100_pmu_i2c; }
 u32 nv_rs_gp100_stop_reason(void *);
 int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }

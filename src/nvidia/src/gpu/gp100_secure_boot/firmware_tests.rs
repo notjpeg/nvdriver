@@ -1044,6 +1044,163 @@ fn a_keeping_start_that_fails_shuts_the_transport_down() {
     }
 }
 
+fn p100_power_layout() -> crate::gpu::gp100_power_sensor::Layout {
+    use crate::gpu::gp100_power_sensor::{Input, Layout, Sensor};
+    Layout {
+        port: 2,
+        sensors: [
+            Sensor {
+                addr: 0x40,
+                shunt_q8: [0x200; 3],
+            },
+            Sensor {
+                addr: 0x41,
+                shunt_q8: [0x100, 0x100, 0x66],
+            },
+        ],
+        board: [
+            Input {
+                sensor: 0,
+                input: 0,
+            },
+            Input {
+                sensor: 0,
+                input: 2,
+            },
+        ],
+        board_offset_ma: 400,
+    }
+}
+
+fn p100_card_reply(addr: u8, reg: u8) -> u16 {
+    use crate::gpu::gp100_power_sensor::{DIE_ID_INA3221, MFG_ID_TI};
+    match (addr, reg) {
+        (0x40, 0xfe) => MFG_ID_TI,
+        (0x40, 0xff) => DIE_ID_INA3221,
+        (0x40, 0x01) => 10 << 3,
+        (0x40, 0x02) => 1542 << 3,
+        (0x40, 0x05) => 108 << 3,
+        (0x40, 0x06) => 1541 << 3,
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_post_start_i2c_read_classifies_sensor_and_firmware_failures() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        card.surface_put(SURFACE_I2C_OFFSET, &[0x54, 0x49, 0, 0]);
+        {
+            let mut post = session.post_start(transport).unwrap();
+            assert_eq!(
+                pmu_i2c::post_start_i2c_read_reg16(&mut post, card, 2, 0x40, 0xfe, 100),
+                Ok(0x5449)
+            );
+        }
+        // A sensor NACK is a clean firmware reply: the session stays running for a retry.
+        card.wrong = Wrong::FwStatus(0x30, 4);
+        {
+            let mut post = session.post_start(transport).unwrap();
+            assert_eq!(
+                pmu_i2c::post_start_i2c_read_reg16(&mut post, card, 2, 0x40, 0xfe, 100),
+                Err(crate::gpu::pmgr_i2c::I2cError::NoAck)
+            );
+        }
+        assert!(session.pmu_runs() && !session.distrusted() && !session.unreadable());
+        assert!(card.pmu_live);
+        // A firmware timeout is immediate and fails the session closed.
+        card.wrong = Wrong::FwStatus(0x33, 5);
+        {
+            let mut post = session.post_start(transport).unwrap();
+            assert_eq!(
+                pmu_i2c::post_start_i2c_read_reg16(&mut post, card, 2, 0x40, 0xfe, 100),
+                Err(crate::gpu::pmgr_i2c::I2cError::Timeout)
+            );
+        }
+        assert!(session.distrusted() && !session.voltage_changed() && !session.unreadable());
+        assert!(!session.pmu_runs() && !card.pmu_live);
+        assert!(session.post_start(transport).is_err());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_p100_poller_stops_through_the_retained_post_start_session() {
+    let layout = p100_power_layout();
+    let mut card = Card::new();
+    card.i2c_reply = Some(p100_card_reply);
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut poller = pmu_i2c::P100PowerPoller::new();
+        {
+            let mut post = session.post_start(transport).unwrap();
+            let poll = poller.poll_with(
+                |port, addr, reg, speed| {
+                    pmu_i2c::post_start_i2c_read_reg16(&mut post, card, port, addr, reg, speed)
+                },
+                &layout,
+                100,
+            );
+            match poll {
+                pmu_i2c::P100Poll::Reading(board) => {
+                    let mw = board.total_mw.unwrap();
+                    assert!(mw.abs_diff(34_025) <= 3, "{mw}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // A wrong identity is a sensor-level failure: three strikes stop polling, session stays.
+        card.i2c_reply = Some(|addr, reg| {
+            if reg == 0xfe {
+                0x1234
+            } else {
+                p100_card_reply(addr, reg)
+            }
+        });
+        for _ in 0..pmu_i2c::P100_MAX_SENSOR_FAILURES {
+            let mut post = session.post_start(transport).unwrap();
+            let poll = poller.poll_with(
+                |port, addr, reg, speed| {
+                    pmu_i2c::post_start_i2c_read_reg16(&mut post, card, port, addr, reg, speed)
+                },
+                &layout,
+                100,
+            );
+            if poll != pmu_i2c::P100Poll::Retry {
+                assert_eq!(
+                    poll,
+                    pmu_i2c::P100Poll::Stopped(pmu_i2c::P100_STOP_IDENTITY)
+                );
+            }
+        }
+        assert_eq!(poller.stop_reason(), Some(pmu_i2c::P100_STOP_IDENTITY));
+        assert_eq!(poller.last_mw(), None);
+        assert!(session.pmu_runs() && !session.distrusted() && !session.unreadable());
+        // AlreadyStopped sends nothing.
+        let requests = card.requests.len();
+        {
+            let mut post = session.post_start(transport).unwrap();
+            assert_eq!(
+                poller.poll_with(
+                    |port, addr, reg, speed| {
+                        pmu_i2c::post_start_i2c_read_reg16(&mut post, card, port, addr, reg, speed)
+                    },
+                    &layout,
+                    100,
+                ),
+                pmu_i2c::P100Poll::AlreadyStopped
+            );
+        }
+        assert_eq!(card.requests.len(), requests);
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
 /// Whether the driver's own files fit a start. Prints no content.
 #[test]
 #[ignore = "set NV_RS_GP100_FIRMWARE to gp100.fw and NV_RS_GP100_LINUX_FIRMWARE to nvidia/gp100"]

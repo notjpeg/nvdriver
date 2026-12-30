@@ -534,6 +534,48 @@ impl<'a, H: Host> PmuIo<'a, H> {
         Ok(())
     }
 
+    /// An exchange after the start whose clean reply may carry a firmware refusal: the
+    /// transport, full caller reply, framing and voltage must all be good, and the reply's
+    /// status word and firmware status byte are returned as they are. A transport timeout,
+    /// irregular reply or voltage failure returns the error and records it like [`Self::call`].
+    pub(super) fn call_reply(
+        &mut self,
+        transport: &mut Transport,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<(NvStatus, u8), Error> {
+        check_transport(transport)?;
+        check_request(request, scratch_bytes)?;
+        let outcome = transport.execute_with_scratch_outcome(
+            self,
+            pmu_fbq::Queue::Low,
+            request,
+            scratch_bytes,
+            None,
+        );
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let status = match outcome.status {
+            Ok(status) if status == pmu_fbq::TIMEOUT => return Err(Error::Timeout),
+            Err(status) if status == pmu_fbq::TIMEOUT => return Err(Error::Timeout),
+            Ok(status) => status,
+            Err(_) => return Err(Error::PmuFirmware),
+        };
+        let clean = outcome.published
+            && outcome.has_clean_caller_reply()
+            && transport.is_ready()
+            && !transport.has_failed()
+            && !transport.is_falcon_halted()
+            && transport.irregular_messages == 0
+            && transport.rejected_messages == 0;
+        if !clean {
+            return Err(Error::PmuFirmware);
+        }
+        self.check_voltage()?;
+        Ok((status, request.get(5).copied().unwrap_or(0)))
+    }
+
     /// Reads surface bytes after a request. Bounds and alignment are checked first.
     pub(super) fn read_surface(&mut self, offset: u32, out: &mut [u8]) -> Result<(), Error> {
         let address = surface_address(self.surface, offset, out.len())?;

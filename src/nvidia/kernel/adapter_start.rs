@@ -2781,6 +2781,10 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// end of the runtime: the status with which its registers could not be put back.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_BA_POWER: u32 = 0x4c47_00bf;
+/// P100 board power over the retained PMU I2C session (`gp100_pmu_i2c`): `01xx` layout
+/// refused with the pipeline's `Refusal` discriminant, `020r` polling stopped with the
+/// `P100_STOP_*` reason `r`.
+const NOTE_GP100_PMU_POWER: u32 = 0x4c47_0026;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -4660,17 +4664,39 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 } else {
                     None
                 };
-                let init_power_mw = poll_and_publish_board_power(
+                // Opt-in P100 board power through the signed session's retained PMU I2C
+                // transport (`gp100_pmu_i2c`); off, the board power path is as before.
+                let mut gp100_pmu_power = None;
+                let init_power_mw = match start_gp100_pmu_board_power(
                     lease,
-                    profile.id,
-                    signed.as_ref().and_then(|slot| slot.as_ref().running()),
-                    pmu_i2c.as_mut(),
-                    &mut legacy_ina3221,
+                    pci,
+                    &mut signed,
+                    legacy_ina3221.as_ref(),
                     power_topology.as_ref(),
-                    ba_power.as_mut().map(BaPowerMeter::get_mut),
-                    true,
-                )
-                .flatten();
+                    energy_start_ns,
+                ) {
+                    Some((power, board)) => {
+                        gp100_pmu_power = Some(power);
+                        // SAFETY: the lease keeps `pci` live and no node lock is held.
+                        unsafe {
+                            crate::rmapi_node::update_live_telemetry(
+                                pci, 0, None, board, None, true,
+                            )
+                        };
+                        board.map(|p| p.mw)
+                    }
+                    None => poll_and_publish_board_power(
+                        lease,
+                        profile.id,
+                        signed.as_ref().and_then(|slot| slot.as_ref().running()),
+                        pmu_i2c.as_mut(),
+                        &mut legacy_ina3221,
+                        power_topology.as_ref(),
+                        ba_power.as_mut().map(BaPowerMeter::get_mut),
+                        true,
+                    )
+                    .flatten(),
+                };
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
                     energy_start_ns,
@@ -4776,7 +4802,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
-                                if let Some(_power_mw) = poll_and_publish_board_power(
+                                if gp100_pmu_power.is_some() {
+                                    // P100 board power through the retained PMU I2C session
+                                    // once per second; `check_in_use` below runs after this
+                                    // tick, so no poll overlaps the signed voltage check.
+                                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                                    if let Some(board) = gp100_pmu_power_tick(
+                                        lease,
+                                        pci,
+                                        &mut signed,
+                                        &mut gp100_pmu_power,
+                                        power_topology.as_ref(),
+                                        now_ns,
+                                    ) {
+                                        // SAFETY: the lease keeps `pci` live and no node lock is held.
+                                        unsafe {
+                                            crate::rmapi_node::update_live_telemetry(
+                                                pci, 0, None, board, None, false,
+                                            )
+                                        };
+                                        crate::rmapi_node::add_live_energy_mj(
+                                            energy_gpu_id,
+                                            energy.record(now_ns, board.map(|p| p.mw)),
+                                        );
+                                    }
+                                } else if let Some(_power_mw) = poll_and_publish_board_power(
                                     lease,
                                     profile.id,
                                     signed.as_ref().and_then(|slot| slot.as_ref().running()),
@@ -4983,6 +5033,226 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+/// How often P100 board power is polled through the retained PMU I2C session.
+#[cfg(not(nv_rs_edu_guest))]
+const GP100_PMU_POWER_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// The P100 board power state during one legacy runtime: the next 1 s poll, the last good
+/// reading kept across sensor-level retries, and whether polling is still active.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gp100PmuPower {
+    next_poll_ns: u64,
+    last: Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
+    active: bool,
+    layout: nv_rs_core::gpu::gp100_power_sensor::Layout,
+    device: u8,
+}
+
+/// The live-power publication for one P100 poller outcome and whether polling goes on. A
+/// retry keeps the last good reading; a stop clears it and sends nothing further.
+#[cfg(not(nv_rs_edu_guest))]
+fn gp100_pmu_power_telemetry(
+    poll: nv_rs_core::gpu::pmu_i2c::P100Poll,
+    last: &mut Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
+    make: impl Fn(&nv_rs_core::gpu::pmu_i2c::P100BoardPower) -> nv_rs_core::rmapi::nvml_ctrl::BoardPower,
+) -> (Option<Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>>, bool) {
+    use nv_rs_core::gpu::pmu_i2c::P100Poll;
+    match poll {
+        P100Poll::Reading(board) => {
+            let power = make(&board);
+            *last = Some(power);
+            (Some(Some(power)), true)
+        }
+        P100Poll::Retry => (Some(*last), true),
+        P100Poll::Stopped(_) | P100Poll::AlreadyStopped => {
+            *last = None;
+            (Some(None), false)
+        }
+    }
+}
+
+/// Publishes one legacy runtime board-power tick into live telemetry and the energy
+/// accumulator (stock divergence SD-3278). Shared by the CPU, GP104/GP106 and P100 PMU I2C
+/// producers so hwmon and `0x2080a613` see the same reading.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_legacy_board_power(
+    pci: *mut core::ffi::c_void,
+    energy_gpu_id: u32,
+    energy: &mut nv_rs_core::gpu::thermal_power::EnergyAccumulator,
+    now_ns: u64,
+    power: Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
+) {
+    // SAFETY: the caller passes the live PCI token of its lease and does not hold the node lock.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, false) };
+    crate::rmapi_node::add_live_energy_mj(energy_gpu_id, energy.record(now_ns, power.map(|p| p.mw)));
+}
+
+/// Builds the master `BoardPower` of a P100 PMU I2C reading: the sensor inputs it read, in the
+/// live P-state, and the topology's channel power when the table knows them.
+#[cfg(not(nv_rs_edu_guest))]
+fn p100_board_power(
+    layout: &nv_rs_core::gpu::gp100_power_sensor::Layout,
+    board: &nv_rs_core::gpu::pmu_i2c::P100BoardPower,
+    device: u8,
+    pstate: u8,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+) -> nv_rs_core::rmapi::nvml_ctrl::BoardPower {
+    use nv_rs_core::rmapi::nvml_ctrl::{BoardPower, PowerInputs};
+    let mw = board.total_mw.unwrap_or(0);
+    let primary = layout.board[0].sensor;
+    let sensor = layout.sensors.get(usize::from(primary));
+    let mut inputs = PowerInputs {
+        device,
+        mw: [None; 3],
+        ma: [None; 3],
+        mv: [None; 3],
+        pstate,
+    };
+    if let Some(sensor) = sensor {
+        for (k, input) in layout.board.iter().enumerate() {
+            let i = usize::from(input.input);
+            if input.sensor != primary || i >= 3 {
+                continue;
+            }
+            let q8 = sensor.shunt_q8[i];
+            if q8 == 0 {
+                continue;
+            }
+            let r = board.inputs[k];
+            inputs.mv[i] = Some(r.bus_mv());
+            inputs.ma[i] = Some(r.current_ma(q8));
+            inputs.mw[i] = Some(r.power_mw(q8));
+        }
+    }
+    topology.map_or_else(
+        || BoardPower::from_inputs(mw, inputs, None),
+        |t| t.with_table(|table| BoardPower::from_inputs(mw, inputs, table)),
+    )
+}
+
+/// Enables P100 board power on a running signed session when `gp100_pmu_i2c` is on and the
+/// card's VBIOS names the recorded layout, and takes the first read-only sample. `None` leaves
+/// the existing board power path untouched: the option was off, no signed session runs, the
+/// VBIOS layout was refused, or the registers could not be locked. No CPU I2C fallback.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gp100_pmu_board_power(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    signed: &mut Option<SignedSlot>,
+    legacy_ina3221: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+    now_ns: u64,
+) -> Option<(
+    Gp100PmuPower,
+    Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
+)> {
+    if !crate::gp100_signed_gr::pmu_i2c_enabled()
+        || signed
+            .as_ref()
+            .and_then(|slot| slot.as_ref().running())
+            .is_none()
+    {
+        return None;
+    }
+    // SAFETY: the lease keeps `pci` live and the caller holds the RM API lock.
+    let layout = match unsafe { crate::rmapi_node::legacy_p100_power_layout(pci) } {
+        Ok(layout) => layout,
+        Err(refusal) => {
+            // SAFETY: the lease keeps `pci` live for the call.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GP100_PMU_POWER, 0x100 | u32::from(refusal as u8))
+            };
+            return None;
+        }
+    };
+    let device = legacy_ina3221.map_or(0, |cfg| cfg.device);
+    let gr = signed.as_mut().and_then(|slot| slot.get().running_mut())?;
+    gr.enable_board_power(layout);
+    // SAFETY: process context, no register guard is held.
+    let poll = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => gr.poll_board_power(&mut guard),
+        Err(_) => {
+            gr.stop_board_power();
+            return None;
+        }
+    };
+    if let nv_rs_core::gpu::pmu_i2c::P100Poll::Stopped(reason) = poll {
+        // SAFETY: the lease keeps `pci` live for the call.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PMU_POWER, 0x200 | u32::from(reason)) };
+    }
+    // SAFETY: the lease keeps `pci` live; `live_pstate` takes no register guard.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(pci) };
+    let mut last = None;
+    let (publish, active) = gp100_pmu_power_telemetry(poll, &mut last, |board| {
+        p100_board_power(&layout, board, device, pstate, topology)
+    });
+    Some((
+        Gp100PmuPower {
+            next_poll_ns: now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS),
+            last,
+            active,
+            layout,
+            device,
+        },
+        publish.flatten(),
+    ))
+}
+
+/// One parked tick of P100 board power: polls once per second under the non-blocking RM API
+/// guard the PRAMIN window moves need, never under the node lock, and returns the value to
+/// publish. `None` means this tick skips the update (session inactive or the RM API busy).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp100_pmu_power_tick(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    signed: &mut Option<SignedSlot>,
+    power_slot: &mut Option<Gp100PmuPower>,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+    now_ns: u64,
+) -> Option<Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>> {
+    let poll = {
+        let power = power_slot.as_mut()?;
+        if !power.active || now_ns < power.next_poll_ns {
+            return None;
+        }
+        power.next_poll_ns = now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS);
+        poll_parked_pmu_power_with(
+            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+            || unsafe { ApiGuard::try_acquire() },
+            || {
+                // SAFETY: process context and the caller holds no register guard.
+                let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+                let gr = signed.as_mut().and_then(|slot| slot.get().running_mut())?;
+                Some(gr.poll_board_power(&mut guard))
+            },
+        )??
+    };
+    if let nv_rs_core::gpu::pmu_i2c::P100Poll::Stopped(reason) = poll {
+        // SAFETY: the lease keeps `pci` live for the call.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PMU_POWER, 0x200 | u32::from(reason)) };
+    }
+    // SAFETY: the lease keeps `pci` live; `live_pstate` takes no register guard.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(pci) };
+    let (publish, active) = {
+        let power = power_slot.as_mut()?;
+        let layout = power.layout;
+        let device = power.device;
+        let (publish, active) = gp100_pmu_power_telemetry(poll, &mut power.last, |board| {
+            p100_board_power(&layout, board, device, pstate, topology)
+        });
+        (publish, active)
+    };
+    if !active {
+        if let Some(power) = power_slot.as_mut() {
+            power.active = false;
+        }
+    }
+    publish
 }
 
 /// The signed start's state on the stack would exceed the function's frame, so one slot holds
@@ -8182,6 +8452,160 @@ mod pm_verify_tests {
         assert_ne!(poll(false).2, 0);
     }
 
+    /// The recorded P100 VBIOS power-sensor shape, compact enough for the fixture MMIO map.
+    fn p100_power_prom_image() -> Vec<u8> {
+        const PERF: usize = 0x200;
+        const DCB: usize = 0x80;
+        const CCB: usize = 0x100;
+        const EXT: usize = 0x160;
+        const SENSORS: usize = 0x180;
+        const TOPOLOGY: usize = 0x240;
+        let mut rom = vec![0u8; 0x2f8];
+        rom[0x40..0x46].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        rom[0x48] = 12;
+        rom[0x49] = 6;
+        rom[0x4a] = 1;
+        rom[0x4c..0x52].copy_from_slice(&[b'P', 2, 0x40, 0, PERF as u8, (PERF >> 8) as u8]);
+        rom[0x36..0x38].copy_from_slice(&(DCB as u16).to_le_bytes());
+        rom[DCB] = 0x41;
+        rom[DCB + 6..DCB + 10].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
+        rom[DCB + 4..DCB + 6].copy_from_slice(&(CCB as u16).to_le_bytes());
+        rom[DCB + 18..DCB + 20].copy_from_slice(&(EXT as u16).to_le_bytes());
+        rom[CCB..CCB + 6].copy_from_slice(&[0x41, 6, 15, 4, 0x02, 0x01]);
+        rom[CCB + 6 + 8..CCB + 6 + 12].copy_from_slice(&2u32.to_le_bytes());
+        rom[EXT..EXT + 5].copy_from_slice(&[0x40, 5, 3, 4, 0]);
+        rom[EXT + 5..EXT + 9].copy_from_slice(&[0x4e, 0x80, 0, 0]);
+        rom[EXT + 9..EXT + 13].copy_from_slice(&[0x4e, 0x82, 0, 0]);
+        rom[PERF + 0x28..PERF + 0x2c].copy_from_slice(&(SENSORS as u32).to_le_bytes());
+        rom[PERF + 0x3c..PERF + 0x40].copy_from_slice(&(TOPOLOGY as u32).to_le_bytes());
+        rom[SENSORS..SENSORS + 4].copy_from_slice(&[0x20, 8, 21, 3]);
+        let rails = [([0x0200u16, 0x0200, 0x0200], 0u8), ([0x0100, 0x0100, 0x0066], 1)];
+        for (i, (shunts, extdev)) in rails.into_iter().enumerate() {
+            let e = SENSORS + 8 + 21 * i;
+            rom[e] = 1;
+            rom[e + 1] = extdev;
+            for (c, s) in shunts.iter().enumerate() {
+                rom[e + 5 + 2 * c..e + 7 + 2 * c].copy_from_slice(&s.to_le_bytes());
+            }
+        }
+        rom[TOPOLOGY..TOPOLOGY + 4].copy_from_slice(&[0x20, 6, 22, 8]);
+        let channel = |i: usize| TOPOLOGY + 6 + 22 * i;
+        rom[channel(0)] = 2;
+        rom[channel(0) + 10..channel(0) + 12].copy_from_slice(&400u16.to_le_bytes());
+        rom[channel(3)] = 1;
+        rom[channel(4)] = 1;
+        rom[channel(4) + 15] = 2;
+        rom
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn legacy_p100_power_layout_reads_the_recorded_vbios_shape_from_the_prom_window() {
+        use nv_rs_core::gpu::gp100_power_sensor::Refusal;
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, 0x15f8);
+        let image = p100_power_prom_image();
+        // SAFETY: the fixture owns the isolated MMIO map; only its PROM window is written.
+        unsafe {
+            for (i, word) in image.chunks_exact(4).enumerate() {
+                let word = u32::from_le_bytes(word.try_into().unwrap());
+                fixture_mmio_set(0x30_0000 + 4 * i as u64, word);
+            }
+            let layout = crate::rmapi_node::legacy_p100_power_layout(gpu.pci).unwrap();
+            assert_eq!((layout.port, layout.board_offset_ma), (2, 400));
+            assert_eq!(layout.sensors[0].addr, 0x40);
+            assert_eq!(layout.sensors[1].addr, 0x41);
+            assert_eq!(layout.board[0].input, 0);
+            assert_eq!(layout.board[1].input, 2);
+            // A different DCB signature is refused, not read as a layout.
+            fixture_mmio_set(0x30_0000 + 0x84, 0);
+            assert_eq!(
+                crate::rmapi_node::legacy_p100_power_layout(gpu.pci),
+                Err(Refusal::Dcb)
+            );
+        }
+    }
+
+    /// A P100 PMU I2C poll publishes its mW into live power and energy, keeps the last good
+    /// reading only across a transient retry, clears on every stop reason, and never leaves a
+    /// stale value published.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_pmu_power_telemetry_publishes_and_clears_live_power_and_energy() {
+        use nv_rs_core::gpu::pmu_i2c::{P100Poll, P100_STOP_IMPLAUSIBLE, P100_STOP_NO_ACK, P100_STOP_TIMEOUT};
+        use nv_rs_core::gpu::thermal_power::EnergyAccumulator;
+        unsafe extern "C" {
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+            fn nv_rs_test_link_caps_arm(armed: bool);
+        }
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        let gpu_id = crate::rmapi_node::add_test_gpu(test_node.node, 4, 0x15f8, 0x1300_00a1);
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        // SAFETY: the fixture owns the link-caps mock; restore both defaults on exit.
+        unsafe { nv_rs_test_link_caps_arm(true) };
+        let _restore = crate::gp100_signed_gr::tests::Restore(|| {
+            // SAFETY: restores the mock defaults even when the test fails.
+            unsafe { nv_rs_test_link_caps_arm(false) };
+            nv_rs_test_pci_gpu_id_set(u32::MAX);
+        });
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, 0x15f8);
+        let pci = gpu.pci;
+        crate::rmapi_node::reset_live_energy_mj(gpu_id);
+        let mut last = None;
+        let mut energy = EnergyAccumulator::new(1_000_000_000, None);
+        let reading = |mw: u32| {
+            use nv_rs_core::gpu::pmu_i2c::{P100BoardPower, P100Poll};
+            P100Poll::Reading(P100BoardPower {
+                mfg_id: nv_rs_core::gpu::gp100_power_sensor::MFG_ID_TI,
+                die_id: nv_rs_core::gpu::gp100_power_sensor::DIE_ID_INA3221,
+                inputs: [Default::default(); 2],
+                total_mw: Some(mw),
+            })
+        };
+        let make = |board: &nv_rs_core::gpu::pmu_i2c::P100BoardPower| {
+            nv_rs_core::rmapi::nvml_ctrl::BoardPower::from(board.total_mw.unwrap_or(0))
+        };
+        let publish = |poll, last: &mut Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>, energy: &mut EnergyAccumulator, now_ns| {
+            let (publish, keep) = super::gp100_pmu_power_telemetry(poll, last, make);
+            if let Some(power) = publish {
+                super::publish_legacy_board_power(pci, gpu_id, energy, now_ns, power);
+                crate::rmapi_node::sync_test_live_state(test_node.node);
+            }
+            keep
+        };
+        // SAFETY: the test node is owned here and serialized by the test engine pool.
+        let facts = || unsafe {
+            (*test_node.node).gpus.facts(gpu_id).unwrap()
+        };
+        assert!(publish(reading(55_600), &mut last, &mut energy, 2_000_000_000));
+        assert_eq!((facts().live_power_mw, facts().live_energy_mj), (55_600, 0));
+        assert!(publish(reading(58_400), &mut last, &mut energy, 3_000_000_000));
+        assert_eq!((facts().live_power_mw, facts().live_energy_mj), (58_400, 57_000));
+        // A transient retry republishes the last good reading and integrates it.
+        assert!(publish(P100Poll::Retry, &mut last, &mut energy, 4_000_000_000));
+        assert_eq!((facts().live_power_mw, facts().live_energy_mj), (58_400, 115_400));
+        // Every stop reason clears live power and stops polling; a stale value never survives.
+        for reason in [P100_STOP_TIMEOUT, P100_STOP_NO_ACK, P100_STOP_IMPLAUSIBLE] {
+            last = Some(nv_rs_core::rmapi::nvml_ctrl::BoardPower::from(58_400));
+            let keep = publish(
+                P100Poll::Stopped(reason),
+                &mut last,
+                &mut energy,
+                5_000_000_000,
+            );
+            assert!(!keep);
+            assert_eq!(last, None);
+            assert!(!publish(
+                P100Poll::AlreadyStopped,
+                &mut last,
+                &mut energy,
+                6_000_000_000
+            ));
+            assert_eq!(facts().live_power_mw, 0);
+            assert_eq!(last, None);
+        }
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn a_locked_pascal_port_ends_the_board_power_polling_before_any_transfer() {
@@ -8706,7 +9130,7 @@ mod pm_verify_tests {
         assert!(!held.get());
 
         // Free lock with hardware poll failure: returns `Some(None)` so fail-safe clears power.
-        let failed = poll_parked_pmu_power_with(
+        let failed = poll_parked_pmu_power_with::<MockGuard<'_>, u32>(
             || {
                 held.set(true);
                 Some(MockGuard(&held))

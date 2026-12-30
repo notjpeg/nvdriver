@@ -458,6 +458,42 @@ impl PostStart<'_, '_> {
         Ok(())
     }
 
+    /// Sends one read-only request and returns its reply status and firmware status byte for
+    /// callers that classify firmware-level refusals (for example a sensor NACK). Transport,
+    /// framing, timeout and voltage failures mark the session and stop the PMU firmware as
+    /// [`Self::call`] does; a clean non-`OK` firmware status is left to the caller.
+    #[inline(never)]
+    pub(crate) fn call_reply<H: Host>(
+        &mut self,
+        host: &mut H,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<(NvStatus, u8), Error> {
+        let (surface, before) = self.session.require_post_start()?;
+        firmware::check_transport(self.transport)?;
+        firmware::check_request(request, scratch_bytes)?;
+        firmware::check_read_only(request)?;
+        let (result, stopped) = {
+            let mut io = firmware::PmuIo::new(host, surface, &before);
+            let result = io.call_reply(self.transport, request, scratch_bytes);
+            (result, io.voltage_stop())
+        };
+        match result {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                self.session.post_start_failed(host, error, stopped);
+                Err(error)
+            }
+        }
+    }
+
+    /// Marks the session failed after a clean reply that the caller refuses (such as a
+    /// firmware-reported I2C bus error), stopping the PMU firmware like [`Self::call`].
+    #[inline(never)]
+    pub(crate) fn fail<H: Host>(&mut self, host: &mut H, error: Error) {
+        self.session.post_start_failed(host, error, None);
+    }
+
     /// Reads the PMU surface at `offset`. Bounds and word alignment are checked first; a voltage
     /// that changed since the last request also fails this read and sets the session marks.
     #[inline(never)]

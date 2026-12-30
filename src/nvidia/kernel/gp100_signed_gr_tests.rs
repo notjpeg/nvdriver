@@ -20,6 +20,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_signed_gr_set(on: bool);
     safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
     safe fn fixture_gp100_signed_gr_active() -> bool;
+    safe fn fixture_gp100_pmu_i2c_set(on: bool);
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
@@ -466,6 +467,14 @@ fn a_complete_set_of_files_is_accepted() {
 }
 
 #[test]
+fn the_pmu_i2c_option_is_read_from_the_module_parameter() {
+    assert!(!pmu_i2c_enabled());
+    fixture_gp100_pmu_i2c_set(true);
+    let _restore = Restore(|| fixture_gp100_pmu_i2c_set(false));
+    assert!(pmu_i2c_enabled());
+}
+
+#[test]
 fn a_retained_transport_is_shut_down_with_the_running_session() {
     Files::good().installed(|| {
         let firmware = Files::collected().ok().unwrap();
@@ -476,6 +485,38 @@ fn a_retained_transport_is_shut_down_with_the_running_session() {
         let mut gr = running_with_transport(firmware, transport);
         assert!(gr.pmu.as_ref().transport.is_ready());
         gr.shut_down_transport();
+        assert!(!gr.pmu.as_ref().transport.is_ready());
+    });
+}
+
+#[test]
+fn board_power_polling_stops_and_shuts_the_transport_down_with_the_session() {
+    use nv_rs_core::gpu::gp100_power_sensor::{Input, Layout, Sensor};
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut transport = Transport::for_pascal();
+        let mut io = InitIo::new();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        let mut gr = running_with_transport(firmware, transport);
+        // Without a running session (the test session is not started) the poller stops without
+        // sending a request, and a later poll sends nothing either.
+        let layout = Layout {
+            port: 2,
+            sensors: [
+                Sensor { addr: 0x40, shunt_q8: [0x200; 3] },
+                Sensor { addr: 0x41, shunt_q8: [0x100, 0x100, 0x66] },
+            ],
+            board: [Input { sensor: 0, input: 0 }, Input { sensor: 0, input: 2 }],
+            board_offset_ma: 400,
+        };
+        assert_eq!(gr.poll_board_power(&mut Plain::new(0, 0)), P100Poll::AlreadyStopped);
+        gr.enable_board_power(layout);
+        assert_eq!(gr.poll_board_power(&mut Plain::new(0, 0)), P100Poll::Stopped(P100_STOP_TRANSPORT));
+        assert_eq!(gr.pmu.as_ref().power.poller.stop_reason(), Some(P100_STOP_TRANSPORT));
+        assert_eq!(gr.poll_board_power(&mut Plain::new(0, 0)), P100Poll::AlreadyStopped);
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        gr.shut_down_transport();
+        assert_eq!(gr.pmu.as_ref().power.layout, None);
         assert!(!gr.pmu.as_ref().transport.is_ready());
     });
 }

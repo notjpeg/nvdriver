@@ -37,9 +37,11 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session, Stage,
     },
+    gp100_power_sensor::Layout as PowerLayout,
     gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
+    pmu_i2c::{P100Poll, P100PowerPoller, P100_I2C_SPEED_KHZ, P100_STOP_TRANSPORT},
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
     wpr_blob::{self, Composed, Gp100Inputs, Placed},
 };
@@ -47,6 +49,7 @@ use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -338,6 +341,13 @@ fn compare_checksums(pack: &Pack<'_>) -> Result<(), Failed> {
 pub(super) fn enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_signed_gr() }
+}
+
+/// Whether the module parameter `gp100_pmu_i2c` is on. Only a running signed GP100 session
+/// polls board power through it; without one the option changes nothing.
+pub(super) fn pmu_i2c_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_pmu_i2c() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -646,11 +656,21 @@ unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Fi
     Ok(firmware)
 }
 
-/// The PMU session and its retained transport, owned together on the heap.
+/// P100 board power over the retained PMU I2C transport: the VBIOS layout once enabled, and
+/// the poller with its retry and stop state.
+#[derive(Clone, Copy, Default)]
+struct BoardPower {
+    layout: Option<PowerLayout>,
+    poller: P100PowerPoller,
+}
+
+/// The PMU session and its retained transport, owned together on the heap, with the board
+/// power state so the session's moves stay small.
 #[derive(Default)]
 struct PmuSession {
     session: Session,
     transport: Transport,
+    power: BoardPower,
 }
 
 /// FECS and GPCCS run, their context sizes are read, and the region is held until [`retire`].
@@ -692,9 +712,57 @@ impl SignedGr {
         unsafe { nv_rs_gp100_signed_gr_log(pci, main, zcull, pm) };
     }
 
+    /// Enables read-only P100 board power polling with the VBIOS layout that was parsed for the
+    /// card. The poller starts fresh; [`SignedGr::poll_board_power`] sends the requests.
+    pub(super) fn enable_board_power(&mut self, layout: PowerLayout) {
+        self.pmu.get().power = BoardPower {
+            layout: Some(layout),
+            poller: P100PowerPoller::new(),
+        };
+    }
+
+    /// Stops board power polling. A poll after this sends nothing.
+    pub(super) fn stop_board_power(&mut self) {
+        let power = &mut self.pmu.get().power;
+        let _ = power.poller.stop(P100_STOP_TRANSPORT);
+        power.layout = None;
+    }
+
+    /// One read-only P100 board power poll through the retained transport's post-start handle.
+    /// A session or transport that is no longer ready stops the poller without sending anything.
+    pub(super) fn poll_board_power(&mut self, host: &mut impl Host) -> P100Poll {
+        let PmuSession {
+            session,
+            transport,
+            power,
+        } = self.pmu.get();
+        let Some(layout) = power.layout else {
+            return P100Poll::AlreadyStopped;
+        };
+        if power.poller.stop_reason().is_some() {
+            return P100Poll::AlreadyStopped;
+        }
+        let mut poller = power.poller;
+        let outcome = match session.post_start(transport) {
+            Ok(mut post) => poller.poll_with(
+                |port, addr_7bit, reg, speed| {
+                    nv_rs_core::gpu::pmu_i2c::post_start_i2c_read_reg16(
+                        &mut post, host, port, addr_7bit, reg, speed,
+                    )
+                },
+                &layout,
+                P100_I2C_SPEED_KHZ,
+            ),
+            Err(_) => poller.stop(P100_STOP_TRANSPORT),
+        };
+        power.poller = poller;
+        outcome
+    }
+
     /// Shuts the retained transport down without touching registers, for a teardown that cannot
-    /// lock them.
+    /// lock them. Board power polling stops first.
     pub(super) fn shut_down_transport(&mut self) {
+        self.stop_board_power();
         self.pmu.get().transport.shut_down();
     }
 }
@@ -1050,10 +1118,12 @@ fn lines_in_use(again: bool, result: Result<(), Error>, pmu_runs: bool) -> [Opti
 /// Stops the falcons and releases the region. The caller has stopped every channel. No error
 /// returns before the falcons are stopped.
 #[inline(never)]
-pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+pub(super) fn retire(guard: &mut LockedGpuRegisters, mut gr: SignedGr) -> Result<(), i32> {
     #[cfg(test)]
     tests::retired();
     let pci = guard.pci_token();
+    // No board power poll runs while the session is being retired.
+    gr.stop_board_power();
     let SignedGr {
         firmware,
         unload_image,

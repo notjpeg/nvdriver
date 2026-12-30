@@ -25383,7 +25383,7 @@ mod tests {
         let profile = legacy_hal::chip::profile_for_chip(chip);
         let userd_eligible = nv_rs_core::mmu::vram::legacy_userd_eligible(true, vram);
         let window = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram);
-        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, window, userd_eligible);
+        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, window, userd_eligible, None);
         pool.engines[0].pci_generation = 1;
         started
     }
@@ -25875,6 +25875,7 @@ mod tests {
                                 0x1000,
                                 nv_rs_core::mmu::vram::legacy_vram_window(gm107.id, 0x200_0000),
                                 true,
+                                None,
                             ),
                             Err(-12)
                         );
@@ -33673,14 +33674,14 @@ mod tests {
         for slot in node.classes.channels.groups.iter_mut().flatten() {
             slot.compute_preemption = ComputePreemptMode::Cilp;
         }
-        let (_, _, _, _, first, size) =
+        let (_, _, _, _, _, first, size) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, first_channel) }.expect("a bind");
         assert_eq!(size, 0x1000);
         mock.with(|p| assert_eq!(p.vram.get(&(first + 0x84)).copied(), Some(2)));
         // The parameter off: the second group's new image keeps the default.
         node.gpus.props.v100_cilp = false;
-        let (_, _, _, _, second, _) =
+        let (_, _, _, _, _, second, _) =
             // SAFETY: the fixture holds the node and pool; no other reference is used in the call.
             unsafe { crate::rmapi_node::lookup_channel(client, second_channel) }.expect("a bind");
         assert_ne!(first, second);
@@ -37402,7 +37403,7 @@ mod tests {
         // refuses cleanly (`-95`, `has_pascal_userd_bar1() == false`): probed activation
         // must carry on in degraded mode (matching master) rather than aborting runtime.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
             Ok(())
         );
         assert!(eng.active);
@@ -37413,7 +37414,7 @@ mod tests {
 
         // Unprobed / `< 256 MiB`-clamped admission also explicitly marks degraded driver-USERD mode.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Ok(())
         );
         assert!(eng.active);
@@ -37440,7 +37441,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
                 Ok(())
             );
             assert!(eng.active);
@@ -37481,7 +37482,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true, None),
                 Err(-5)
             );
             assert!(!eng.active);
@@ -37537,7 +37538,7 @@ mod tests {
         // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
         mock.with(|m| m.fail_bar1_write = false);
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Err(-16)
         );
         assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
@@ -37552,7 +37553,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.bar1_block), 0);
         assert!(!pool.has_retained_recovery(GPU));
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false, None),
             Ok(())
         );
         pool.clear_and_free();
@@ -40197,93 +40198,6 @@ mod tests {
             assert!(eng.bound_gr_instances.is_empty());
             assert!(eng.group_id_available(gpu_id, 4));
         }
-    }
-
-    #[test]
-    fn pascal_golden_instance_block_fails_closed_on_tlb_flush_error() {
-        let mock = MockPraminGuard::install();
-        let mut eng = LiveEngine::new();
-        eng.active = true;
-        eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-        let (cursor, floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(6u64 << 30);
-        eng.vram_cursor = cursor;
-        eng.vram_cursor_init = cursor;
-        eng.vram_floor = floor;
-        let scratch = eng.alloc_vram(0x1000, 0x1000).expect("scratch inst");
-        let ctx_vram = eng.alloc_vram(0x1000, 0x1000).expect("ctx vram");
-
-        mock.with(|m| {
-            m.fail_tlb_flush = true;
-        });
-        assert!(
-            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
-                .is_none(),
-            "Pascal golden setup must fail closed when checked TLB invalidation fails"
-        );
-
-        mock.with(|m| {
-            m.fail_tlb_flush = false;
-            m.mmu_ctrl_val = 0x0001_8000;
-        });
-        assert!(
-            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000)
-                .is_some(),
-            "Pascal golden setup must succeed once checked TLB invalidation passes"
-        );
-        let walk_v2_pte = |mock: &MockPraminGuard, inst: u64, va: u64| -> u64 {
-            mock.with(|m| {
-                let pde3 = m.read64(inst + 0x200) & !0xfff;
-                let pde2 = (m.read64(pde3 + ((va >> 47) & 0x3) * 8) >> 8) << 12;
-                let pde1 = (m.read64(pde2 + ((va >> 38) & 0x1ff) * 8) >> 8) << 12;
-                let pde0 = (m.read64(pde1 + ((va >> 29) & 0x1ff) * 8) >> 8) << 12;
-                let pte4k = (m.read64(pde0 + ((va >> 21) & 0xff) * 16 + 8) >> 8) << 12;
-                m.read64(pte4k + ((va >> 12) & 0x1ff) * 8)
-            })
-        };
-        // Pascal marks global GR circular buffers privileged while leaving the golden ctx unprivileged.
-        assert_eq!(
-            walk_v2_pte(&mock, scratch, GOLDEN_CTX_VA) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
-            0
-        );
-        for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA, GOLDEN_ATTRIB_CB_VA] {
-            assert_eq!(
-                walk_v2_pte(&mock, scratch, va) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
-                nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
-                "Pascal golden global buffer VA {va:#x} must set PTE_PRIVILEGE_TRUE"
-            );
-        }
-        eng.clear_and_free();
-
-        // GV100 leaves all four golden-instance ranges unprivileged (matching stock Volta behavior).
-        let mut gv100 = LiveEngine::new();
-        gv100.active = true;
-        gv100.pci = mock.pci();
-        gv100.arch_mode = EngineArchMode::VoltaGv100;
-        let (v_cursor, v_floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(16u64 << 30);
-        gv100.vram_cursor = v_cursor;
-        gv100.vram_cursor_init = v_cursor;
-        gv100.vram_floor = v_floor;
-        let v_scratch = gv100.alloc_vram(0x1000, 0x1000).expect("gv100 scratch inst");
-        let v_ctx = gv100.alloc_vram(0x1000, 0x1000).expect("gv100 ctx vram");
-        assert!(
-            gv100
-                .setup_golden_instance_block(v_scratch, v_ctx, 0x1000)
-                .is_some()
-        );
-        for va in [
-            GOLDEN_CTX_VA,
-            GOLDEN_BUNDLE_CB_VA,
-            GOLDEN_PAGEPOOL_VA,
-            GOLDEN_ATTRIB_CB_VA,
-        ] {
-            assert_eq!(
-                walk_v2_pte(&mock, v_scratch, va) & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
-                0,
-                "GV100 golden VA {va:#x} must not set PTE_PRIVILEGE_TRUE"
-            );
-        }
-        gv100.clear_and_free();
     }
 
     #[test]
@@ -45403,6 +45317,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -45457,6 +45372,7 @@ mod tests {
                         nv_rs_core::mmu::vram::legacy_vram_window(gp104.id, 0x1_0000_0000),
                         false,
                         false,
+                        None,
                     ),
                     Ok(())
                 );
@@ -47173,6 +47089,8 @@ mod tests {
             nv_rs_test_gr_reset_arm(false, 0);
         }
     }
+
+    #[test]
     fn pascal_golden_instance_block_fails_closed_on_tlb_flush_error() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
@@ -47362,7 +47280,7 @@ mod tests {
                     mock.pci(),
                     gp100,
                     0x2600,
-                    1 << 32,
+                    nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32),
                     false,
                     Some(graphics)
                 ),
@@ -47404,7 +47322,7 @@ mod tests {
                 m.vram.insert(golden + offset, 0xdead);
             }
         });
-        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists, 0).unwrap();
         assert_eq!((vram & 0xfff, size), (0, 0x3000));
         assert_ne!(vram, golden);
         mock.with(|m| {
@@ -47416,7 +47334,7 @@ mod tests {
             assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
         });
         assert_eq!(
-            eng.gr_context_buffer_for_group(3, &IdleRunlists),
+            eng.gr_context_buffer_for_group(3, &IdleRunlists, 0),
             Ok((vram, size))
         );
         assert!(eng.deactivate());
@@ -47442,7 +47360,7 @@ mod tests {
                     mock.pci(),
                     gp100,
                     0x2600,
-                    1 << 32,
+                    nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32),
                     false,
                     Some(graphics)
                 ),
@@ -47459,14 +47377,14 @@ mod tests {
         // Without the signed firmware the same card activates as before, with no FECS method.
         mock.with(|m| m.fecs_last_method = 0);
         assert_eq!(
-            pool.activate_legacy(81, mock.pci(), gp100, 0x2600, 1 << 32, false, None),
+            pool.activate_legacy(81, mock.pci(), gp100, 0x2600, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32), false, None),
             Ok(())
         );
         let eng = pool.by_gpu_mut(81).unwrap();
         assert!(!eng.has_signed_gr());
         assert!(!eng.gr_golden_ready);
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
-        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists), Ok((0, 0)));
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists, 0), Ok((0, 0)));
         mock.with(|m| assert_eq!(m.fecs_last_method, 0));
         assert!(pool.deactivate_gpu(81));
         pool.clear_and_free();
@@ -47498,7 +47416,7 @@ mod tests {
                     mock.pci(),
                     gp100,
                     0x2600,
-                    1 << 32,
+                    nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32),
                     false,
                     Some(graphics)
                 ),
@@ -47556,7 +47474,7 @@ mod tests {
                     mock.pci(),
                     gp100,
                     0x2600,
-                    1 << 32,
+                    nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 1 << 32),
                     false,
                     Some(graphics)
                 ),
