@@ -6896,6 +6896,24 @@ fn refresh_legacy_ecc_state(
     }
 }
 
+/// Reads the GP100 ECC activation state (`0x409658`, `0x9a0470`, `0x9a050c`) through `read`
+/// (`try_rd`, a checked BAR0 read) and stores it in `facts`. A failed read, all-ones or PRI fault
+/// word stores `None` (fail closed); `disable_ecc=1` leaves the state unknown like the GV100 units.
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_gp100_ecc_state_with(
+    facts: &mut GpuFacts,
+    read: impl FnMut(u64) -> Option<u32>,
+    virtual_gpu: bool,
+    report_disabled: bool,
+) {
+    let state = if report_disabled {
+        None
+    } else {
+        nv_rs_core::gpu::gp100_ecc_state::read_gp100_ecc_activation(read, virtual_gpu)
+    };
+    facts.update_gp100_ecc_state(state);
+}
+
 /// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
 /// them for its own window. Stock reserves them while it builds its heap (`_nv043851rm`, `4d07b8`).
 ///
@@ -7603,6 +7621,61 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
             (*test_node.node).classes.memory.retired_pages(),
             [0x3000, 0x3001, 0x3003, 0x3002].map(|pfn: u64| (gpu2, pfn << 12))
         );
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
+    use nv_rs_core::gpu::gp100_ecc_state::{FBPA_ECC_CONTROL, FBPA_ECC_STATE, FECS_ECC_READOUT};
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5c, 0x15f8, 0x1300_00a1);
+    let read = |fecs: Option<u32>, state: Option<u32>, control: Option<u32>| {
+        move |off: u64| match off {
+            FECS_ECC_READOUT => fecs,
+            FBPA_ECC_STATE => state,
+            FBPA_ECC_CONTROL => control,
+            _ => None,
+        }
+    };
+    let all_units = (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8999;
+    // SAFETY: the test owns the node under the engine pool lock.
+    unsafe {
+        let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+        // Valid words decode, with the physical bit 4 mask (3).
+        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), false, false);
+        let state = facts.gp100_ecc.expect("valid reads decode");
+        assert!(state.decoded.is_some());
+        assert_eq!(state.enabled_mask, 3);
+        // A virtual GPU skips the bit 4 read (`_nv044317rm`), keeping the hardwired bit 1.
+        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), true, false);
+        let state = facts.gp100_ecc.expect("valid reads decode");
+        assert_eq!(state.enabled_mask, 2);
+        assert!(!state.decoded.unwrap().fb_1330);
+        // `disable_ecc=1` stores unknown without reading any register.
+        refresh_gp100_ecc_state_with(facts, |_| panic!("must not read"), false, true);
+        assert!(facts.gp100_ecc.is_none());
+        // Failed or PRI/all-ones reads clear the state (no stale decode, no bit 0 fallback).
+        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), false, false);
+        assert!(facts.gp100_ecc.is_some());
+        for (fecs, state, control) in [
+            (None, Some(1), Some(0x10)),
+            (Some(all_units), None, Some(0x10)),
+            (Some(all_units), Some(1), None),
+            (Some(u32::MAX), Some(1), Some(0x10)),
+            (Some(all_units), Some(0xbadf_5040), Some(0x10)),
+            (Some(all_units), Some(1), Some(0xbad0_0000)),
+        ] {
+            refresh_gp100_ecc_state_with(facts, read(fecs, state, control), false, false);
+            assert!(facts.gp100_ecc.is_none(), "{fecs:x?} {state:x?} {control:x?}");
+        }
+        // FECS primary bits clear (ECC off): units unknown but the FB mask still answers.
+        refresh_gp100_ecc_state_with(facts, read(Some(0), Some(0), Some(0)), false, false);
+        let state = facts.gp100_ecc.expect("valid words still answer mask");
+        assert!(state.decoded.is_none());
+        assert_eq!(state.enabled_mask, 2);
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
     }
 }
 
@@ -9977,6 +10050,10 @@ unsafe fn finish_runtime_activation(
                     ecc_report_disabled(),
                     try_rd,
                 );
+            }
+            if f.is_gp100() {
+                let virtual_gpu = f.props.is_virtual;
+                refresh_gp100_ecc_state_with(f, try_rd, virtual_gpu, ecc_report_disabled());
             }
             gv100_reg = Some((uuid, f.pci_device_id, f.active_nvlink_mask));
         }
@@ -13730,6 +13807,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // `0x9a_050c` on other chips; same register as attach slot 22) so UVM, retired-page
             // selection, and GP102 NVML ECC status see the live ECC state.
             refresh_legacy_ecc_state(facts, pci, ecc_report_disabled(), try_rd);
+            if facts.is_gp100() {
+                let virtual_gpu = facts.props.is_virtual;
+                refresh_gp100_ecc_state_with(facts, try_rd, virtual_gpu, ecc_report_disabled());
+            }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
             if let Some(fb) = gp104_fb {
