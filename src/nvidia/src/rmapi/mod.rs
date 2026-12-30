@@ -38,6 +38,7 @@ pub mod ctrl_ext8;
 pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
+pub mod gm107_clocks;
 pub mod gpu;
 mod gv100_clock_steps;
 mod hdmi_frl;
@@ -91,6 +92,8 @@ mod bios_info_v2_vectors;
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod client_vram_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
