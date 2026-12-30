@@ -25,35 +25,53 @@
 //!   (`hal/gr/intr/gr_intr_gp10b_fusa.c`) clears it. This runtime never asks; if it fires anyway
 //!   it is cleared the same way and counted.
 //!
-//! The GP100 `0x84` and `0xd0..=0xdc` MAIN offsets come from nvgpu's gp10b definitions and are
-//! not yet independently proven on GP100 in this tree: the clone path must verify each write and
-//! read back, and fall back to a verified CTA if CILP does not take.
+//! Stock 580.178.04 GP100 verification (`[A]` static REA of `nv-kernel.o_binary`, SHA-256
+//! `5269a23f...6f4b`): `_nv006052rm(architecture 0x13, implementation 0)` maps GP100 to chip
+//! index `0x1d`. For that selector the Graphics binders `_nv005887rm` and `_nv005888rm` install:
+//! - slot +0xe08 = `_nv033715rm`, which writes the per-context graphics and compute preemption
+//!   modes to MAIN +0x80/+0x84 (`0x66d79a`/`0x66d7a1`) and rejects values above 2; `_nv005887rm`
+//!   also installs slot +0xdf8 = `_nv033514rm`, the `0x20801210` body that calls +0xe08 under a
+//!   group disable/preempt bracket;
+//! - slot +0x10f0 = `_nv033192rm`, which zeroes MAIN +0xd0..=0xdc (`0x670c7f`..`0x670c9d`);
+//! - slot +0x1120 = `_nv032894rm`, which reads MAIN +0xd0..=0xdc (`0x6711d5`..`0x6711f0`) and
+//!   clears them on request (`0x671220`..`0x67123e`).
+//!
+//! The FECS offsets are also stock-verified on GP100 (`[A]`): `_nv032475rm` (Graphics slot
+//! +0x1e0 for both GP100 and GV100) reads `0x409c18` (`0x66aab8`), tests bit `0x2` and clears it
+//! by writing `0x2` to `0x409c20` (`0x66ab03`/`0x66ab23`), and clears bit `0x1` with `0x1`
+//! (`0x66ac19`/`0x66ac31`). `_nv032696rm` reads `0x400100` and tests bit `0x80000` (`0x65c615`).
+//! The bit names and positions are nvgpu's (`CTXSW_INTR1` = `1 << 1`,
+//! `gr_fecs_host_int_status_r`/`gr_fecs_host_int_clear_r`).
+//!
+//! The clone path must still verify each write and read back, and fall back to a verified CTA if
+//! CILP does not take.
 //!
 //! ## `0x84` and the cloned-context header
 //!
-//! `gr_golden::gp100` has no cloned-context header on this tree. The golden-context clone path
-//! (not on this tree) uses a cloned-context header with `(0x84, 1)` (CTA) so a fresh per-TSG MAIN
-//! starts in CTA; that header must not stay a second uncoordinated writer of the compute
-//! preemption word. The future clone path must write the effective mode from [`main_compute_mode`]
-//! (CILP only when [`cilp_allowed`], else CTA) to `0x84` after the header, verify the readback,
-//! and fall back to a verified CTA when CILP does not take.
+//! `gr_golden::gp100::CLONED_CONTEXT_HEADER` carries `(0x84, 1)` (CTA) for a copied per-TSG MAIN
+//! image. That header must not stay a second uncoordinated writer of the compute preemption word:
+//! the clone path must write the effective mode from [`main_compute_mode`] (CILP only when
+//! [`cilp_allowed`], else CTA) to `0x84` after the header, verify the readback, and fall back to
+//! a verified CTA when CILP does not take.
 //!
 //! Everything here is pure; the kernel/engine hooks in later slices do the register accesses.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::cilp_preempt::ComputePreemptMode;
 
-/// MAIN image `compute_preemption_options` (nvgpu `hw_ctxsw_prog_gp10b.h`).
+/// MAIN image `compute_preemption_options` ([A] stock 580.178.04 `_nv033715rm` writes it at
+/// `0x66d7a1`; nvgpu `hw_ctxsw_prog_gp10b.h`).
 pub const MAIN_COMPUTE_PREEMPTION_OPTIONS: u64 = 0x84;
-/// MAIN image `num_wfi_save_ops`.
+/// MAIN image `num_wfi_save_ops` ([A] stock 580.178.04 `_nv033192rm` zeroes it at `0x670c7f`).
 pub const MAIN_NUM_WFI_SAVE_OPS: u64 = 0xd0;
-/// MAIN image `num_cta_save_ops`.
+/// MAIN image `num_cta_save_ops` ([A] stock 580.178.04 `_nv033192rm` zeroes it at `0x670c89`).
 pub const MAIN_NUM_CTA_SAVE_OPS: u64 = 0xd4;
-/// MAIN image `num_gfxp_save_ops`.
+/// MAIN image `num_gfxp_save_ops` ([A] stock 580.178.04 `_nv033192rm` zeroes it at `0x670c93`).
 pub const MAIN_NUM_GFXP_SAVE_OPS: u64 = 0xd8;
-/// MAIN image `num_cilp_save_ops`.
+/// MAIN image `num_cilp_save_ops` ([A] stock 580.178.04 `_nv033192rm` zeroes it at `0x670c9d`).
 pub const MAIN_NUM_CILP_SAVE_OPS: u64 = 0xdc;
-/// The counters `gp10b_ctxsw_prog_init_ctxsw_hdr_data` zeroes, in that order.
+/// The counters `gp10b_ctxsw_prog_init_ctxsw_hdr_data` zeroes, in that order; stock 580.178.04
+/// `_nv033192rm` zeroes the same four on GP100, and `_nv032894rm` reads/clears them.
 pub const MAIN_SAVE_OP_COUNTERS: [u64; 4] = [
     MAIN_NUM_WFI_SAVE_OPS,
     MAIN_NUM_CTA_SAVE_OPS,
@@ -61,16 +79,20 @@ pub const MAIN_SAVE_OP_COUNTERS: [u64; 4] = [
     MAIN_NUM_CILP_SAVE_OPS,
 ];
 
-/// `NV_PGRAPH_INTR` (`0x40_0100`), the PGRAPH summary status and acknowledge word.
+/// `NV_PGRAPH_INTR` (`0x40_0100`), the PGRAPH summary status and acknowledge word ([A] stock
+/// 580.178.04 `_nv032696rm` reads it and tests bit `0x80000` at `0x65c615`).
 pub const PGRAPH_INTR: u32 = 0x40_0100;
-/// `NV_PGRAPH_PRI_FECS_HOST_INT_STATUS` (nvgpu `gr_fecs_host_int_status_r`).
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_STATUS` ([A] stock 580.178.04 `_nv032475rm` reads it at
+/// `0x66aab8`; nvgpu `gr_fecs_host_int_status_r`).
 pub const FECS_HOST_INT_STATUS: u32 = 0x40_9c18;
-/// `NV_PGRAPH_PRI_FECS_HOST_INT_CLEAR` (nvgpu `gr_fecs_host_int_clear_r`).
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_CLEAR` ([A] stock 580.178.04 `_nv032475rm` writes it at
+/// `0x66ab23` and `0x66ac31`; nvgpu `gr_fecs_host_int_clear_r`).
 pub const FECS_HOST_INT_CLEAR: u32 = 0x40_9c20;
-/// `CTXSW_INTR1`, "a CILP ctxsw save has finished" (status bit and clear bit alike).
+/// `CTXSW_INTR1`, "a CILP ctxsw save has finished" (status bit and clear bit alike; [A] stock
+/// `_nv032475rm` clears status bit `0x2` by writing `0x2` to `FECS_HOST_INT_CLEAR`).
 pub const FECS_HOST_INT_CTXSW_INTR1: u32 = 1 << 1;
 /// `NV_PGRAPH_INTR_FECS_ERROR`, bit 19 of [`PGRAPH_INTR`], the PGRAPH summary bit of the FECS
-/// host interrupts.
+/// host interrupts ([A] stock 580.178.04 `_nv032696rm` tests it as `0x80000`).
 pub const PGRAPH_INTR_FECS_ERROR: u32 = 1 << 19;
 
 /// Bring-up note: a context's MAIN save counters at teardown, `cilp << 16 | cta` (each
@@ -89,16 +111,17 @@ pub const NOTE_CILP_FECS_INTR1: u32 = 0x4349_0014;
 pub const NOTE_CILP_TEARDOWN_LIMIT: u32 = 32;
 
 /// The compute mode a Pascal `SET_CTXSW_PREEMPTION_MODE` word asks for (`cilpPreemptMode`:
-/// WFI 0, CTA 1, CILP 2; `ctrl2080gr.h`). CILP becomes CTA unless `cilp_allowed`; this is the
-/// CTA fallback of `RMFailOnNoCILP` = 0. `None`: not a compute mode.
+/// WFI 0, CTA 1, CILP 2; `ctrl2080gr.h`). The word is decoded and validated here; the CILP-to-CTA
+/// fallback when `cilp_allowed` is false comes from [`main_compute_mode`]. `None`: not a compute
+/// mode.
 pub const fn requested_compute_mode(word: u32, cilp_allowed: bool) -> Option<ComputePreemptMode> {
-    match word {
-        0 => Some(ComputePreemptMode::Wfi),
-        1 => Some(ComputePreemptMode::Cta),
-        2 if cilp_allowed => Some(ComputePreemptMode::Cilp),
-        2 => Some(ComputePreemptMode::Cta),
-        _ => None,
-    }
+    let mode = match word {
+        0 => ComputePreemptMode::Wfi,
+        1 => ComputePreemptMode::Cta,
+        2 => ComputePreemptMode::Cilp,
+        _ => return None,
+    };
+    Some(main_compute_mode(mode, cilp_allowed))
 }
 
 /// The mode a MAIN image gets for `mode`: CILP only when `cilp_allowed`, else CTA.
@@ -147,10 +170,14 @@ pub const fn fecs_intr1_clear(gr_intr: u32, host_status: u32) -> Option<u32> {
 }
 
 /// The PGRAPH bits worth an error line once a CTXSW_INTR1 was cleared: FECS_ERROR is dropped
-/// only when INTR1 was the only FECS host bit (`host_status` read before the clear). A failed
-/// read (`u32::MAX`), zero or any other host bit keeps FECS_ERROR.
+/// only when INTR1 was the only FECS host bit (`host_status` read before the clear) and neither
+/// read is a PRI-fault word (see [`is_pri_fault_word`]). A failed read (`u32::MAX`), PRI-fault
+/// word, zero or any other host bit keeps `gr_intr` unchanged.
 pub const fn gr_bits_after_intr1(gr_intr: u32, host_status: u32) -> u32 {
-    if host_status == FECS_HOST_INT_CTXSW_INTR1 {
+    if !is_pri_fault_word(gr_intr)
+        && !is_pri_fault_word(host_status)
+        && host_status == FECS_HOST_INT_CTXSW_INTR1
+    {
         gr_intr & !PGRAPH_INTR_FECS_ERROR
     } else {
         gr_intr
@@ -245,6 +272,24 @@ mod tests {
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0x2), 0x10);
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0x8_0002), 0x8_0010);
         assert_eq!(gr_bits_after_intr1(0x8_0010, 0), 0x8_0010);
+        assert_eq!(gr_bits_after_intr1(0x8_0010, u32::MAX), 0x8_0010);
+    }
+
+    #[test]
+    fn gr_bits_after_intr1_keeps_pri_fault_words() {
+        assert_eq!(
+            gr_bits_after_intr1(0xbadf_ffff, FECS_HOST_INT_CTXSW_INTR1),
+            0xbadf_ffff
+        );
+        assert_eq!(
+            gr_bits_after_intr1(u32::MAX, FECS_HOST_INT_CTXSW_INTR1),
+            u32::MAX
+        );
+        assert_eq!(
+            gr_bits_after_intr1(0xbad0_0000, FECS_HOST_INT_CTXSW_INTR1),
+            0xbad0_0000
+        );
+        assert_eq!(gr_bits_after_intr1(0x8_0010, 0xbadf_ffff), 0x8_0010);
         assert_eq!(gr_bits_after_intr1(0x8_0010, u32::MAX), 0x8_0010);
     }
 }
