@@ -368,7 +368,8 @@ Existing entries keep their original numbers.
   the PMU cannot be reset then and the card still answers, `distrusted`. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. A GP100 whose signed start succeeded saves a golden
   graphics context before channels are offered; a failed save fails the activation. The CPU does not read the board's
-  power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
+  power sensor then; with `gp100_pmu_i2c=1` the running session reads board power through the post-start read-only I2C
+  receive requests once a second and clears live power on stop or teardown. The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
   The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
@@ -4543,7 +4544,8 @@ Existing entries keep their original numbers.
   Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
   Concurrent opens and close/reopen within the same worker lifetime share a monotonic, saturating
   64-bit sum. A new worker or GPU removal resets it (and legacy Maxwell/Pascal runtime retirement resets it too).
-  Virtual non-GV100 pre-GSP chips and non-Maxwell/Pascal physical GPUs keep their existing energy template.
+  A Tesla P100 with `gp100_signed_gr=1 gp100_pmu_i2c=1` feeds the same accumulator from its retained PMU I2C session;
+  without that option the CPU sensor path is unchanged. Virtual non-GV100 pre-GSP chips and non-Maxwell/Pascal physical GPUs keep their existing energy template.
 - **Why:** nvdriver leaves the PMU `PMGR` power-monitor task unloaded on GV100 and legacy Maxwell/Pascal
   boards. The replacement GV100 COPY_OUT energy fields use the power at the next request for the elapsed
   interval. That calculation overcounts or undercounts load changes during gaps. PCIe GV100 hwmon leaves

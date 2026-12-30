@@ -11194,6 +11194,7 @@ fn power_monitor_status_has_the_gv100_energy() {
         (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
         (0x1400_00a1, 0x1dba, false, 41_000, 0, mj),
         (0x1400_00a1, 0x1db4, false, 39_000, 0, mj),
+        (0x1300_00a1, 0x15f8, false, 55_600, 0, mj),
         (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
         (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
         (0x1170_00a1, 0x1380, false, 35_000, 0, mj),

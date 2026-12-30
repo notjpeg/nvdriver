@@ -2178,6 +2178,14 @@ fn no_request_sees_an_old_memory_temperature() {
     end_live_state(b);
 }
 
+/// Applies the runtime worker's lock-free live state into `node.gpus` facts for a test that
+/// owns the node exclusively.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn sync_test_live_state(node: *mut Node) {
+    // SAFETY: the test owns the node exclusively.
+    unsafe { sync_live_clock_state(&mut *node) };
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn gv100_hotspot_cache_is_dated_and_retired_per_gpu() {
@@ -10625,6 +10633,27 @@ pub(crate) unsafe fn legacy_ina3221_config(
         nv_rs_rmapi_node_unlock();
         cfg
     }
+}
+
+/// Parses the P100 board-power sensor layout from the card's VBIOS PROM through the existing
+/// PROM window and [`PromCopy`]. Reads only the words the parser asks for; returns `None` for
+/// any table shape other than the recorded P100 one, so callers fail closed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn legacy_p100_power_layout(
+    pci: *mut core::ffi::c_void,
+) -> Result<nv_rs_core::gpu::gp100_power_sensor::Layout, nv_rs_core::gpu::gp100_power_sensor::Refusal> {
+    const VBIOS_PROM_BASE: u64 = 0x30_0000;
+    // SAFETY: caller passes a live PCI handle and holds the RM API lock.
+    let try_rd = |off: u64| -> Option<u32> {
+        let mut v = 0u32;
+        (unsafe { nv_rs_pci_read32(pci, off, &mut v) } == 0).then_some(v)
+    };
+    let mut prom_buffer = PromBuffer::new();
+    let prom = prom_buffer.copy();
+    nv_rs_core::gpu::gp100_power_sensor::parse_layout_from_prom(|off| {
+        read_prom_copy(prom, VBIOS_PROM_BASE + u64::from(off & !3), try_rd)
+    })
 }
 
 /// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `gpu_id`
