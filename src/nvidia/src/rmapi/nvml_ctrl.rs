@@ -2114,6 +2114,79 @@ pub fn ecc_detailed_error_counts_with_dram(
     status::OK
 }
 
+/// 0x2080b402 on a physical GP100: stock's place answer (`place`) plus the live count sources.
+///
+/// Units 0/5/6 have no GP100 SRAM ECC count source in nvdriver, so a valid place answers `OK`
+/// with `flags = 0` and zero counts rather than a fabricated `flags = 3` zero (SD-148, SD-5060).
+/// Unit 8 (L2/LTC) fills `correctedTotalCounts`/`uncorrectedTotalCounts` from the live
+/// per-partition/slice LTC counts when the live sample is valid, and fails closed with
+/// `NV_ERR_NOT_SUPPORTED` otherwise; an out-of-range location/sublocation answers
+/// `NV_ERR_INVALID_ARGUMENT`. Unit 9 (DRAM) keeps the live FBPA path of
+/// [`ecc_detailed_error_counts_with_dram`]. Any non-OK `place` is returned after zeroing the
+/// reply, as [`ecc_detailed_error_counts_with_dram`] does for a refused place.
+#[inline(never)]
+pub fn gp100_ecc_detailed_error_counts(
+    place: NvStatus,
+    ecc_counts_on: bool,
+    live_ecc_valid: bool,
+    ltc_valid: bool,
+    partitions: u32,
+    per_fbpa_sbe: &[u64; 16],
+    per_fbpa_dbe: &[u64; 16],
+    ltc_sbe: &[[u32; 2]; 16],
+    ltc_dbe: &[[u32; 2]; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 56 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let unit = get(params, 0);
+    let loc = get(params, 4);
+    let subloc = get(params, 8);
+    let refuse = |status: NvStatus, params: &mut [u8]| {
+        zero_slice(params);
+        put(params, 0, unit);
+        put(params, 4, loc);
+        put(params, 8, subloc);
+        status
+    };
+    if place != status::OK {
+        return refuse(place, params);
+    }
+    match unit {
+        0 | 5 | 6 => refuse(status::OK, params),
+        8 => {
+            let partition = crate::gpu::gr_init::nth_set_bit(partitions, loc)
+                .map(|bit| bit as usize)
+                .filter(|&bit| bit < ltc_sbe.len() && bit < ltc_dbe.len());
+            let slice = subloc as usize;
+            let Some(partition) = partition.filter(|_| slice < 2) else {
+                return refuse(status::INVALID_ARGUMENT, params);
+            };
+            if !ltc_valid {
+                return refuse(status::NOT_SUPPORTED, params);
+            }
+            zero_slice(params);
+            put(params, 0, unit);
+            put(params, 4, loc);
+            put(params, 8, subloc);
+            put(params, 0x10, 0x1);
+            crate::le::idx::put_u64(params, 0x18, u64::from(ltc_sbe[partition][slice]));
+            crate::le::idx::put_u64(params, 0x28, u64::from(ltc_dbe[partition][slice]));
+            status::OK
+        }
+        ECC_UNIT_DRAM => ecc_detailed_error_counts_with_dram(
+            ecc_counts_on,
+            live_ecc_valid,
+            partitions,
+            per_fbpa_sbe,
+            per_fbpa_dbe,
+            params,
+        ),
+        _ => refuse(status::INVALID_ARGUMENT, params),
+    }
+}
+
 /// 0xc3e10101 `_nv029277rm` (`NVC3E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1552 = 0x610 bytes).
 /// Exact 580.178.04 layout verified from `libnvidia-ml.so.580.178.04` (`0xd833f..0xd83cf`):
 /// zeroes all 1552 bytes, sets header `sliceCount=4`, `subPartitionCount=2`,
@@ -2187,8 +2260,9 @@ pub struct C0e1EccGeometry {
     pub ltc_valid: bool,
     /// GP100 `0xc0e10108` mask from the activation decode: bit 0 `FB+0x1330` (`0x9a050c`
     /// bit 4 on a physical GPU), bit 1 `FB+0x1332` (hardwired 1 on GP100). `None` on other
-    /// chips or when the GP100 activation read failed/was not performed; the control then
-    /// fails closed rather than using the bit 0 of `0x9a050c` path.
+    /// chips, when the GP100 activation read failed/was not performed, or when its bit 0
+    /// disagrees with `0x9a050c` bit 0 (`ecc_enabled`); the control then fails closed rather
+    /// than using the bit 0 of `0x9a050c` path, and `geometry_valid` is cleared as well.
     pub gp100_enabled_mask: Option<u32>,
 }
 
@@ -2484,8 +2558,10 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
 /// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332` on GP100).
 /// On GP100 the stock mask is independent of FECS and of the live LTC poll: `gp100_enabled_mask`
 /// carries bit 0 from `0x9a050c` bit 4 (physical only) and bit 1 from the hardwired `FB+0x1332`.
-/// If that mask is unknown (failed activation read or `disable_ecc=1`), fail closed with
-/// `NV_ERR_NOT_SUPPORTED` instead of advertising live LTC counters (SD-148). On other chips bit 1
+/// If that mask is unknown (failed activation read, `disable_ecc=1`, or its bit 0 disagrees with
+/// `ecc_enabled` from `0x9a050c` bit 0), fail closed with `NV_ERR_NOT_SUPPORTED` instead of
+/// advertising live LTC counters (SD-148, SD-5060); a disagreement also clears
+/// `geometry_valid` so the count/address controls fail closed with it. On other chips bit 1
 /// stays clear, matching the GP102/GP104+ `OBJFB+0x1332` init.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {

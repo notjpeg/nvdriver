@@ -6253,44 +6253,54 @@ unsafe fn apply_live_inforom_retired_pages(
 
 /// Reads `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`), retrying once if the first read fails or
 /// returns a PRI-fault word. If both reads fail, keeps the previously known state, or leaves
-/// the mode unknown on a first activation (stock divergence SD-237).
+/// the mode unknown on a first activation (stock divergence SD-237). Returns the valid raw word
+/// so a GP100 activation decode can reuse it.
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_ecc_enabled_with(
     facts: &mut GpuFacts,
     mut read: impl FnMut(u64) -> Result<u32, nv_rs_abi::NvStatus>,
-) {
+) -> Option<u32> {
     for _ in 0..2 {
         if let Ok(ecc_ctl) = read(0x9a_050c)
             && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ecc_ctl)
         {
             facts.update_ecc_enabled(ecc_ctl);
             facts.update_raw_ecc_enabled(ecc_ctl);
-            return;
+            return Some(ecc_ctl);
         }
     }
+    None
 }
 
 /// Refreshes `facts.ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`, same register as
 /// attach slot 22).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_ecc_enabled(facts: &mut GpuFacts, pci: *mut core::ffi::c_void) {
-    refresh_ecc_enabled_with(facts, |off| crate::rmapi_engine::pci_read32_checked(pci, off));
+    let _ = refresh_ecc_enabled_with(facts, |off| {
+        crate::rmapi_engine::pci_read32_checked(pci, off)
+    });
 }
 
 /// Reads the GP100 ECC activation state (`0x409658`, `0x9a0470`, `0x9a050c`) through `read`
-/// (`try_rd`, a checked BAR0 read) and stores it in `facts`. A failed read, all-ones or PRI fault
-/// word stores `None` (fail closed); `disable_ecc=1` leaves the state unknown like the GV100 units.
+/// (`try_rd`, a checked BAR0 read) and stores it in `facts`. Each word is tried twice on a
+/// failed/PRI read; `control` is an already-read valid `0x9a050c` word (from
+/// `refresh_ecc_enabled_with` on the legacy path) that the decode reuses. A word that still
+/// fails, is all-ones or a PRI fault word stores `None` (fail closed); `disable_ecc=1` leaves the
+/// state unknown like the GV100 units.
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_gp100_ecc_state_with(
     facts: &mut GpuFacts,
     read: impl FnMut(u64) -> Option<u32>,
     virtual_gpu: bool,
     report_disabled: bool,
+    control: Option<u32>,
 ) {
     let state = if report_disabled {
         None
     } else {
-        nv_rs_core::gpu::gp100_ecc_state::read_gp100_ecc_activation(read, virtual_gpu)
+        nv_rs_core::gpu::gp100_ecc_state::read_gp100_ecc_activation_with_control(
+            read, virtual_gpu, control,
+        )
     };
     facts.update_gp100_ecc_state(state);
 }
@@ -6790,12 +6800,13 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
             let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
             assert_eq!(facts.known_ecc_enabled(), None);
             let mut reads = 0usize;
-            refresh_ecc_enabled_with(facts, |off| {
+            let word = refresh_ecc_enabled_with(facts, |off| {
                 assert_eq!(off, 0x9a_050c);
                 let out = seq[reads];
                 reads += 1;
                 out
             });
+            assert_eq!(word.is_some(), want_mode.is_some(), "{seq:x?}");
             assert_eq!((reads, facts.known_ecc_enabled()), (want_reads, want_mode), "{seq:x?}");
             assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
         }
@@ -6879,20 +6890,79 @@ fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
     unsafe {
         let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
         // Valid words decode, with the physical bit 4 mask (3).
-        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), false, false);
+        refresh_gp100_ecc_state_with(
+            facts,
+            read(Some(all_units), Some(1), Some(0x10)),
+            false,
+            false,
+            None,
+        );
         let state = facts.gp100_ecc.expect("valid reads decode");
         assert!(state.decoded.is_some());
         assert_eq!(state.enabled_mask, 3);
         // A virtual GPU skips the bit 4 read (`_nv044317rm`), keeping the hardwired bit 1.
-        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), true, false);
+        refresh_gp100_ecc_state_with(
+            facts,
+            read(Some(all_units), Some(1), Some(0x10)),
+            true,
+            false,
+            None,
+        );
         let state = facts.gp100_ecc.expect("valid reads decode");
         assert_eq!(state.enabled_mask, 2);
         assert!(!state.decoded.unwrap().fb_1330);
         // `disable_ecc=1` stores unknown without reading any register.
-        refresh_gp100_ecc_state_with(facts, |_| panic!("must not read"), false, true);
+        refresh_gp100_ecc_state_with(facts, |_| panic!("must not read"), false, true, None);
         assert!(facts.gp100_ecc.is_none());
+        // A pre-read 0x9a050c word is reused: the decode must not read it again.
+        refresh_gp100_ecc_state_with(
+            facts,
+            |off| match off {
+                FECS_ECC_READOUT => Some(all_units),
+                FBPA_ECC_STATE => Some(1),
+                FBPA_ECC_CONTROL => panic!("0x9a050c must be reused"),
+                _ => None,
+            },
+            false,
+            false,
+            Some(0x10),
+        );
+        let state = facts.gp100_ecc.expect("reused word decodes");
+        assert_eq!(state.enabled_mask, 3);
+        // A transient PRI/failed first read is retried once per word and does not stick None.
+        for bad in [None, Some(0xbadf_5040), Some(u32::MAX)] {
+            let mut first = true;
+            refresh_gp100_ecc_state_with(
+                facts,
+                move |off| {
+                    if off == FECS_ECC_READOUT && first {
+                        first = false;
+                        bad
+                    } else {
+                        match off {
+                            FECS_ECC_READOUT => Some(all_units),
+                            FBPA_ECC_STATE => Some(1),
+                            FBPA_ECC_CONTROL => Some(0x10),
+                            _ => None,
+                        }
+                    }
+                },
+                false,
+                false,
+                None,
+            );
+            let state = facts.gp100_ecc.expect("retry decodes");
+            assert!(state.decoded.is_some(), "{bad:x?}");
+            assert_eq!(state.enabled_mask, 3, "{bad:x?}");
+        }
         // Failed or PRI/all-ones reads clear the state (no stale decode, no bit 0 fallback).
-        refresh_gp100_ecc_state_with(facts, read(Some(all_units), Some(1), Some(0x10)), false, false);
+        refresh_gp100_ecc_state_with(
+            facts,
+            read(Some(all_units), Some(1), Some(0x10)),
+            false,
+            false,
+            None,
+        );
         assert!(facts.gp100_ecc.is_some());
         for (fecs, state, control) in [
             (None, Some(1), Some(0x10)),
@@ -6902,11 +6972,11 @@ fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
             (Some(all_units), Some(0xbadf_5040), Some(0x10)),
             (Some(all_units), Some(1), Some(0xbad0_0000)),
         ] {
-            refresh_gp100_ecc_state_with(facts, read(fecs, state, control), false, false);
+            refresh_gp100_ecc_state_with(facts, read(fecs, state, control), false, false, None);
             assert!(facts.gp100_ecc.is_none(), "{fecs:x?} {state:x?} {control:x?}");
         }
         // FECS primary bits clear (ECC off): units unknown but the FB mask still answers.
-        refresh_gp100_ecc_state_with(facts, read(Some(0), Some(0), Some(0)), false, false);
+        refresh_gp100_ecc_state_with(facts, read(Some(0), Some(0), Some(0)), false, false, None);
         let state = facts.gp100_ecc.expect("valid words still answer mask");
         assert!(state.decoded.is_none());
         assert_eq!(state.enabled_mask, 2);
@@ -8781,7 +8851,13 @@ unsafe fn finish_runtime_activation(
             }
             if f.is_gp100() {
                 let virtual_gpu = f.props.is_virtual;
-                refresh_gp100_ecc_state_with(f, try_rd, virtual_gpu, ecc_report_disabled());
+                refresh_gp100_ecc_state_with(
+                    f,
+                    try_rd,
+                    virtual_gpu,
+                    ecc_report_disabled(),
+                    None,
+                );
             }
             gv100_reg = Some((uuid, f.pci_device_id));
         }
@@ -11956,10 +12032,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
             refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM and the retired-page selector see the live ECC state.
-            refresh_ecc_enabled(facts, pci);
+            let control = refresh_ecc_enabled_with(facts, |off| {
+                crate::rmapi_engine::pci_read32_checked(pci, off)
+            });
             if facts.is_gp100() {
                 let virtual_gpu = facts.props.is_virtual;
-                refresh_gp100_ecc_state_with(facts, try_rd, virtual_gpu, ecc_report_disabled());
+                refresh_gp100_ecc_state_with(
+                    facts,
+                    try_rd,
+                    virtual_gpu,
+                    ecc_report_disabled(),
+                    control,
+                );
             }
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
