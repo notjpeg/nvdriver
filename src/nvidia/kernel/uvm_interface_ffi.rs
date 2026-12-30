@@ -2723,6 +2723,16 @@ fn duped_handle_checked(
     Ok(info)
 }
 
+/// The engine type UVM sees for a channel and the GR context buffer it publishes. Copy channels,
+/// including a GP100 graphics-copy-engine channel on runlist 0, get no GR context.
+const fn channel_uvm_engine(graphics: bool, ctx_vram: u64, ctx_size: u64) -> (u32, u64, u64) {
+    if graphics {
+        (1, ctx_vram, ctx_size)
+    } else {
+        (2, 0, 0)
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
@@ -2793,7 +2803,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
                 let has_lookup = ch_lookup.is_some();
                 // A GSP-hosted channel has no RMAPI table record; fall back
                 // to its GSP object-table submission values instead of
@@ -2826,16 +2836,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                 // `gsp_channel_submission`), so its instance stays valid
                 // and uniquely matchable by fault lookups until the
                 // matching unpin on release.
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
                     if let Some(v) = ch_lookup {
                         v
-                    } else if let Some((_, e, _)) = gsp_submission {
-                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
+                    } else if let Some((_, e, gr)) = gsp_submission {
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, gr, 0, 0)
                     } else {
-                        (0, 0, 0, 0, 0, 0)
+                        (0, 0, 0, 0, true, 0, 0)
                     };
-                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
-                let engine_type = if gr { 1u32 } else { 2u32 };
+                let (engine_type, ctx_vram, ctx_size) =
+                    channel_uvm_engine(graphics, ctx_vram, ctx_size);
                 // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
                 // untouched, so the caller's defaults stand.
                 if let Some((_, e, _)) = gsp_submission {
@@ -2870,10 +2880,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 // Publish the submission fields only on a successful RMAPI
                 // lookup or a GSP-hosted fallback. A 580 retain that found
@@ -5251,6 +5261,12 @@ mod gsp_root_recovery_tests {
         );
         assert_eq!(writes, [None, Some(previous), None, Some(previous)]);
         assert_eq!(recovery.retry(|_| panic!("only invalidation remains"), || Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn channel_uvm_engine_types_and_drops_the_context_of_copy_channels() {
+        assert_eq!(channel_uvm_engine(true, 0x7_f000_0000, 0x3000), (1, 0x7_f000_0000, 0x3000));
+        assert_eq!(channel_uvm_engine(false, 0x7_f000_0000, 0x3000), (2, 0, 0));
     }
 
     #[test]
