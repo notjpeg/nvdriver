@@ -86,6 +86,20 @@ impl Image {
         self.rom[e..e + 4].copy_from_slice(&value.to_le_bytes());
     }
 
+    /// Declares `(header, stride)` in the topology table and moves its eight entries to the
+    /// positions those dimensions imply, so only the minimum sizes can reject the table.
+    fn repack_topology(&mut self, header: u8, stride: u8) {
+        let entries = self.rom[TOPOLOGY + 6..TOPOLOGY + 6 + 22 * 8].to_vec();
+        self.rom[TOPOLOGY + 1] = header;
+        self.rom[TOPOLOGY + 2] = stride;
+        self.rom[TOPOLOGY + 4..TOPOLOGY + 6 + 22 * 8].fill(0);
+        for i in 0..8 {
+            let src = 22 * i;
+            let e = TOPOLOGY + usize::from(header) + usize::from(stride) * i;
+            self.rom[e..e + 22].copy_from_slice(&entries[src..src + 22]);
+        }
+    }
+
     fn parse(&self) -> Result<Layout, Refusal> {
         let rom = &self.rom;
         parse_layout(&mut |off: u32| rom.get(off as usize).copied())
@@ -208,10 +222,14 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
     assert_eq!(refused(&|i| i.rom[EXT + 10] = 0x80), Refusal::Address);
     assert_eq!(refused(&|i| i.rom[EXT + 10] = 0x90), Refusal::Address);
     assert_eq!(refused(&|i| i.rom[EXT + 11] = 0x10), Refusal::Address);
-    // Topology: too short a header or entry, channel 0 not derived, a board channel not a sensor
-    // input, or naming a missing one.
-    assert_eq!(refused(&|i| i.rom[TOPOLOGY + 1] = 5), Refusal::Topology);
-    assert_eq!(refused(&|i| i.rom[TOPOLOGY + 2] = 21), Refusal::Topology);
+    // Topology: too short a header or entry even with the entries at the declared positions,
+    // channel 0 not derived, a board channel not a sensor input, or naming a missing one. The
+    // recorded dimensions are the passing control for the repacked layout.
+    let mut packed = Image::p100();
+    packed.repack_topology(6, 22);
+    assert_eq!(packed.parse(), Ok(p100_layout()));
+    assert_eq!(refused(&|i| i.repack_topology(5, 22)), Refusal::Topology);
+    assert_eq!(refused(&|i| i.repack_topology(6, 21)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(0, 1, 0, 1)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(3, 2, 0, 0)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(4, 1, 2, 2)), Refusal::Topology);
