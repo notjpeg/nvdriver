@@ -3,13 +3,14 @@ extern crate std;
 use super::{
     super::{
         card::{
-            with_start, with_start_in, Card, Wrong, BOOT_VECTOR, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL,
-            FB_MMU_READ, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS, PMU, VOLTAGE_AT_REST, VRAM,
+            with_images, with_start, with_start_in, with_start_keeping, Card, Wrong, BOOT_VECTOR,
+            FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS,
+            PMU, VOLTAGE_AT_REST, VRAM,
         },
         check_in_use,
         graphics::MAX_IMAGE_BYTES,
-        memory::{CODE_BYTES, REGION_BYTES},
-        stop, stop_after_failure, Stage, PMC_ENABLE,
+        memory::{CODE_BYTES, REGION_BYTES, SURFACE_BYTES},
+        start as start_session, stop, stop_after_failure, Stage, PMC_ENABLE,
     },
     *,
 };
@@ -18,6 +19,8 @@ use crate::{
         gp100_acr,
         gr_golden::FECS_METHOD_PUSH,
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
+        pmu_fbq::{self, Transport},
+        pmu_i2c::{self, encode_rx_reg16, SURFACE_I2C_OFFSET},
         pmu_level::{CLOCK_DIVIDER, CLOCK_MUX, CLOCK_PLL_COEFFICIENT, CLOCK_PLL_CONFIG},
     },
     le,
@@ -764,6 +767,281 @@ fn the_boot_vector_is_the_pmu_entry_of_the_image() {
     le::set::u32(&mut image, 52, 0xffff_ff80);
     assert_eq!(boot_vector(&image), None);
     assert_eq!(boot_vector(&[]), None);
+}
+
+#[test]
+fn a_keeping_start_keeps_the_transport_ready_for_a_read_only_i2c_read() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        assert!(transport.is_ready());
+        assert_eq!(card.requests, THREE_REQUESTS);
+        let payload = [0x54, 0x49, 0x00, 0x00];
+        card.surface_put(SURFACE_I2C_OFFSET, &payload);
+        let mut read = [0u8; 4];
+        {
+            let mut post = session.post_start(transport).unwrap();
+            assert!(post.surface().is_some());
+            assert_eq!(post.voltage(), Some(&VOLTAGE_AT_REST));
+            let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            assert_eq!(
+                post.call(card, &mut request, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES),
+                Ok(())
+            );
+            assert_eq!(post.read(card, SURFACE_I2C_OFFSET, &mut read), Ok(()));
+        }
+        assert_eq!(read, payload);
+        assert_eq!(card.requests.len(), 4);
+        assert_eq!(card.requests[3], (0x01, 0x01, 0x0002_0080, 0x2f));
+        assert!(transport.is_ready());
+        transport.shut_down();
+        assert!(!transport.is_ready());
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn the_default_start_still_shuts_the_transport_down() {
+    let mut card = Card::new();
+    with_images(|layout, images| {
+        let mut transport = Transport::default();
+        let mut session = Session::default();
+        let firmware = PmuFirmware {
+            boot_vector: BOOT_VECTOR,
+            transport: &mut transport,
+        };
+        let result = start_session(
+            &mut card,
+            &mut session,
+            layout,
+            images,
+            firmware,
+            |_| Ok(()),
+        );
+        assert!(result.is_ok());
+        assert!(!transport.is_ready());
+        assert!(session.post_start(&mut transport).is_err());
+        assert_eq!(stop(&mut card, &mut session, Some(images.unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_post_start_request_checks_its_bounds_limits_and_read_only_unit() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let before = card.requests.len();
+        {
+            let mut post = session.post_start(transport).unwrap();
+            let mut short = [0u8; 0x0f];
+            assert_eq!(post.call(card, &mut short, 0), Err(Error::PmuFirmware));
+            let mut long = vec![0u8; pmu_fbq::REQUEST_BYTES_LIMIT + 1];
+            long[1] = pmu_i2c::UNIT_I2C;
+            long[2] = pmu_i2c::FUNC_I2C_RX_QUEUE;
+            assert_eq!(post.call(card, &mut long, 0), Err(Error::PmuFirmware));
+            let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            let too_much_scratch = pmu_fbq::COMMAND_ELEMENT as usize;
+            assert_eq!(
+                post.call(card, &mut request, too_much_scratch),
+                Err(Error::PmuFirmware)
+            );
+            // Voltage and clock writes are refused before anything reaches the transport.
+            let mut volt = vec![0u8; 0xd8];
+            volt[1] = 0x0e;
+            volt[2] = 0x02;
+            assert_eq!(post.call(card, &mut volt, 0), Err(Error::PmuFirmware));
+            let mut clk = vec![0u8; 0xd8];
+            clk[1] = 0x0d;
+            clk[2] = 0x0b;
+            assert_eq!(post.call(card, &mut clk, 0), Err(Error::PmuFirmware));
+            assert_eq!(card.requests.len(), before);
+            // Surface reads check bounds and word alignment the same way.
+            let mut four = [0u8; 4];
+            assert_eq!(
+                post.read(card, SURFACE_BYTES as u32, &mut four),
+                Err(Error::PmuFirmware)
+            );
+            assert_eq!(post.read(card, 2, &mut four), Err(Error::PmuFirmware));
+            let mut three = [0u8; 3];
+            assert_eq!(post.read(card, 0, &mut three), Err(Error::PmuFirmware));
+            assert_eq!(
+                post.read(card, (SURFACE_BYTES - 4) as u32, &mut [0u8; 8]),
+                Err(Error::PmuFirmware)
+            );
+        }
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_failed_post_start_request_fails_closed() {
+    for (wrong, expected) in [
+        (Wrong::Event(3), Error::PmuFirmware),
+        (Wrong::Irregular(3), Error::PmuFirmware),
+        (Wrong::TrailingRefused(3), Error::PmuFirmware),
+        (Wrong::Short(3), Error::PmuFirmware),
+        (Wrong::Refuses(3), Error::PmuFirmware),
+        (Wrong::Halts(3), Error::PmuFirmware),
+        (Wrong::NoReply(3), Error::Timeout),
+    ] {
+        let mut card = Card::with(wrong);
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok(), "{wrong:?}");
+            assert!(transport.is_ready(), "{wrong:?}");
+            let called = {
+                let mut post = session.post_start(transport).unwrap();
+                let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+                post.call(card, &mut request, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES)
+            };
+            assert_eq!(called, Err(expected), "{wrong:?}");
+            assert_eq!(card.requests.len(), 4, "{wrong:?}");
+            assert!(!card.pmu_live, "{wrong:?}");
+            assert!(session.distrusted(), "{wrong:?}");
+            assert!(
+                !session.voltage_changed() && !session.unreadable(),
+                "{wrong:?}"
+            );
+            assert!(!session.pmu_runs(), "{wrong:?}");
+            assert!(session.post_start(transport).is_err(), "{wrong:?}");
+            transport.shut_down();
+            assert!(!transport.is_ready(), "{wrong:?}");
+            assert_eq!(stop(card, session, Some(unload)), Ok(()), "{wrong:?}");
+            assert!(!session.still_protected(), "{wrong:?}");
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn a_voltage_change_during_a_post_start_request_stops_the_pmu() {
+    let mut card = Card::with(Wrong::VoltageAt(3));
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        assert!(transport.is_ready());
+        let called = {
+            let mut post = session.post_start(transport).unwrap();
+            let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            post.call(card, &mut request, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES)
+        };
+        assert_eq!(called, Err(Error::Voltage));
+        assert!(!card.pmu_live);
+        assert!(session.distrusted() && session.voltage_changed() && !session.unreadable());
+        assert!(!session.pmu_runs());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Err(Error::Voltage));
+        assert!(!card.protected() && !card.pmu_live && !session.still_protected());
+        assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 6]);
+        assert!(session.distrusted() && session.voltage_changed());
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_voltage_change_after_a_post_start_request_stops_the_pmu() {
+    for via_read in [true, false] {
+        let mut card = Card::new();
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok());
+            let payload = [0x54, 0x49, 0x00, 0x00];
+            card.surface_put(SURFACE_I2C_OFFSET, &payload);
+            let outcome = {
+                let mut post = session.post_start(transport).unwrap();
+                let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+                assert_eq!(
+                    post.call(card, &mut request, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES),
+                    Ok(())
+                );
+                card.change_voltage();
+                if via_read {
+                    let mut read = [0u8; 4];
+                    Some(post.read(card, SURFACE_I2C_OFFSET, &mut read))
+                } else {
+                    None
+                }
+            };
+            match outcome {
+                Some(result) => assert_eq!(result, Err(Error::Voltage)),
+                None => assert_eq!(check_in_use(card, session), Err(Error::Voltage)),
+            }
+            assert!(session.distrusted() && session.voltage_changed() && !session.unreadable());
+            assert!(!session.pmu_runs() && !card.pmu_live);
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Err(Error::Voltage));
+            assert!(!card.protected() && !card.pmu_live && !session.still_protected());
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn an_unreadable_voltage_during_a_post_start_request_marks_the_card() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        card.bad_reads = Some((voltage::REGISTERS[3].0, 0xbadf_1100, usize::MAX));
+        let called = {
+            let mut post = session.post_start(transport).unwrap();
+            let mut request = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            post.call(card, &mut request, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES)
+        };
+        assert_eq!(called, Err(Error::Unreadable));
+        assert!(!card.pmu_live);
+        assert!(session.unreadable() && !session.distrusted() && !session.voltage_changed());
+        assert!(!session.pmu_runs());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Err(Error::Unreadable));
+        assert!(!card.protected() && !card.pmu_live && !session.still_protected());
+        assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 7]);
+        assert!(session.unreadable() && !session.distrusted());
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn stop_after_a_keeping_start_still_releases_the_region_and_checks_the_voltage() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok() && transport.is_ready());
+        transport.shut_down();
+        card.change_voltage();
+        assert_eq!(stop(card, session, Some(unload)), Err(Error::Voltage));
+        assert!(!card.protected() && !card.pmu_live && !session.still_protected());
+        assert_eq!(card.note_values(note::STOP_FAILURES), [1 << 6]);
+        assert!(session.distrusted() && session.voltage_changed());
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_keeping_start_that_fails_shuts_the_transport_down() {
+    for (wrong, error, requests) in [
+        (Wrong::NoReply(1), Error::Timeout, 2),
+        (Wrong::Refuses(2), Error::PmuFirmware, 3),
+        (Wrong::Event(1), Error::PmuFirmware, 2),
+        (Wrong::VoltageAt(1), Error::Voltage, 2),
+    ] {
+        let mut card = Card::with(wrong);
+        with_start_keeping(&mut card, |card, session, _, transport, result| {
+            assert_eq!(result, Err(error), "{wrong:?}");
+            assert_eq!(card.requests.len(), requests, "{wrong:?}");
+            assert!(!transport.is_ready(), "{wrong:?}");
+            if error == Error::Voltage {
+                assert!(
+                    session.distrusted() && session.voltage_changed(),
+                    "{wrong:?}"
+                );
+            }
+            assert!(!card.pmu_live, "{wrong:?}");
+            card.assert_restored();
+        });
+    }
 }
 
 /// Whether the driver's own files fit a start. Prints no content.

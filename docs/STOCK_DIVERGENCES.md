@@ -355,8 +355,12 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 has a PMU firmware for GP100 that loads FECS and GPCCS out of the protected region on request
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
-- **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
+- **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. The default start
+  then shuts the transport down; `start_keeping_transport` keeps it ready only for read-only post-start
+  `RM_PMU_UNIT_I2C` receive requests through `PostStart`. Such a request requires a ready transport, a full clean caller
+  reply and no irregular message, compares the same voltage baseline during its waits and at the end, and stops the PMU
+  and marks the session like a failed start on any error. The caller shuts the transport down before `stop`. No clock,
+  voltage, power or fan write is sent. No register of the board's two voltage regulators is written.
   Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
   caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
