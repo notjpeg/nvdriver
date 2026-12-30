@@ -2966,7 +2966,8 @@ impl LiveEccState {
             && ((self.established_subp_mask & active_subps) & !effective_valid) == 0;
         let expected_ltc_slices =
             crate::gpu::gp100_ltc_ecc::ltc_slice_mask_from_subp_mask(active_subps);
-        self.ltc.update_from_snapshot(&snap.ltc, expected_ltc_slices);
+        self.ltc
+            .update_from_snapshot(&snap.ltc, expected_ltc_slices);
     }
 
     /// Prunes established subpartition bits and baselines outside `expected_subp_mask` when a
