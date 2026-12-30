@@ -30,6 +30,13 @@
 //!   `RMEnableSMECC`, `RMEnableSHMECC` and `RMNoECCFuseCheck` plus the VBIOS gate (config
 //!   `0x2c2`, `0x53c`) decide whether GPU config bytes `0x288..0x2a2` are copied and whether
 //!   the overrides are set. [`Gp100EccOverrides`] takes those derived bytes as inputs.
+//! - nvdriver does not decode the GPU config bytes `0x28a..0x2a2` or child field `0x318`.
+//!   [`read_gp100_ecc_activation`] therefore decodes units only when
+//!   [`gp100_zero_overrides_exact`] holds (FECS bits 3/7/11 and `0x8cba && 0x8cbb` set, so
+//!   zero overrides match stock); otherwise the unit state is unknown (`None`) rather than
+//!   guessed, while the independent `0xc0e10108` mask still answers from `0x9a050c` bit 4 and
+//!   the hardwired `FB+0x1332`. The supported bytes `0x28c`/`0x2a0`/`0x2a2` remain unknown;
+//!   the `0x2080012f` reply uses the observed `0x0001_0101` word for enabled GP100 records.
 //! - Child object field `0x318` semantics are unknown.
 //! - The formulas are static; the runtime values on a P100 were not captured in this slice and
 //!   no live BAR0 access happens here.
@@ -116,6 +123,62 @@ pub struct Gp100EccDecoded {
     pub unit8_supported: bool,
     /// `0xc0e10108` (`_nv029290rm`): bit 0 `FB+0x1330`, bit 1 `FB+0x1332`.
     pub mask_0xc0e1_0108: u32,
+}
+
+/// GP100 ECC state read at activation: the decoded units (when the zero config overrides are exact)
+/// and the independent `0xc0e10108` mask (`FB+0x1330` / hardwired `FB+0x1332`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100EccState {
+    /// Unit 0/1/3/7/8 decode. `None` when the FECS word leaves a unit dependent on the
+    /// unavailable GPU config override bytes `0x28b`/`0x29f`/`0x2a1` or child field `0x318`.
+    pub decoded: Option<Gp100EccDecoded>,
+    /// `0xc0e10108` mask: bit 0 `FB+0x1330`, bit 1 `FB+0x1332`.
+    pub enabled_mask: u32,
+}
+
+/// Whether the zero [`Gp100EccOverrides`] give the same unit enables as stock for `fecs`.
+///
+/// Units 3/7/8 consult config override bytes `0x28b`/`0x29f`/`0x2a1` only when FECS bits
+/// 3/7/11 are clear, and unit 1 consults child field `0x318` only when `FB+0x8cba &&
+/// FB+0x8cbb` is clear. With FECS bits 3, 7 and 11 set and both `0x8cba` and `0x8cbb` set,
+/// the unit enables are exact without those inputs. Unit 0 never depends on the child field.
+pub fn gp100_zero_overrides_exact(fecs: u32) -> bool {
+    let bit = |b: u32| (fecs >> b) & 1 != 0;
+    let flag_8cba = bit(15) || bit(19);
+    let flag_8cbb = bit(19) && bit(16);
+    bit(3) && bit(7) && bit(11) && flag_8cba && flag_8cbb
+}
+
+/// Reads `0x409658`, `0x9a0470` and `0x9a050c` for GP100 runtime activation.
+///
+/// Returns `None` on a failed read, all-ones (`0xffff_ffff`) or a PRI fault word in any of the
+/// three words, matching the fail-closed policy: stock would decode arbitrary bits. `decoded` is
+/// `Some` only when [`gp100_zero_overrides_exact`] holds; otherwise the unit state is unknown
+/// (`None`) rather than guessed from the unavailable GPU config bytes. `enabled_mask` is the
+/// stock `0xc0e10108` answer from `0x9a050c` bit 4 (physical only) and the hardwired `FB+0x1332`.
+pub fn read_gp100_ecc_activation(
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+    virtual_gpu: bool,
+) -> Option<Gp100EccState> {
+    let mut read = |addr: u64| rd32(addr).filter(|&word| !is_pri_fault_word(word));
+    let fecs = read(FECS_ECC_READOUT)?;
+    let reg_9a0470 = read(FBPA_ECC_STATE)?;
+    let reg_9a050c = read(FBPA_ECC_CONTROL)?;
+    let decoded = gp100_ecc_decode(
+        fecs,
+        reg_9a0470,
+        reg_9a050c,
+        false,
+        true,
+        Gp100EccOverrides {
+            virtual_gpu,
+            ..Gp100EccOverrides::default()
+        },
+    );
+    Some(Gp100EccState {
+        decoded: gp100_zero_overrides_exact(fecs).then_some(decoded),
+        enabled_mask: decoded.mask_0xc0e1_0108,
+    })
 }
 
 /// Decodes GP100 ECC state from the three words and the two FB flags.
@@ -566,5 +629,96 @@ mod tests {
         assert!(enabled.unit0_enabled && enabled.unit1_enabled);
         assert_eq!(gp100_ecc_place(&enabled, Some(&gr), 8, 0, 0), status::OK);
         assert_eq!(gp100_ecc_place(&enabled, Some(&gr), 9, 0, 0), status::OK);
+    }
+
+    #[test]
+    fn zero_overrides_are_exact_only_when_fecs_primary_bits_and_cd_hold() {
+        // Units 3/7/8 need FECS bits 3/7/11; unit 1 needs 0x8cba && 0x8cbb (bits 15/16/19).
+        assert!(!gp100_zero_overrides_exact(0));
+        assert!(!gp100_zero_overrides_exact((1 << 3) | (1 << 7) | (1 << 11)));
+        assert!(gp100_zero_overrides_exact(
+            (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000
+        ));
+        // A missing primary bit leaves that unit dependent on config byte 0x28b/0x29f/0x2a1.
+        for bit in [3u32, 7, 11] {
+            let fecs = (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000;
+            assert!(!gp100_zero_overrides_exact(fecs & !(1 << bit)), "bit {bit}");
+        }
+        // 0x8cba only (bit 15) leaves unit 1 dependent on child field 0x318.
+        assert!(!gp100_zero_overrides_exact(
+            (1 << 3) | (1 << 7) | (1 << 11) | (1 << 15)
+        ));
+    }
+
+    #[test]
+    fn activation_reader_refuses_failed_and_pri_reads_at_each_register() {
+        let valid = |addr: u64| match addr {
+            FECS_ECC_READOUT => Some((1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000),
+            FBPA_ECC_STATE => Some(1),
+            FBPA_ECC_CONTROL => Some(0x10),
+            _ => Some(0),
+        };
+        let state = read_gp100_ecc_activation(valid, false).expect("valid words decode");
+        assert!(state.decoded.is_some());
+        assert_eq!(state.enabled_mask, 3);
+
+        for (addr, name) in [
+            (FECS_ECC_READOUT, "0x409658"),
+            (FBPA_ECC_STATE, "0x9a0470"),
+            (FBPA_ECC_CONTROL, "0x9a050c"),
+        ] {
+            let failed =
+                read_gp100_ecc_activation(|a| if a == addr { None } else { valid(a) }, false);
+            assert!(failed.is_none(), "{name} failed read must refuse");
+            for fault in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+                let pri = read_gp100_ecc_activation(
+                    |a| if a == addr { Some(fault) } else { valid(a) },
+                    false,
+                );
+                assert!(pri.is_none(), "{name} fault {fault:#010x} must refuse");
+            }
+        }
+    }
+
+    #[test]
+    fn activation_reader_refuses_decode_without_exact_zero_overrides() {
+        // FECS primary bits 3/7/11 clear (ECC off) or 0x8cba/0x8cbb not both set: the unit
+        // state would depend on config bytes / child field that nvdriver does not read.
+        for fecs in [0u32, (1 << 3) | (1 << 7) | (1 << 11), 0x0009_8000] {
+            let state = read_gp100_ecc_activation(
+                |a| {
+                    Some(match a {
+                        FECS_ECC_READOUT => fecs,
+                        FBPA_ECC_STATE => 1,
+                        FBPA_ECC_CONTROL => 0x10,
+                        _ => 0,
+                    })
+                },
+                false,
+            )
+            .expect("valid words still answer the FB mask");
+            assert!(state.decoded.is_none(), "fecs {fecs:#x}");
+            assert_eq!(state.enabled_mask, 3, "fecs {fecs:#x}");
+        }
+    }
+
+    #[test]
+    fn activation_reader_virtual_mask_ignores_0x9a050c_bit4() {
+        let state = read_gp100_ecc_activation(
+            |a| {
+                Some(match a {
+                    FECS_ECC_READOUT => (1 << 3) | (1 << 7) | (1 << 11) | 0x0009_8000,
+                    FBPA_ECC_STATE => 1,
+                    FBPA_ECC_CONTROL => 0x10,
+                    _ => 0,
+                })
+            },
+            true,
+        )
+        .expect("valid words decode");
+        assert_eq!(state.enabled_mask, 2);
+        let decoded = state.decoded.expect("units decode");
+        assert!(!decoded.fb_1330);
+        assert!(decoded.fb_1332);
     }
 }

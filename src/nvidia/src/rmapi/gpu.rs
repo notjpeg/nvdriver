@@ -3147,6 +3147,11 @@ pub struct GpuFacts {
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
+    /// GP100: decoded ECC state read at activation (`gpu::gp100_ecc_state::read_gp100_ecc_activation`);
+    /// `None` when a read failed or returned a PRI/all-ones word, or with `disable_ecc=1`.
+    /// GP100 never falls back to bit 0 of `0x9a050c`; only `ecc_units_enabled`, `c0e1_ecc_geometry`
+    /// and the GP100 `0x2080b402`/`0x2080012f` paths use it.
+    pub gp100_ecc: Option<crate::gpu::gp100_ecc_state::Gp100EccState>,
     /// The answer to `0x20800133` from `nvml_ctrl::read_ecc_modes`; `None` when not read, then `ecc_enabled` answers.
     /// `0x20800157` takes its status from here too.
     pub ecc_modes: Option<crate::rmapi::nvml_ctrl::EccModes>,
@@ -3672,6 +3677,7 @@ impl GpuFacts {
             ecc_enabled_known: false,
             ecc_raw_enabled: None,
             gv100_ecc_units: None,
+            gp100_ecc: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -4138,6 +4144,35 @@ impl GpuFacts {
             self.ecc_raw_enabled = Some((raw_ecc_ctl & 1) != 0);
         }
     }
+    /// Stores the GP100 ECC state read at activation. A failed activation read stores `None`
+    /// (fail closed) so a stale decode from an earlier activation is not kept.
+    pub fn update_gp100_ecc_state(
+        &mut self,
+        state: Option<crate::gpu::gp100_ecc_state::Gp100EccState>,
+    ) {
+        self.gp100_ecc = state;
+    }
+    /// The GP100 unit decode, only when the activation read produced an exact zero-override decode.
+    fn gp100_ecc_decoded(&self) -> Option<crate::gpu::gp100_ecc_state::Gp100EccDecoded> {
+        self.is_gp100()
+            .then(|| self.gp100_ecc.and_then(|state| state.decoded))
+            .flatten()
+    }
+    /// Whether any GP100 unit 0/1/3/7/8 record is enabled; `None` when the decode is unknown.
+    fn gp100_ecc_units_on(&self) -> Option<bool> {
+        let decoded = self.gp100_ecc_decoded()?;
+        Some(
+            decoded.unit0_enabled
+                || decoded.unit1_enabled
+                || decoded.unit3_enabled
+                || decoded.unit7_enabled
+                || decoded.unit8_enabled,
+        )
+    }
+    /// A physical GP100, the only place where stock's GP100 `0x2080b402` rules apply.
+    fn is_physical_gp100(&self) -> bool {
+        self.is_physical() && self.is_gp100()
+    }
     /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
     /// ECC mode is still unknown (stock divergence SD-237).
     pub fn known_ecc_enabled(&self) -> Option<bool> {
@@ -4146,6 +4181,13 @@ impl GpuFacts {
     /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
     fn ecc_units_enabled(&self) -> Option<bool> {
         let physical = self.is_physical();
+        if physical && self.is_gp100() {
+            // GP100 `0x2080012f` units 0/1/3/7/8 come from the activation decode. No bit 0 of
+            // `0x9a050c` fallback: an unknown decode or no enabled record answers NOT_SUPPORTED,
+            // as stock does on a P100 with ECC off [O].
+            let on = self.gp100_ecc_units_on()?;
+            return (on && self.vbios_ecc_capable != Some(false)).then_some(true);
+        }
         // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
         // off without a valid `EEN` (stock divergence SD-113).
         let units = self.gv100_ecc_units.filter(|_| physical && self.is_gv100());
@@ -4367,6 +4409,12 @@ impl GpuFacts {
             ecc_disabled_known: self.ecc_raw_enabled == Some(false),
             // Live LTC counters exist only after the GP100 BAR0 poll; other chips keep false.
             ltc_valid: is_gp100 && self.ecc_enabled && self.live_ecc.ltc.valid,
+            // `_nv029290rm` (`0xc0e10108`) uses stock's FB flags, not `ecc_enabled` or live LTC.
+            gp100_enabled_mask: if is_gp100 {
+                self.gp100_ecc.map(|state| state.enabled_mask)
+            } else {
+                None
+            },
         }
     }
     /// Active FBPA subpartition mask used to map logical `0xc0e1` partition indices onto
@@ -4390,6 +4438,19 @@ impl GpuFacts {
     /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
     fn gv100_fb_ecc_on(&self) -> Option<bool> {
         (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
+    }
+    /// Stock's GP100 `0x2080b402` place rules for a physical GP100 (`_nv031951rm` for units
+    /// 0/5/6 and `_nv044862rm` for units 8/9 gated on the unit 0/1 records). A missing decode
+    /// fails closed for units 8/9 while the GPC/TPC bounds still answer for 0/5/6.
+    fn gp100_ecc_place(&self, unit: u32, loc: u32, subloc: u32) -> NvStatus {
+        let decoded = self.gp100_ecc_decoded().unwrap_or_default();
+        crate::gpu::gp100_ecc_state::gp100_ecc_place(
+            &decoded,
+            self.gr_fs.as_ref(),
+            unit,
+            loc,
+            subloc,
+        )
     }
     /// What stock answers to `0x2080b402` on a GV100 for a unit, a location and a sublocation [D], for units 0 to 39 also
     /// [O]. `_nv057610rm` picks the handler by the unit. The two ECC tests come before the test of the place. Without an
@@ -19553,18 +19614,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS
                 if gpu.counts_dram_ecc_only()
+                    && !gpu.is_physical_gp100()
                     && get(params, 0) != crate::rmapi::nvml_ctrl::ECC_UNIT_DRAM =>
             {
                 status::NOT_SUPPORTED
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                // On a physical GV100 the places are stock's (`gv100_ecc_place`), and L2 and DRAM follow units 1 and 0 of
-                // `0x2080012f`. Other chips keep the stored bit (stock divergence SD-113).
+                // On a physical GV100/GP100 the places are stock's (`gv100_ecc_place` /
+                // `gp100_ecc_place`), and L2 and DRAM follow units 1 and 0 of `0x2080012f`.
+                // Other chips keep the stored bit (stock divergence SD-113).
                 let gv100 = gpu.gv100_fb_ecc_on();
-                let place = gv100.map_or(status::OK, |fb_on| {
+                let gp100 = gpu.is_physical_gp100();
+                let place = if let Some(fb_on) = gv100 {
                     gpu.gv100_ecc_place(fb_on, get(params, 0), get(params, 4), get(params, 8))
-                });
-                let partitions = match gv100.and(fb_topology_for_gpu(gpu, gpu.fb_geo)) {
+                } else if gp100 {
+                    gpu.gp100_ecc_place(get(params, 0), get(params, 4), get(params, 8))
+                } else {
+                    status::OK
+                };
+                let topology = if gv100.is_some() || gp100 {
+                    fb_topology_for_gpu(gpu, gpu.fb_geo)
+                } else {
+                    None
+                };
+                let partitions = match topology {
                     Some(fb) => fb.partition_mask,
                     None => gpu.fb_geo.map_or_else(
                         || {
@@ -19575,8 +19648,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         |geo| geo.partition_mask,
                     ),
                 };
+                let ecc_counts_on = gpu.ecc_enabled
+                    || gv100.is_some()
+                    || (gp100 && gpu.gp100_ecc_units_on() == Some(true));
                 let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    place == status::OK && (gpu.ecc_enabled || gv100.is_some()),
+                    place == status::OK && ecc_counts_on,
                     gpu.live_ecc.valid,
                     partitions,
                     &gpu.live_ecc.per_fbpa_sbe,
@@ -20205,8 +20281,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
                 };
-                let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
-                if !ecc_on && gpu.is_physical() {
+                let gp100 = gpu.is_physical() && gpu.is_gp100();
+                if !ecc_on && gpu.is_physical() && !gp100 {
                     // Units 3 to 6 are supported whatever the state (`_nv005783rm`, stored by
                     // `_nv031926rm`, `_nv031920rm`, `_nv031922rm`, `_nv031915rm`). Units 0 and 1
                     // get their supported byte only with ECC on (`_nv044610rm`) [D]; it is taken
@@ -20214,13 +20290,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     for &off in &[0x78usize, 0xa0, 0xc8, 0xf0] {
                         crate::le::set::u32(params, off, 0x0001_0000);
                     }
-                } else if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
-                    // Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 flags the unit
-                    // records 0, 1, 3, 7 and 8 (offsets 0x00, 0x28, 0x78, 0x118, 0x140) and
-                    // leaves every other record and all counts 0 [O]. Other GP100 boards
-                    // (not observed) keep the list below.
-                    for &off in &[0x00usize, 0x28, 0x78, 0x118, 0x140] {
-                        put(params, off, 0x0001_0101);
+                } else if gp100 && params.len() >= 0x144 {
+                    // GP100 (`_nv031075rm`, units 0/1/3/7/8 at offsets 0x00, 0x28, 0x78,
+                    // 0x118, 0x140): stock 580.178.04 flags those five records on the Tesla
+                    // P100 PCIe 16 GB with ECC on [O]; the enabled set follows the activation
+                    // decode. Supported bytes 0x28c/0x2a0/0x2a2 are not decoded here, so an
+                    // enabled record uses the observed 0x0001_0101 word.
+                    if let Some(decoded) = gpu.gp100_ecc_decoded() {
+                        for (off, enabled) in [
+                            (0x00usize, decoded.unit0_enabled),
+                            (0x28, decoded.unit1_enabled),
+                            (0x78, decoded.unit3_enabled),
+                            (0x118, decoded.unit7_enabled),
+                            (0x140, decoded.unit8_enabled),
+                        ] {
+                            if enabled {
+                                put(params, off, 0x0001_0101);
+                            }
+                        }
                     }
                 } else if ecc_on && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
