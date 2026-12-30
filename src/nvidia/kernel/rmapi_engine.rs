@@ -2105,6 +2105,13 @@ const fn global_buffer_size(size: Option<gr_global_buffers::Size>) -> u32 {
     }
 }
 
+/// What `LiveEngine::activate_legacy` needs of a GP100 whose FECS and GPCCS this driver started.
+pub struct SignedGraphics<'a> {
+    /// The geometry with the `sw_ctx_load`, `sw_bundle_init` and `sw_method_init` lists.
+    pub regions: &'a nv_rs_core::gpu::gr_golden::GoldenRegions<'a>,
+    pub pascal: &'a nv_rs_core::gpu::gr_golden::PascalTopology,
+}
+
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
 const BUS_FLUSH_REG: u64 = 0x7_0000;
@@ -2912,6 +2919,11 @@ pub struct LiveEngine {
     /// Per-runlist bitmask of `NV_PFIFO_SCHED_DISABLE` bits disabled by `preempt_and_disable_runlist`
     /// whose checked restore has not yet been confirmed.
     pub pending_runlist_reenable_mask: u32,
+    /// A GP100 whose FECS and GPCCS this driver started (`gp100_signed_gr`): `gr_ctx_vram`
+    /// holds a golden image and channels can run. False on every other legacy chip.
+    signed_gr: bool,
+    /// Bytes allocated for the golden attribute CB; zero uses [`GOLDEN_ATTRIB_CB_SIZE`].
+    golden_attrib_cb_bytes: u32,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -3291,6 +3303,8 @@ impl LiveEngine {
             gr_golden_ready: false,
             shared_globals_retained_in_default: false,
             pending_runlist_reenable_mask: 0,
+            signed_gr: false,
+            golden_attrib_cb_bytes: 0,
             tsg_gr_ctxs: KernelVec::new(),
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
@@ -3519,6 +3533,8 @@ impl LiveEngine {
         self.gr_golden_ready = false;
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
+        self.signed_gr = false;
+        self.golden_attrib_cb_bytes = 0;
         self.bar1_ext_cleared = false;
         self.native_space_pdbs.clear_and_free();
         self.native_space_pdb_quarantine.clear_and_free();
@@ -8635,15 +8651,17 @@ impl LiveEngine {
         Ok(())
     }
 
-    /// Builds a real 5-level GV100 V2 page directory in VRAM mapping `ctx_vram`
-    /// and the global GR circular buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`),
-    /// commits the PDB + subcontext table + `NV_RAMIN_ENGINE_WFI_PTR` (`MODE_VIRTUAL = 4`)
-    /// + `RAMFC + 0xac = 0x3_0000` into `scratch_inst`, and invalidates the MMU TLB.
+    /// Builds a real V2 page directory in VRAM mapping `ctx_vram` and the global GR circular
+    /// buffers (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`), commits the PDB +
+    /// `NV_RAMIN_ENGINE_WFI_PTR` (`MODE_VIRTUAL = 4`) into `scratch_inst` (plus the subcontext
+    /// table and `RAMFC + 0xac = 0x3_0000` on GV100), and invalidates the MMU TLB. Pascal uses
+    /// 4 levels and leaves the subcontext table and `RAMFC + 0xac` alone.
     fn setup_golden_instance_block(
         &mut self,
         scratch_inst: u64,
         ctx_vram: u64,
         ctx_size: u64,
+        attrib_cb_size: u32,
     ) -> Option<nv_rs_core::gpu::gr_golden::GlobalCtxBuffers> {
         let pde3 = self.alloc_vram(0x1000, 0x1000)?;
         let pde2 = self.alloc_vram(0x1000, 0x1000)?;
@@ -8663,16 +8681,17 @@ impl LiveEngine {
         self.pramin_write64(pde2 + pde2_idx * 8, ((pde1 >> 12) << 8) | 2);
         self.pramin_write64(pde1 + pde1_idx * 8, ((pde0 >> 12) << 8) | 2);
 
-        // Allocate VRAM for BUNDLE_CB (12 KiB), PAGEPOOL (128 KiB), ATTRIBUTE_CB (~9.5 MiB).
+        // Allocate VRAM for BUNDLE_CB (12 KiB), PAGEPOOL (128 KiB), ATTRIBUTE_CB.
         let bundle_phys = self.alloc_vram(u64::from(GOLDEN_BUNDLE_CB_SIZE), 0x1000)?;
         self.pramin_zero(bundle_phys, u64::from(GOLDEN_BUNDLE_CB_SIZE));
         let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000)?;
         self.pramin_zero(pagepool_phys, GOLDEN_PAGEPOOL_SIZE);
-        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_bytes = u64::from(attrib_cb_size).div_ceil(0x1000).checked_mul(0x1000)?;
         let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000)?;
         self.bundle_cb_phys = bundle_phys;
         self.pagepool_phys = pagepool_phys;
         self.attrib_cb_phys = attrib_phys;
+        self.golden_attrib_cb_bytes = u32::try_from(attrib_bytes).ok()?;
 
         let priv_flag =
             nv_rs_core::uvm::mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
@@ -8749,8 +8768,50 @@ impl LiveEngine {
             bundle_cb_size: GOLDEN_BUNDLE_CB_SIZE,
             pagepool_va: GOLDEN_PAGEPOOL_VA,
             attrib_cb_va: GOLDEN_ATTRIB_CB_VA,
-            attrib_cb_size: GOLDEN_ATTRIB_CB_SIZE,
+            attrib_cb_size,
         })
+    }
+
+    /// Allocates the MAIN image of the golden context and a scratch instance block, and lets
+    /// `create` have FECS save the context into it. True when FECS did; the image is then in
+    /// `gr_ctx_vram`.
+    #[inline(never)]
+    fn save_golden_context(
+        &mut self,
+        main_sz: u64,
+        attrib_cb_size: u32,
+        create: impl FnOnce(
+            &mut Self,
+            u64,
+            &nv_rs_core::gpu::gr_golden::GlobalCtxBuffers,
+        ) -> nv_rs_core::gpu::gr_golden::GoldenOutcome,
+    ) -> bool {
+        let mut golden_ok = false;
+        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+            self.pramin_zero(ctx_vram, main_sz);
+            // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
+            self.pramin_write32(ctx_vram + 0x1c, 1);
+            self.gr_ctx_vram = ctx_vram;
+            if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
+                self.pramin_zero(scratch_inst, 0x1000);
+                if let Some(global_cbs) =
+                    self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz, attrib_cb_size)
+                {
+                    let out = create(self, scratch_inst, &global_cbs);
+                    // SAFETY: `self.pci` is the device this engine is being activated for; a
+                    // note only stores the two words.
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN, out.status.0);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STEP, out.step);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
+                        nv_rs_bringup_note(self.pci, NOTE_GOLDEN_STAT, out.gr_status);
+                    }
+                    golden_ok = out.status == NvStatus::OK;
+                }
+            }
+            self.flush_bus();
+        }
+        golden_ok
     }
 
     fn flush_bus_mask_checked(&self, mask: u32) -> Result<(), NvStatus> {
@@ -9222,6 +9283,8 @@ impl LiveEngine {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
         }
         self.arch_mode = EngineArchMode::VoltaGv100;
+        self.signed_gr = false;
+        self.golden_attrib_cb_bytes = 0;
         let ce_caps = self.rd32(u64::from(
             nv_rs_core::mmu::placement::COPY_ENGINE_0_CAPABILITIES,
         ));
@@ -9338,38 +9401,17 @@ impl LiveEngine {
             alignment: 0x1000,
         };
         self.gr_ctx_count = 2;
-        self.gr_golden_ready = false;
+self.gr_golden_ready = false;
         self.shared_globals_retained_in_default = false;
         self.pending_runlist_reenable_mask = 0;
-        let mut golden_ok = false;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
-            self.pramin_zero(ctx_vram, main_sz);
-            // `_nv033210rm`: golden header word at +0x1c = 1 before FECS method 0x09.
-            self.pramin_write32(ctx_vram + 0x1c, 1);
-            self.gr_ctx_vram = ctx_vram;
-            if let Some(scratch_inst) = self.alloc_vram(0x1000, 0x1000) {
-                self.pramin_zero(scratch_inst, 0x1000);
-                if let Some(global_cbs) =
-                    self.setup_golden_instance_block(scratch_inst, ctx_vram, main_sz)
-                {
-                    GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
-                    let out = nv_rs_core::gpu::gr_golden::create_golden_diag(
-                        self,
-                        scratch_inst,
-                        golden,
-                        &global_cbs,
-                    );
-                    unsafe {
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN, out.status.0);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_STEP, out.step);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_MB0, out.fecs_mailbox0);
-                        nv_rs_bringup_note(pci, NOTE_GOLDEN_STAT, out.gr_status);
-                    }
-                    golden_ok = out.status == NvStatus::OK;
-                }
-            }
-            self.flush_bus();
-        }
+                let golden_ok = self.save_golden_context(main_sz, GOLDEN_ATTRIB_CB_SIZE, |
+            engine,
+            scratch_inst,
+            global_cbs,
+        | {
+            GOLDEN_SCRATCH_INST.store(scratch_inst, Ordering::Release);
+            nv_rs_core::gpu::gr_golden::create_golden_diag(engine, scratch_inst, golden, global_cbs)
+        });
         // Fail-closed: only expose live channel scheduling if golden context creation succeeded
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
@@ -10775,6 +10817,11 @@ impl LiveEngine {
                 }
             }
             self.apply_stored_compute_preempt(vram, compute_preempt_mode);
+            if !self.finish_cloned_context(vram) {
+                // Kept inactive: the next bind rewrites it.
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                return Err(NvStatus(0x65));
+            }
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
                 retire_unconfirmed: false,
@@ -10829,6 +10876,17 @@ impl LiveEngine {
             }
         }
         self.apply_stored_compute_preempt(vram, compute_preempt_mode);
+        if !self.finish_cloned_context(vram) {
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: false,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 0,
+                vram,
+            });
+            return Err(NvStatus(0x65));
+        }
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
             retire_unconfirmed: false,
@@ -11897,10 +11955,32 @@ impl LiveEngine {
         pending
     }
 
+
+    /// Gives a copy of the GP100 golden image the header of a context that has not run yet, and
+    /// reads it back. True, with nothing written, for every other chip.
+    fn finish_cloned_context(&self, vram: u64) -> bool {
+        if !self.signed_gr {
+            return true;
+        }
+        let header = &nv_rs_core::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        let written = header
+            .iter()
+            .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok());
+        written
+            && self.flush_bus_checked().is_ok()
+            && header
+                .iter()
+                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
+    }
+
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
     pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
-        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let attrib_bytes = if self.golden_attrib_cb_bytes != 0 {
+            u64::from(self.golden_attrib_cb_bytes)
+        } else {
+            u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000
+        };
         [
             (
                 GOLDEN_BUNDLE_CB_VA,
@@ -12870,6 +12950,7 @@ impl LiveEngine {
             pt_clean && hw_clean && bar1_clean && self.release_maxwell_flush_page()
         };
         self.active = false;
+        self.signed_gr = false;
         self.retirement_pending = false;
         if quiesced {
             self.gr_ctx_vram = 0;
@@ -12878,6 +12959,7 @@ impl LiveEngine {
             self.bundle_cb_phys = 0;
             self.pagepool_phys = 0;
             self.attrib_cb_phys = 0;
+            self.golden_attrib_cb_bytes = 0;
         }
         if gv100_bar1_clean {
             self.bar1_identity_base = 0;
@@ -13702,6 +13784,10 @@ impl LiveEngine {
     /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
     /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
     /// `activate_legacy`.
+    ///
+    /// `graphics` is `Some` for a GP100 whose FECS and GPCCS run (`gp100_signed_gr`): FECS then
+    /// saves a golden context here, and a failed save fails the activation.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -13711,6 +13797,7 @@ impl LiveEngine {
         main_ctx_size: u64,
         window: (u64, u64, u64),
         vram_probed: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         self.activate_legacy_inner(
             gpu_id,
@@ -13720,6 +13807,7 @@ impl LiveEngine {
             window,
             vram_probed,
             true,
+            graphics,
         )
     }
 
@@ -13734,6 +13822,7 @@ impl LiveEngine {
         window: (u64, u64, u64),
         vram_probed: bool,
         arm_irq: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         if profile.id.is_kepler() {
             // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
@@ -13760,6 +13849,7 @@ impl LiveEngine {
         } else {
             EngineArchMode::Pascal(profile.id)
         };
+        self.signed_gr = graphics.is_some();
         self.bar2_plan = None;
         self.bar2_hidden_next = 0;
         self.method_buf_bytes = 0x1000;
@@ -13887,7 +13977,27 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
-        if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
+        self.golden_attrib_cb_bytes = 0;
+        if let Some(graphics) = graphics {
+            // The TLB invalidation of the golden context's page tables refuses an idle engine.
+            self.active = true;
+            if !self.save_gp100_golden_context(main_sz, graphics) {
+                self.active = false;
+                self.signed_gr = false;
+                self.gr_golden_ready = false;
+                self.gr_ctx_vram = 0;
+                self.golden_attrib_cb_bytes = 0;
+                if self.has_pascal_userd_bar1() {
+                    let _ = self.restore_pascal_userd_bar1();
+                }
+                self.pci = core::ptr::null_mut();
+                if self.pascal_userd_bar1.is_none() {
+                    self.gpu_id = 0;
+                }
+                return Err(-5);
+            }
+            self.gr_golden_ready = true;
+        } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
@@ -13909,6 +14019,49 @@ impl LiveEngine {
         let _ = arm_irq;
         self.start_pex_util_counters();
         Ok(())
+    }
+
+    /// The golden context of a GP100, and the buffer sizes a channel of it has (`0x20801218`):
+    /// MAIN and the three global buffers the bind maps.
+    ///
+    /// FECS reports `0x15c600` bytes for MAIN on a Tesla P100, while its mapping goes by 4 KiB
+    /// pages, so the image takes whole pages with a zeroed tail.
+    #[inline(never)]
+    fn save_gp100_golden_context(&mut self, main_sz: u64, graphics: &SignedGraphics<'_>) -> bool {
+        let main_sz = main_sz.next_multiple_of(0x1000);
+        let attrib_cb_size = nv_rs_core::gpu::gr_golden::gp100::attrib_cb_bytes(
+            u32::from(graphics.regions.tpc_count),
+            u32::from(graphics.regions.gpc_count),
+            u32::from(graphics.pascal.max_tpc_per_ppc),
+        );
+        let saved = self.save_golden_context(main_sz, attrib_cb_size, |
+            engine,
+            scratch_inst,
+            global_cbs,
+        | {
+            nv_rs_core::gpu::gr_golden::gp100::create_golden_diag(
+                engine,
+                scratch_inst,
+                graphics.regions,
+                graphics.pascal,
+                global_cbs,
+            )
+        });
+        let [bundle, pagepool, attrib] = self.global_ctx_buffers_phys();
+        let sizes = [main_sz, bundle.2, pagepool.2, attrib.2];
+        for (buffer, size) in self.gr_ctx_sizes.iter_mut().zip(sizes) {
+            *buffer = ContextBuffer {
+                size,
+                alignment: 0x1000,
+            };
+        }
+        self.gr_ctx_count = sizes.len();
+        saved
+    }
+
+    /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
+    pub(crate) fn has_signed_gr(&self) -> bool {
+        self.signed_gr
     }
 
     /// Lets the PCIe throughput counters run. A failure does not stop the activation: `0x20801819` then answers
@@ -17858,6 +18011,10 @@ impl LiveEnginePool {
     /// and verifies the saved BAR1 registers on the matching `pci_generation`, or
     /// `retire_removed_pci` after DMA drain / external hardware restoration) before retrying
     /// `activate_legacy`.
+    ///
+    /// `graphics` is `Some` for a GP100 whose FECS and GPCCS run (`gp100_signed_gr`): FECS then
+    /// saves a golden context here, and a failed save fails the activation.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn activate_legacy(
         &mut self,
@@ -17867,6 +18024,7 @@ impl LiveEnginePool {
         main_ctx_size: u64,
         window: (u64, u64, u64),
         vram_probed: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         self.activate_legacy_with_irq_arm(
             gpu_id,
@@ -17876,6 +18034,7 @@ impl LiveEnginePool {
             window,
             vram_probed,
             true,
+            graphics,
         )
     }
 
@@ -17890,6 +18049,7 @@ impl LiveEnginePool {
         window: (u64, u64, u64),
         vram_probed: bool,
         arm_irq: bool,
+        graphics: Option<&SignedGraphics<'_>>,
     ) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         let blocked =
@@ -17948,6 +18108,7 @@ impl LiveEnginePool {
             window,
             vram_probed,
             arm_irq,
+            graphics,
         )
     }
 
@@ -18344,6 +18505,8 @@ impl LiveEnginePool {
         engine.bar1_identity_bytes = 0;
         engine.rm_default_pdb = 0;
         engine.gr_ctx_vram = 0;
+        engine.signed_gr = false;
+        engine.golden_attrib_cb_bytes = 0;
         engine.bundle_cb_phys = 0;
         engine.pagepool_phys = 0;
         engine.attrib_cb_phys = 0;
@@ -23911,7 +24074,7 @@ mod tests {
         let mut pool = Box::new(LiveEnginePool::new());
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
             assert_eq!(active, Ok(()));
             // Nothing starts this ring yet, so the test does.
             let engine = &mut pool.engines[0];
@@ -23934,7 +24097,7 @@ mod tests {
     fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
         }
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
@@ -29931,7 +30094,7 @@ mod tests {
         });
 
         mock.with(|m| m.bar1_block = 0x8000_0004);
-        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false);
+        let activate = |pool: &mut LiveEnginePool| pool.activate_legacy(GPU, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None);
         assert_eq!(activate(&mut pool), Err(-16));
         assert_eq!(pool.engines[0].gpu_id, GPU);
         assert!(!pool.uvm_lifetime_retired(old_lifetime));
@@ -30105,7 +30268,7 @@ mod tests {
         assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
         assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false), Ok(()));
+        assert_eq!(pool.activate_legacy(gpu_id, replacement.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None), Ok(()));
         assert_ne!(pool.uvm_engine(gpu_id).unwrap().0, lifetime);
         pool.clear_and_free();
     }
@@ -30351,7 +30514,7 @@ mod tests {
         assert_eq!(eng.vram_floor, floor_at_deactivate);
         assert!(!eng.unresolved_pt_detaches.is_empty());
         assert_eq!(
-            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1000_0000), false),
+            eng.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1000_0000), false, None),
             Err(-16)
         );
         assert!(!eng.active);
@@ -30366,7 +30529,7 @@ mod tests {
 
         let mut pool = LiveEnginePool::new();
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Ok(())
         );
         let pool_eng = pool.by_gpu_mut(7).unwrap();
@@ -30387,12 +30550,12 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = false);
         assert_eq!(
-            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Err(-16)
         );
         // A different GPU still activates in another pool slot.
         assert_eq!(
-            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(8, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Ok(())
         );
         assert!(pool.deactivate_gpu(8));
@@ -30408,7 +30571,7 @@ mod tests {
         let gpu = 7;
         let generation = 1;
         let activate = |pool: &mut LiveEnginePool| {
-            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false)
+            pool.activate_legacy(gpu, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None)
         };
 
         assert_eq!(activate(&mut pool), Ok(()));
@@ -35791,7 +35954,7 @@ mod tests {
             assert_eq!(eng.bar1_ext_dir_end, 5);
             assert_eq!(eng.bar1_ext_bytes, 0x8000_0000);
             assert_eq!(
-                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+                pool.activate_legacy(7, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
                 Err(-16)
             );
         }
@@ -37180,7 +37343,7 @@ mod tests {
         // Seed stale runlist_bufs to verify failed reuse clears them and restores vram_cursor.
         let mut legacy = LiveEngine::new();
         legacy.runlist_bufs = [[0xdead_0000; 2]; MAX_RUNLISTS];
-        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 32 * 1024 * 1024), false);
+        let err = legacy.activate_legacy(70, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 32 * 1024 * 1024), false, None);
         assert_eq!(err, Err(-12));
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());
@@ -38161,7 +38324,7 @@ mod tests {
         }
         // A Pascal GPU that gets the slot later starts without the list.
         let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        e.activate_legacy(G, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false).unwrap();
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None).unwrap();
         assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
         pool.clear_and_free();
     }
@@ -41896,7 +42059,7 @@ mod tests {
             for round in 0..2 {
                 if gp104 {
                     let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
-                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false);
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 0x1_0000_0000), false, None);
                     assert_eq!(active, Ok(()));
                 } else {
                     activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -44432,7 +44595,7 @@ mod tests {
         assert!(pool.has_active_retirement_pending(GPU_ID));
         assert!(pool.has_retained_recovery(GPU_ID));
         assert_eq!(
-            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false),
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp100.id, 0x1_0000_0000), false, None),
             Err(-16)
         );
         assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
@@ -45135,7 +45298,7 @@ mod tests {
                 let eng = &mut pool.engines[0];
                 eng.irq_ctx_slot = 0;
                 assert_eq!(
-                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                    eng.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(eng.irq_armed);
@@ -45374,7 +45537,7 @@ mod tests {
                 let slot = &mut pool.engines[0];
                 slot.irq_ctx_slot = 0;
                 assert_eq!(
-                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                    slot.activate_legacy(gpu_id, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                     Ok(())
                 );
                 assert!(slot.irq_armed);
@@ -46056,7 +46219,7 @@ mod tests {
             // SAFETY: fail `mask_all` readback on `0x144` during `activate_legacy`.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert_eq!(
-                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng.activate_legacy(0x7789, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
@@ -46084,7 +46247,7 @@ mod tests {
             let mut pascal_eng2 = LiveEngine::new();
             pascal_eng2.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng2.activate_legacy(0x778a, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
@@ -46121,7 +46284,7 @@ mod tests {
             let mut pascal_eng3 = LiveEngine::new();
             pascal_eng3.irq_ctx_slot = 0;
             assert_eq!(
-                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false),
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_0000_0000), false, None),
                 Ok(())
             );
             assert!(pascal_eng3.irq_armed);
@@ -47009,5 +47172,454 @@ mod tests {
             nv_rs_test_gr_reset_set_in_flight(false);
             nv_rs_test_gr_reset_arm(false, 0);
         }
+    }
+    fn pascal_golden_instance_block_fails_closed_on_tlb_flush_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(6u64 << 30);
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.vram_floor = floor;
+        let scratch = eng.alloc_vram(0x1000, 0x1000).expect("scratch inst");
+        let ctx_vram = eng.alloc_vram(0x1000, 0x1000).expect("ctx vram");
+
+        mock.with(|m| {
+            m.fail_tlb_flush = true;
+        });
+        assert!(
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000, GOLDEN_ATTRIB_CB_SIZE)
+                .is_none(),
+            "Pascal golden setup must fail closed when checked TLB invalidation fails"
+        );
+
+        mock.with(|m| {
+            m.fail_tlb_flush = false;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        assert!(
+            eng.setup_golden_instance_block(scratch, ctx_vram, 0x1000, GOLDEN_ATTRIB_CB_SIZE)
+                .is_some(),
+            "Pascal golden setup must succeed once checked TLB invalidation passes"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp100_golden_instance_block_is_pascal_compatible() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 82;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::gv100_vram_window(16u64 << 30);
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.vram_floor = floor;
+        let scratch = eng.alloc_vram(0x1000, 0x1000).expect("scratch inst");
+        eng.pramin_zero(scratch, 0x1000);
+        let ctx_vram = eng.alloc_vram(0x3000, 0x1000).expect("ctx vram");
+        let attrib = gg::gp100::attrib_cb_bytes(30, 6, 3);
+        let cbs = eng
+            .setup_golden_instance_block(scratch, ctx_vram, 0x3000, attrib)
+            .expect("golden instance block");
+        assert_eq!(cbs.bundle_cb_size, gg::gp100::BUNDLE_CB_BYTES);
+        assert_eq!(cbs.attrib_cb_size, attrib);
+        let attrib_bytes = u64::from(attrib.next_multiple_of(0x1000));
+        assert_eq!(u64::from(eng.golden_attrib_cb_bytes), attrib_bytes);
+
+        // No GV100-only subcontext table or RAMFC 0xac word on a Pascal GP100.
+        let entry = |address: u64| mock.with(|m| m.read64(address));
+        mock.with(|m| {
+            for offset in [0x298u64, 0x29c, 0xac] {
+                assert_eq!(
+                    m.vram.get(&(scratch + offset)).copied().unwrap_or(0),
+                    0,
+                    "{offset:#x}"
+                );
+            }
+            for sc in 0..64u64 {
+                for off in [0x2a0 + sc * 16, 0x2a4 + sc * 16] {
+                    assert_eq!(
+                        m.vram.get(&(scratch + off)).copied().unwrap_or(0),
+                        0,
+                        "{off:#x}"
+                    );
+                }
+            }
+        });
+        let pdb_lo = mock.with(|m| m.vram.get(&(scratch + 0x200)).copied().unwrap_or(0));
+        let pdb_hi = mock.with(|m| m.vram.get(&(scratch + 0x204)).copied().unwrap_or(0));
+        let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi) << 32);
+        let pde2 = (entry(pde3 + ((GOLDEN_CTX_VA >> 47) & 0x3) * 8) >> 8) << 12;
+        let pde1 = (entry(pde2 + ((GOLDEN_CTX_VA >> 38) & 0x1ff) * 8) >> 8) << 12;
+        let pde0 = (entry(pde1 + ((GOLDEN_CTX_VA >> 29) & 0x1ff) * 8) >> 8) << 12;
+        let pte_for = |va: u64| -> u64 {
+            let slot = (va >> 21) & 0xff;
+            let pte4k = (entry(pde0 + slot * 16 + 8) >> 8) << 12;
+            entry(pte4k + ((va >> 12) & 0x1ff) * 8)
+        };
+        let ctx_pte = pte_for(GOLDEN_CTX_VA);
+        assert_eq!(ctx_pte & 1, 1);
+        assert_eq!(ctx_pte & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE, 0);
+        assert_eq!((ctx_pte >> 8) << 12, ctx_vram);
+        for (va, phys) in [
+            (GOLDEN_BUNDLE_CB_VA, eng.bundle_cb_phys),
+            (GOLDEN_PAGEPOOL_VA, eng.pagepool_phys),
+            (GOLDEN_ATTRIB_CB_VA, eng.attrib_cb_phys),
+        ] {
+            let pte = pte_for(va);
+            assert_eq!(pte & 1, 1, "{va:#x}");
+            assert_ne!(
+                pte & nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE,
+                0,
+                "{va:#x}"
+            );
+            assert_eq!((pte >> 8) << 12, phys, "{va:#x}");
+        }
+        let last_attrib = GOLDEN_ATTRIB_CB_VA + attrib_bytes - 0x1000;
+        assert_eq!(
+            (pte_for(last_attrib) >> 8) << 12,
+            eng.attrib_cb_phys + attrib_bytes - 0x1000
+        );
+        mock.with(|m| {
+            assert!(!m.tlb_commands.is_empty());
+            assert_eq!(m.tlb_commands.last().unwrap().2, 0x8000_00c3);
+            assert_eq!(
+                m.tlb_commands.last().unwrap().0,
+                ((pde3 >> 12) as u32) << 4
+            );
+        });
+        eng.clear_and_free();
+    }
+
+    struct IdleRunlists;
+    impl RunlistOwner for IdleRunlists {
+        fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+            status::OK
+        }
+    }
+
+    /// Runs `body` with a GP100 of six GPCs with 3 + 2 TPCs and init lists of one record.
+    fn with_gp100_graphics<R>(body: impl FnOnce(&SignedGraphics<'_>) -> R) -> R {
+        let list = |words: &[u32]| -> std::vec::Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        let ctx = list(&[0x40_415c, 0, 0x11]);
+        let bundles = list(&[0x7006, 3]);
+        let methods = list(&[0x0200_c0c0, 9]);
+        let regions = nv_rs_core::gpu::gr_golden::GoldenRegions {
+            sw_ctx_load: &ctx,
+            sw_bundle_init: &bundles,
+            sw_method_init: &methods,
+            gpc_count: 6,
+            tpc_count: 30,
+            gpc_tpc_counts: core::array::from_fn(|gpc| if gpc < 6 { 5 } else { 0 }),
+            ..Default::default()
+        };
+        let pascal = nv_rs_core::gpu::gr_golden::PascalTopology {
+            ppc_tpc_counts: [[3, 2, 0]; 6],
+            ppc_tpc_masks: [[0x15, 0x0a, 0]; 6],
+            ppc_masks: [3; 6],
+            max_tpc_per_ppc: 3,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        };
+        body(&SignedGraphics {
+            regions: &regions,
+            pascal: &pascal,
+        })
+    }
+
+    #[test]
+    fn signed_gp100_saves_a_golden_context_and_prepares_each_copy() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_BASE),
+                (GOLDEN_BUNDLE_CB_VA >> 8) as u32,
+            );
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_SIZE),
+                0x8000_0000 | GOLDEN_BUNDLE_CB_SIZE >> 8,
+            );
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut eng = LiveEngine::new();
+        let scratch = GOLDEN_SCRATCH_INST.load(Ordering::Acquire);
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                eng.activate_legacy(
+                    80,
+                    mock.pci(),
+                    gp100,
+                    0x2600,
+                    1 << 32,
+                    false,
+                    Some(graphics)
+                ),
+                Ok(())
+            );
+        });
+        assert!(eng.active && eng.has_signed_gr());
+        // The RC reset path of GV100 must not take the scratch context of a GP100.
+        assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
+        let attrib = gg::gp100::attrib_cb_bytes(30, 6, 3);
+        let attrib_bytes = u64::from(attrib.next_multiple_of(0x1000));
+        mock.with(|m| {
+            // GR stays enabled: a reset would stop FECS and GPCCS.
+            assert!(m.reg_writes.iter().all(|&(offset, _)| offset != 0x200));
+            // GP100's own attribute buffer size reaches PGRAPH, not GV100's constant.
+            assert!(m.reg_writes.contains(&(
+                0x41_9b04,
+                0x8000_0000 | (attrib >> 7)
+            )));
+        });
+        let sizes: std::vec::Vec<u64> = eng.gr_ctx_sizes[..eng.gr_ctx_count]
+            .iter()
+            .map(|buffer| buffer.size)
+            .collect();
+        assert_eq!(eng.gr_ctx_count, 4);
+        assert_eq!(
+            sizes,
+            [
+                0x3000,
+                u64::from(GOLDEN_BUNDLE_CB_SIZE),
+                GOLDEN_PAGEPOOL_SIZE,
+                attrib_bytes,
+            ]
+        );
+
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in [0x10, 0x28, 0x84, 0xa4, 0xa8, 0xf8, 0x25fc] {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let (vram, size) = eng.gr_context_buffer_for_group(3, &IdleRunlists).unwrap();
+        assert_eq!((vram & 0xfff, size), (0, 0x3000));
+        assert_ne!(vram, golden);
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                let word = m.vram.get(&(vram + offset)).copied().unwrap_or(0);
+                assert_eq!(word, value, "{offset:#x}");
+            }
+            assert_eq!(m.vram.get(&(vram + 0x25fc)), Some(&0xdead));
+            assert_eq!(m.vram.get(&(golden + 0x10)), Some(&0xdead));
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(3, &IdleRunlists),
+            Ok((vram, size))
+        );
+        assert!(eng.deactivate());
+        assert!(!eng.has_signed_gr());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_without_a_golden_context_does_not_activate() {
+        use nv_rs_core::gpu::gr_golden as gg;
+        let mock = MockPraminGuard::install();
+        // PGRAPH drops the writes: the bundle buffer registers read back 0.
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut pool = LiveEnginePool::new();
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                pool.activate_legacy(
+                    81,
+                    mock.pci(),
+                    gp100,
+                    0x2600,
+                    1 << 32,
+                    false,
+                    Some(graphics)
+                ),
+                Err(-5)
+            );
+        });
+        assert!(pool.by_gpu(81).is_none());
+        mock.with(|m| {
+            // It got as far as the replay: the context was bound, but never saved.
+            let push = u64::from(gg::FECS_METHOD_PUSH);
+            assert!(m.reg_writes.contains(&(push, gg::FECS_METHOD_BIND)));
+            assert!(!m.reg_writes.contains(&(push, gg::FECS_METHOD_GOLDEN_SAVE)));
+        });
+        // Without the signed firmware the same card activates as before, with no FECS method.
+        mock.with(|m| m.fecs_last_method = 0);
+        assert_eq!(
+            pool.activate_legacy(81, mock.pci(), gp100, 0x2600, 1 << 32, false, None),
+            Ok(())
+        );
+        let eng = pool.by_gpu_mut(81).unwrap();
+        assert!(!eng.has_signed_gr());
+        assert!(!eng.gr_golden_ready);
+        assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
+        assert_eq!(eng.gr_context_buffer_for_group(3, &IdleRunlists), Ok((0, 0)));
+        mock.with(|m| assert_eq!(m.fecs_last_method, 0));
+        assert!(pool.deactivate_gpu(81));
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_golden_failure_rolls_back_the_pascal_userd_binding() {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.bar1_block = 0x8000_0004;
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut eng = LiveEngine::new();
+        eng.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data: 0x4000,
+            bytes: 0x1000,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: 0x8000_0004,
+            programmed_userd: 0x1000_0001,
+            ready: true,
+        });
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                eng.activate_legacy(
+                    83,
+                    mock.pci(),
+                    gp100,
+                    0x2600,
+                    1 << 32,
+                    false,
+                    Some(graphics)
+                ),
+                Err(-5)
+            );
+        });
+        assert!(!eng.active);
+        assert!(!eng.has_signed_gr());
+        assert_eq!(eng.gr_ctx_vram, 0);
+        assert!(!eng.has_pascal_userd_bar1());
+        assert_eq!(eng.gpu_id, 0);
+        assert!(eng.pci.is_null());
+        mock.with(|m| assert_eq!(m.bar1_block, 0));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn lookup_channel_classifies_gp100_runlist_zero_channels_by_graphics_object() {
+        use crate::rmapi_node as rn;
+        use nv_rs_core::gpu::gr_golden as gg;
+        use nv_rs_core::rmapi::channel as ch;
+        const PTOP: [u32; 36] = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e, 0x8000004f, 0x41040b5,
+            0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043, 0x84015, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e, 0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5,
+            0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+        ];
+        let lock = rn::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_BASE),
+                (GOLDEN_BUNDLE_CB_VA >> 8) as u32,
+            );
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_SIZE),
+                0x8000_0000 | GOLDEN_BUNDLE_CB_SIZE >> 8,
+            );
+            for (index, word) in PTOP.into_iter().enumerate() {
+                m.plain_regs.insert(0x2_2700 + 4 * index as u64, word);
+            }
+            m.plain_regs.insert(0x8_8000, 0x15f8_10de);
+        });
+        let node = rn::test_rmapi_node();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        // SAFETY: the test holds the pool lock and owns the node.
+        let (pool, table) =
+            unsafe { (&mut *rn::test_engine_pool(), &mut (*node.node).classes.channels) };
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                pool.activate_legacy(
+                    TSG_GPU,
+                    mock.pci(),
+                    gp100,
+                    0x2600,
+                    1 << 32,
+                    false,
+                    Some(graphics)
+                ),
+                Ok(())
+            );
+        });
+        open_tsg_on(table, pool, 1, 0x100, 1);
+        let graphics_object = ch::ObjectRequest {
+            client: 1,
+            handle: 0x110,
+            parent: 0x101,
+            class: ch::CLASS_COMPUTE_PASCAL_A,
+            params: &[],
+            class_on: &|_, _| true,
+        };
+        assert_eq!(
+            table.object_alloc(pool, &TsgResolver, &graphics_object),
+            status::OK
+        );
+        // LCE 2 (engine type 11) shares runlist 0 with graphics on this board.
+        assert_eq!(pool.engines[0].engine_runlist(TSG_GPU, 11), Some(0));
+        open_tsg_on(table, pool, 11, 0x200, 1);
+        let mut copy_params = [0u8; 8];
+        copy_params[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let copy_object = ch::ObjectRequest {
+            client: 1,
+            handle: 0x210,
+            parent: 0x201,
+            class: ch::CLASS_COPY,
+            params: &copy_params,
+            class_on: &|_, _| true,
+        };
+        assert_eq!(
+            table.object_alloc(pool, &TsgResolver, &copy_object),
+            status::OK
+        );
+        assert!(table.channel_info(1, 0x101).unwrap().has_graphics_object);
+        assert!(!table.channel_info(1, 0x201).unwrap().has_graphics_object);
+        assert_eq!(table.channel_info(1, 0x201).unwrap().runlist, 0);
+
+        // SAFETY: the node pointer is live and the pool lock is held.
+        let graphics_info = table.channel_info(1, 0x101).unwrap();
+        let (runlist, group, chid, _, graphics, ctx_vram, ctx_size) =
+            unsafe { rn::lookup_channel(1, 0x101) }.unwrap();
+        assert_eq!(
+            (runlist, group, chid, graphics, ctx_size),
+            (0, graphics_info.group_id, graphics_info.id, true, 0x3000)
+        );
+        assert_ne!(ctx_vram, 0);
+        let (runlist, _, _, _, graphics, ctx_vram, ctx_size) =
+            unsafe { rn::lookup_channel(1, 0x201) }.unwrap();
+        assert_eq!((runlist, graphics, ctx_vram, ctx_size), (0, false, 0, 0));
+
+        // Every other chip, and a GP100 without the signed golden context, keep runlist 0 = graphics.
+        pool.engines[0].signed_gr = false;
+        let (_, _, _, _, graphics, ctx_vram, ctx_size) =
+            unsafe { rn::lookup_channel(1, 0x201) }.unwrap();
+        assert!(graphics);
+        assert_ne!(ctx_vram, 0);
+        assert_eq!(ctx_size, 0x3000);
+        pool.clear_and_free();
+        drop(node);
+        drop(mock);
+        drop(lock);
     }
 }

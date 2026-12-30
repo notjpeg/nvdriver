@@ -56,12 +56,42 @@ pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
     (result, RETIRED.get())
 }
 
+/// A topology with no active units. Tests that need a golden context pass the geometry to
+/// `activate_legacy_runtime` themselves.
+pub(crate) fn test_topology() -> Topology {
+    Topology {
+        pascal: nv_rs_core::gpu::gr_golden::PascalTopology {
+            ppc_tpc_counts: [[0; 3]; 6],
+            ppc_tpc_masks: [[0; 3]; 6],
+            ppc_masks: [0; 6],
+            max_tpc_per_ppc: 0,
+            min_tpc_per_ppc: u8::MAX,
+            gpc_max: 6,
+            tpc_max: 5,
+        },
+        tpcs: [0; 6],
+        gpc_count: 0,
+        tpc_count: 0,
+        rop_count: 0,
+    }
+}
+
+/// The heap copy [`SignedGr`] keeps of [`test_topology`].
+pub(crate) fn test_topology_heap() -> Heap<Topology> {
+    let mut slot = on_heap_uninit::<Topology>().unwrap();
+    // SAFETY: the slot is owned here and written once before use.
+    unsafe { slot.get().as_mut_ptr().write(test_topology()) };
+    // SAFETY: the slot was just written as a `Topology`.
+    unsafe { Heap::from_raw(slot.into_raw().cast::<Topology>()) }.unwrap()
+}
+
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
     let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
     SignedGr {
         ctx_size: sizes.main,
         sizes,
+        topology: test_topology_heap(),
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
@@ -126,6 +156,21 @@ fn words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+/// A netlist with these `(id, bytes)` regions, in order.
+fn netlist(regions: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let payload_start = 8 + 12 * regions.len();
+    let mut bytes = words(&[0, regions.len() as u32]);
+    let mut offset = payload_start as u32;
+    for (id, region) in regions {
+        bytes.extend(words(&[*id, region.len() as u32, offset]));
+        offset += region.len() as u32;
+    }
+    for (_, region) in regions {
+        bytes.extend(region);
+    }
+    bytes
+}
+
 /// A container with these records, stored as they are and with their checksums.
 fn pack(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
     pack_with(records, |_, stored| sha256(stored))
@@ -183,7 +228,12 @@ fn records(register: u32) -> Vec<(u32, Vec<u8>)> {
         let record = records.iter_mut().find(|record| record.0 == descriptor);
         record.unwrap().1 = bytes;
     };
-    let netlist = words(&[0, 1, REGION_NONCTX, 8, 20, register, 0]);
+    let netlist = netlist(&[
+        (REGION_BUNDLE_INIT, words(&[0x7006, 3])),
+        (REGION_CTX, words(&[0x40_415c, 0, 0x11])),
+        (REGION_NONCTX, words(&[register, 0])),
+        (REGION_METHOD_INIT, words(&[0x0200_c0c0, 9])),
+    ]);
     set(wpr_blob::GP100_NETLIST, netlist);
     let [fecs, gpccs, signatures @ ..] = stored_records();
     set(fecs, vec![0; 24]);
@@ -324,6 +374,25 @@ impl Files {
 #[test]
 fn a_complete_set_of_files_is_accepted() {
     assert_eq!(Files::good().failure(), None);
+}
+
+#[test]
+fn golden_regions_combine_the_topology_with_the_netlist_lists() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut gr = running(firmware);
+        let topology = gr.topology.get();
+        topology.gpc_count = 6;
+        topology.tpc_count = 30;
+        topology.tpcs = [5; 6];
+        let regions = gr.golden_regions();
+        assert_eq!((regions.gpc_count, regions.tpc_count), (6, 30));
+        assert_eq!(&regions.gpc_tpc_counts[..6], &[5; 6]);
+        assert_eq!(regions.sw_ctx_load, words(&[0x40_415c, 0, 0x11]));
+        assert_eq!(regions.sw_bundle_init, words(&[0x7006, 3]));
+        assert_eq!(regions.sw_method_init, words(&[0x0200_c0c0, 9]));
+        assert!(regions.sw_veid_bundle_init.is_empty());
+    });
 }
 
 #[test]

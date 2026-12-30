@@ -422,8 +422,8 @@ Existing entries keep their original numbers.
   is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
   register that does not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when
   the PMU cannot be reset then and the card still answers, `distrusted`. The region is released with
-  `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. While `gp100_signed_gr=1` holds a card,
-  no channel runs: no engine has a runlist, and the UVM copy channels are refused. The CPU does not read the board's
+  `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. A GP100 whose signed start succeeded saves a golden
+  graphics context before channels are offered; a failed save fails the activation. The CPU does not read the board's
   power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
@@ -434,8 +434,8 @@ Existing entries keep their original numbers.
   session. A bounded runtime stop clears the cancellation once it owns `runtime_lock` and its stop request has
   been posted, while a stop still waiting on `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
-  memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
+  damage the card. No unload image for GP100 is known in 580.178.04. No channel has been validated on hardware behind this
+  start, nor another memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
   memory, and whether that is good would only show after it is protected. What stock does about a retired page there is
   not known. After the driver's shutdown callback nobody would stop the firmware again, and the region would stay
   protected.
@@ -450,8 +450,8 @@ Existing entries keep their original numbers.
   `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
-  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). `LiveEngine::channels_closed` keeps
-  the channels off.
+  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). If the golden graphics context
+  cannot be saved, `activate_legacy` fails closed and the engine is not published.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

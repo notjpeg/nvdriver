@@ -27,7 +27,8 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{self, Workspace},
     gp100_acr::{AcrFirmware, LoadRecords},
-    gp100_gr_init, gp100_inforom,
+    gp100_gr_init::{self, Topology},
+    gp100_inforom,
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -36,6 +37,7 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session, Stage,
     },
+    gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
@@ -124,6 +126,10 @@ const NETLIST_BYTES: usize = 0x2_0000;
 const REGION_RECORD_BYTES: usize = 0x4_0000;
 /// The netlist region `sw_non_ctx_load`.
 const REGION_NONCTX: u32 = 6;
+/// The netlist regions the golden context replays: `sw_bundle_init`, `sw_ctx_load`, `sw_method_init`.
+const REGION_BUNDLE_INIT: u32 = 4;
+const REGION_CTX: u32 = 5;
+const REGION_METHOD_INIT: u32 = 7;
 const PMU_HWCFG: u32 = 0x10_a108;
 
 impl Host for LockedGpuRegisters {
@@ -646,13 +652,31 @@ pub(super) struct SignedGr {
     /// Bytes of FECS's main context image.
     pub ctx_size: u32,
     sizes: ContextSizes,
+    topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
 }
 
 impl SignedGr {
-    /// The one line of a start that worked. It says that CUDA does not run all the same.
+    /// The active GPCs, TPCs, PPCs and ROP units, read from the live registers.
+    pub(super) fn topology(&self) -> &Topology {
+        self.topology.as_ref()
+    }
+
+    /// The input of `gr_golden::gp100`: the geometry with `sw_ctx_load`, `sw_bundle_init` and
+    /// `sw_method_init`.
+    pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
+        let mut regions = self.topology().regions();
+        let records = &self.firmware.records;
+        regions.sw_ctx_load = records.list(REGION_CTX);
+        regions.sw_bundle_init = records.list(REGION_BUNDLE_INIT);
+        regions.sw_method_init = records.list(REGION_METHOD_INIT);
+        regions
+    }
+
+    /// The one line of a start that worked. It says that the golden context comes before any
+    /// channel runs.
     pub(super) fn log_running(&self, pci: *mut c_void) {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
@@ -660,16 +684,21 @@ impl SignedGr {
     }
 }
 
+/// Heap storage for a value written later. It is too large for the kernel's stack.
+#[inline(never)]
+fn on_heap_uninit<T>() -> Option<Heap<MaybeUninit<T>>> {
+    // SAFETY: `MaybeUninit` takes any bit pattern.
+    unsafe { Heap::<MaybeUninit<T>>::zeroed() }
+}
+
 /// A default value, written in place: it is too large for the kernel's stack.
 #[inline(never)]
 fn on_heap<T: Default>() -> Option<Heap<T>> {
-    // SAFETY: `MaybeUninit` takes any bit pattern, and the storage becomes one of `T` only after
-    // the value was written.
-    unsafe {
-        let mut storage = Heap::<MaybeUninit<T>>::zeroed()?;
-        storage.get().as_mut_ptr().write(T::default());
-        Heap::from_raw(storage.into_raw().cast())
-    }
+    let mut storage = on_heap_uninit::<T>()?;
+    // SAFETY: `storage` is an exclusively owned slot of the right size and alignment.
+    unsafe { storage.get().as_mut_ptr().write(T::default()) };
+    // SAFETY: the value was just written into the allocation.
+    unsafe { Heap::from_raw(storage.into_raw().cast()) }
 }
 
 /// The InfoROM's list of retired pages, as stored and as read.
@@ -872,9 +901,14 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
+    let mut topology = match on_heap_uninit::<Topology>() {
+        Some(slot) => slot,
+        None => return Err(report(pci, (Prepare::PmuFirmware, -12))),
+    };
     let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        // The topology it read is for the golden context, which nothing makes yet.
-        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+        let read = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+        // SAFETY: the slot is owned here and written once before `start` returns.
+        unsafe { topology.get().as_mut_ptr().write(read) };
         Ok(())
     });
     // A stop posted during the last step must not report a running engine.
@@ -889,9 +923,15 @@ pub(super) fn start(
     }
     let unload = images.unload;
     let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
+    // SAFETY: the slot was written by `init_graphics` before a successful start returned.
+    let topology = unsafe { Heap::<Topology>::from_raw(topology.into_raw().cast::<Topology>()) };
+    let Some(topology) = topology else {
+        return Err(start_failed(guard, session.get(), unload, Error::PmuFirmware));
+    };
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,
+        topology,
         firmware,
         unload_image: buffers.unload,
         session,

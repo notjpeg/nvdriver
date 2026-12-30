@@ -4550,13 +4550,13 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, graphics, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -4577,23 +4577,37 @@ pub(crate) unsafe fn lookup_channel(
         } else {
             0
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => eng.gr_context_buffer_for_group(
-                    info.group_id,
-                    &node.classes.channels,
-                    compute_preempt_mode,
-                )?,
-                None => (0, 0),
-            }
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
+        // On a Tesla P100 the graphics copy engine (LCE 2) shares runlist 0: only a channel with
+        // a graphics or compute object gets a graphics context there.
+        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_signed_gr()) {
+            info.has_graphics_object
         } else {
-            (0, 0)
+            info.runlist == 0
+        };
+        let (ctx_vram, ctx_size) = match engine {
+            Some(engine) if graphics => engine.gr_context_buffer_for_group(
+                info.group_id,
+                &node.classes.channels,
+                compute_preempt_mode,
+            )?,
+            _ => (0, 0),
+        };
+        } else {
+            info.runlist == 0
+        };
+        let (ctx_vram, ctx_size) = match engine {
+            Some(engine) if graphics => {
+                engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+            }
+            _ => (0, 0),
         };
         Ok((
             info.runlist,
             info.group_id,
             info.id,
             info.instance.address,
+            graphics,
             ctx_vram,
             ctx_size,
         ))
@@ -9062,6 +9076,7 @@ mod recovery_tests {
                     0,
                     nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 8 << 30),
                     false,
+                    None,
                 )
                 .unwrap_err();
             assert_eq!(
@@ -13566,7 +13581,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     window: (u64, u64, u64),
     vram_probed: bool,
-    channels_closed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
     defer_irq_arm: bool,
 ) -> Result<(), LegacyActivationFailure> {
@@ -13591,6 +13606,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let graphics = match (&regions, signed_gr) {
+            (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+                regions,
+                pascal: &gr.topology().pascal,
+            }),
+            _ => None,
+        };
         if let Err(error) = engines.activate_legacy_with_irq_arm(
             gpu_id,
             pci,
@@ -13599,15 +13622,27 @@ pub(crate) unsafe fn activate_legacy_runtime(
             window,
             vram_probed,
             !defer_irq_arm,
+            graphics.as_ref(),
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
-        let pes_masks = engines
-            .by_gpu_mut(gpu_id)
-            .and_then(|engine| engine.gp100_pes_masks());
-        // Before the node lock is dropped, so before a client sees the engine.
-        if let (true, Some(engine)) = (channels_closed, engines.by_gpu_mut(gpu_id)) {
-            engine.channels_closed = true;
+        let signed_pes = graphics.as_ref().and_then(|graphics| {
+            nv_rs_core::gpu::gr_golden::gp100::pes_masks(
+                graphics.regions.gpc_count,
+                graphics.pascal,
+            )
+        });
+        let pes_masks = signed_pes.or_else(|| {
+            engines
+                .by_gpu_mut(gpu_id)
+                .and_then(|engine| engine.gp100_pes_masks())
+        });
+        // Before the node lock is dropped, so before a client sees the engine. A signed start
+        // whose golden context did not land stays closed.
+        if let Some(engine) = engines.by_gpu_mut(gpu_id) {
+            if signed_gr.is_some() && !engine.has_signed_gr() {
+                engine.channels_closed = true;
+            }
         }
         let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
