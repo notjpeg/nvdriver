@@ -402,7 +402,11 @@ impl Ccb<'_> {
     /// same ranges as the GV100 serializer (`gv100_pmu_tables::i2c_pmu_port`).
     fn port_config(&self, row: &[u8]) -> Option<(u8, u32)> {
         let bus = (row.get(2)? >> 4) & 1;
-        let selector = if bus == 0 { self.primary } else { self.secondary };
+        let selector = if bus == 0 {
+            self.primary
+        } else {
+            self.secondary
+        };
         // The selector names one of the table's 15 port entries; refuse anything else.
         if selector >= 15 {
             return None;
