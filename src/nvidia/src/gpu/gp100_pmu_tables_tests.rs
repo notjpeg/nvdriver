@@ -1873,6 +1873,11 @@ fn pwr_device_refuses_channel_classes_other_than_empty_physical_and_summation() 
         assert_none(&bad, 7);
         assert!(pwr_device_status_shape(&bad.vbios()).is_none());
     }
+
+    // Control: a class nibble 0 row is empty and does not block the topology.
+    let mut empty = Image::new();
+    empty.rom[TOPOLOGY + 6 + 22 * 7] = 0x00;
+    assert!(empty.emit(7).is_some());
 }
 
 #[test]
