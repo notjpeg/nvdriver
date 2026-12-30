@@ -782,6 +782,7 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------ original
     #[test]
     fn gp107_sec2_checks_falcon_sequence_and_status() {
         for (falcon, id) in [(GraphicsFalcon::Fecs, 2), (GraphicsFalcon::Gpccs, 3)] {
@@ -808,7 +809,7 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------ 7
+    // ------------------------------------------------------------------------ 7
     /// parse rejects overlapping non_secure_code and dmem segments.
     #[test]
     fn parse_rejects_overlapping_non_secure_code_and_dmem() {
@@ -824,7 +825,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------ 8
+    // ------------------------------------------------------------------------ 8
     /// prepare_load rejects a dmem too short for the full v1 region descriptor (0x278).
     #[test]
     fn prepare_load_rejects_dmem_shorter_than_descriptor_v1() {
@@ -853,7 +854,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------ 9
+    // ------------------------------------------------------------------------ 9
     /// boot_descriptor rejects when image_address + image_size() overflows u64.
     #[test]
     fn boot_descriptor_rejects_image_span_overflow() {
@@ -869,7 +870,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------ 10
+    // ------------------------------------------------------------------------ 10
     /// parse rejects when the rounded secure segment (start rounded up to 0x100, measured with
     /// its original length as `boot_descriptor` encodes it) spills into dmem even though the
     /// unshifted end (`secure_code.end`) alone would not overlap it.
@@ -890,7 +891,7 @@ mod tests {
         );
     }
 
-    // ------------------------------------------------------------------ 11
+    // ------------------------------------------------------------------------ 11
     /// The measured rounded span ending exactly at dmem.start is still accepted: the boundary is
     /// tight, not over-tightened into rejecting merely-adjacent segments.
     #[test]
