@@ -87,6 +87,8 @@ pub enum Wrong {
     Short(usize),
     /// An event comes instead of the answer to request `.0`.
     Event(usize),
+    /// The answer to request `.0` has a bad checksum.
+    Irregular(usize),
     /// The PMU halts at request `.0`.
     Halts(usize),
     /// The voltage moves `.0` ms after the start.
@@ -348,12 +350,12 @@ impl Card {
         self.load_mailbox
     }
 
-    fn surface_put(&mut self, offset: u32, bytes: &[u8]) {
+    pub fn surface_put(&mut self, offset: u32, bytes: &[u8]) {
         let at = self.translate(SURFACE_VA + u64::from(offset));
         self.put(at, bytes);
     }
 
-    fn surface_get(&self, offset: u32) -> u32 {
+    pub fn surface_get(&self, offset: u32) -> u32 {
         self.word(self.translate(SURFACE_VA + u64::from(offset)))
     }
 
@@ -414,7 +416,8 @@ impl Card {
         } else {
             0
         };
-        let answer = message_element(0x0f, 0x18, 0x14, 0x0f, 4, sequence, flags, number, 0);
+        let bad = u16::from(self.wrong == Wrong::Irregular(index));
+        let answer = message_element(0x0f, 0x18, 0x14, 0x0f, 4, sequence, flags, number, bad);
         match self.wrong {
             Wrong::NoReply(at) if at == index => return,
             Wrong::Halts(at) if at == index => return self.set(IRQSTAT, BIT_HALT),
@@ -716,4 +719,41 @@ pub fn with_start(
     then: impl FnOnce(&mut Card, &mut Session, AcrImage<'_>, Result<ContextSizes, Error>),
 ) {
     with_start_after(card, |_| Ok(()), then);
+}
+
+/// Runs `start_keeping_transport`, then `then` while the transport is still alive.
+pub fn with_start_keeping_in(
+    card: &mut Card,
+    session: &mut Session,
+    init: impl FnOnce(&mut Card) -> Result<(), Error>,
+    then: impl FnOnce(
+        &mut Card,
+        &mut Session,
+        AcrImage<'_>,
+        &mut Transport,
+        Result<ContextSizes, Error>,
+    ),
+) {
+    with_images(|layout, images| {
+        let mut transport = Transport::default();
+        let firmware = PmuFirmware {
+            boot_vector: BOOT_VECTOR,
+            transport: &mut transport,
+        };
+        let result = start_keeping_transport(card, session, layout, images, firmware, init);
+        then(card, session, images.unload, &mut transport, result);
+    });
+}
+
+pub fn with_start_keeping(
+    card: &mut Card,
+    then: impl FnOnce(
+        &mut Card,
+        &mut Session,
+        AcrImage<'_>,
+        &mut Transport,
+        Result<ContextSizes, Error>,
+    ),
+) {
+    with_start_keeping_in(card, &mut Session::default(), |_| Ok(()), then);
 }

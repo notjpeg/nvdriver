@@ -94,7 +94,96 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         topology: test_topology_heap(),
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
-        session: on_heap().unwrap(),
+        pmu: on_heap().unwrap(),
+    }
+}
+
+/// [`running`] with the given transport in its heap session.
+fn running_with_transport(firmware: Firmware, transport: Transport) -> SignedGr {
+    let mut gr = running(firmware);
+    gr.pmu.get().transport = transport;
+    gr
+}
+
+/// A minimal PMU I/O for a transport that has to be ready in a test.
+struct InitIo {
+    tail: u32,
+    surface: Vec<u8>,
+}
+
+impl InitIo {
+    fn new() -> Self {
+        let mut surface = vec![0u8; 0x1_1000];
+        let init = nv_rs_core::gpu::pmu_fbq::MSGQ_OFFSET as usize;
+        surface[init] = nv_rs_core::gpu::pmu_fbq::UNIT_INIT;
+        surface[init + 1] = nv_rs_core::gpu::pmu_fbq::INIT_MESSAGE_BYTES as u8;
+        surface[init + 0x20..init + 0x22].copy_from_slice(&0x100u16.to_le_bytes());
+        surface[init + 0x22..init + 0x24].copy_from_slice(&0x200u16.to_le_bytes());
+        Self { tail: 0, surface }
+    }
+}
+
+impl nv_rs_core::gpu::pmu_fbq::Io for InitIo {
+    type Timeout = u64;
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let tail = nv_rs_core::gpu::pmu_fbq::MSGQ_TAIL;
+        Ok(if offset == tail { self.tail } else { 0 })
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == nv_rs_core::gpu::pmu_fbq::MSGQ_TAIL {
+            self.tail = value;
+        }
+        Ok(())
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        let start = offset as usize;
+        let bytes = self
+            .surface
+            .get(start..start + out.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        let start = offset as usize;
+        let range = self
+            .surface
+            .get_mut(start..start + bytes.len())
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        range.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn timeout_start(&mut self) -> Result<u64, NvStatus> {
+        Ok(0)
+    }
+
+    fn timeout_check(&mut self, _: &mut u64, _: u32) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        Ok(false)
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn gpu_section(&mut self, _: bool) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
+    fn falcon_lookup(&mut self, _: u32) -> Result<Option<bool>, NvStatus> {
+        Ok(None)
     }
 }
 
@@ -374,6 +463,21 @@ impl Files {
 #[test]
 fn a_complete_set_of_files_is_accepted() {
     assert_eq!(Files::good().failure(), None);
+}
+
+#[test]
+fn a_retained_transport_is_shut_down_with_the_running_session() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut transport = Transport::for_pascal();
+        let mut io = InitIo::new();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        assert!(transport.is_ready());
+        let mut gr = running_with_transport(firmware, transport);
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        gr.shut_down_transport();
+        assert!(!gr.pmu.as_ref().transport.is_ready());
+    });
 }
 
 #[test]

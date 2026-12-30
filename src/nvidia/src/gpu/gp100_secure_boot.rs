@@ -21,6 +21,7 @@ use super::{
         NV_PMC_ENABLE as PMC_ENABLE,
     },
     ofa_nvjpg::FALCON_SCTL_OFF as FALCON_SCTL,
+    pmu_fbq::Transport,
     pmu_ls_start::{BOOT0, CPUCTL, DMACTL, MAILBOX0},
     registers::RegisterIo,
 };
@@ -356,6 +357,132 @@ impl Session {
             self.distrusted = true;
         }
     }
+
+    /// The surface of the running PMU firmware, once a [`start`] reached its layout.
+    pub fn surface(&self) -> Option<u64> {
+        self.layout.map(Layout::surface)
+    }
+
+    /// The voltage words before the PMU's firmware ran, once a [`start`] took them.
+    pub fn baseline_voltage(&self) -> Option<&Voltage> {
+        self.voltage.as_ref()
+    }
+
+    /// A handle for read-only requests after [`start_keeping_transport`]. It refuses a marked or
+    /// not running session, and a transport that is not ready.
+    pub fn post_start<'t>(
+        &mut self,
+        transport: &'t mut Transport,
+    ) -> Result<PostStart<'_, 't>, Error> {
+        self.require_post_start()?;
+        firmware::check_transport(transport)?;
+        Ok(PostStart {
+            session: self,
+            transport,
+        })
+    }
+
+    fn require_post_start(&self) -> Result<(u64, Voltage), Error> {
+        if self.distrusted || self.unreadable || !self.pmu_runs {
+            return Err(Error::PmuFirmware);
+        }
+        let (Some(layout), Some(voltage)) = (self.layout, self.voltage) else {
+            return Err(Error::PmuFirmware);
+        };
+        Ok((layout.surface(), voltage))
+    }
+
+    /// A failed post-start request stops the PMU firmware and leaves the same marks as a failed
+    /// start.
+    fn post_start_failed<H: Host>(
+        &mut self,
+        host: &mut H,
+        error: Error,
+        stopped: Option<Result<(), Error>>,
+    ) {
+        match error {
+            Error::Voltage => {
+                self.distrusted = true;
+                self.voltage_changed = true;
+            }
+            Error::Unreadable => self.unreadable = true,
+            _ => self.mark_failed(host),
+        }
+        let stopped = stopped.unwrap_or_else(|| pmu::stop_firmware(host));
+        self.pmu_runs = stopped.is_err();
+        self.unreadable |= stopped == Err(Error::Unreadable);
+    }
+}
+
+/// A started PMU firmware whose transport stayed ready for read-only requests
+/// ([`start_keeping_transport`]). The caller shuts the transport down before [`stop`] on every
+/// path, and sends no request after an error.
+pub struct PostStart<'a, 't> {
+    session: &'a mut Session,
+    transport: &'t mut Transport,
+}
+
+impl PostStart<'_, '_> {
+    /// The surface of the running PMU firmware.
+    pub fn surface(&self) -> Option<u64> {
+        self.session.surface()
+    }
+
+    /// The voltage words before the PMU's firmware ran.
+    pub fn voltage(&self) -> Option<&Voltage> {
+        self.session.baseline_voltage()
+    }
+
+    /// Sends one read-only request and requires a full, clean reply. A failure sets the session
+    /// marks and stops the PMU firmware; no further request is accepted.
+    #[inline(never)]
+    pub fn call<H: Host>(
+        &mut self,
+        host: &mut H,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<(), Error> {
+        let (surface, before) = self.session.require_post_start()?;
+        firmware::check_transport(self.transport)?;
+        firmware::check_request(request, scratch_bytes)?;
+        firmware::check_read_only(request)?;
+        let (result, stopped) = {
+            let mut io = firmware::PmuIo::new(host, surface, &before);
+            let result = io.call(self.transport, request, scratch_bytes);
+            (result, io.voltage_stop())
+        };
+        if let Err(error) = result {
+            self.session.post_start_failed(host, error, stopped);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reads the PMU surface at `offset`. Bounds and word alignment are checked first; a voltage
+    /// that changed since the last request also fails this read and sets the session marks.
+    #[inline(never)]
+    pub fn read<H: Host>(
+        &mut self,
+        host: &mut H,
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let (surface, before) = self.session.require_post_start()?;
+        firmware::check_transport(self.transport)?;
+        let _ = firmware::surface_address(surface, offset, out.len())?;
+        let (result, stopped) = {
+            let mut io = firmware::PmuIo::new(host, surface, &before);
+            let result = io
+                .check_voltage()
+                .and_then(|()| io.read_surface(offset, out));
+            (result, io.voltage_stop())
+        };
+        if let Err(error) = result {
+            self.session.post_start_failed(host, error, stopped);
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 /// What a wait looks at: `None` for a privilege error, which is no answer yet.
@@ -479,7 +606,8 @@ fn run<H: Host>(
     session: &mut Session,
     layout: Layout,
     images: &Images<'_>,
-    mut pmu_firmware: PmuFirmware<'_>,
+    pmu_firmware: &mut PmuFirmware<'_>,
+    keep_transport: bool,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
 ) -> Result<ContextSizes, Error> {
     step(host, Stage::Memory, |host| {
@@ -512,15 +640,24 @@ fn run<H: Host>(
         Ok(before)
     })?;
     step(host, Stage::PmuFirmware, |host| {
-        firmware::start(host, session, layout, &before, &mut pmu_firmware)
+        firmware::start(host, session, layout, &before, pmu_firmware)
     })?;
     let requests = step(host, Stage::Requests, |host| {
-        firmware::request_graphics(
-            host,
-            layout.surface(),
-            &before,
-            &mut *pmu_firmware.transport,
-        )
+        if keep_transport {
+            firmware::request_graphics_keeping_transport(
+                host,
+                layout.surface(),
+                &before,
+                &mut *pmu_firmware.transport,
+            )
+        } else {
+            firmware::request_graphics(
+                host,
+                layout.surface(),
+                &before,
+                &mut *pmu_firmware.transport,
+            )
+        }
     });
     if requests.is_err() {
         pmu_firmware.transport.shut_down();
@@ -533,27 +670,16 @@ fn run<H: Host>(
     })
 }
 
-/// Starts FECS and GPCCS. `init_graphics` is PGRAPH's setup
-/// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist.
-///
-/// A card with a protected region, or with PFIFO in use, is refused before anything is changed. To
-/// read the bounds of the regions, the selector in `WPR_INFO` is written, and it is put back before
-/// the refusal.
-///
-/// On an error [`stop`] has run already, and its own error is only in the notes. So the caller asks
-/// [`Session::needs_stop`] and [`Session::still_protected`] after every error. A session that is
-/// [`distrusted`] or [`unreadable`] is refused before the card is touched.
-///
-/// [`distrusted`]: Session::distrusted
-/// [`unreadable`]: Session::unreadable
+/// [`start`] with the choice of whether the transport stays ready after `Ok`.
 #[inline(never)]
-pub fn start<H: Host>(
+fn start_with<H: Host>(
     host: &mut H,
     session: &mut Session,
     layout: Layout,
     images: &Images<'_>,
-    pmu_firmware: PmuFirmware<'_>,
+    mut pmu_firmware: PmuFirmware<'_>,
     init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
+    keep_transport: bool,
 ) -> Result<ContextSizes, Error> {
     let marks = [
         (session.voltage_changed, Error::Voltage),
@@ -581,7 +707,15 @@ pub fn start<H: Host>(
         pmc_enable,
         ..Session::default()
     };
-    let result = run(host, session, layout, images, pmu_firmware, init_graphics);
+    let result = run(
+        host,
+        session,
+        layout,
+        images,
+        &mut pmu_firmware,
+        keep_transport,
+        init_graphics,
+    );
     if let Err(error) = result {
         match error {
             Error::Voltage => {
@@ -593,9 +727,69 @@ pub fn start<H: Host>(
             _ if session.pmu_runs || error == Error::PmuFirmware => session.mark_failed(host),
             _ => {}
         }
+        if keep_transport {
+            pmu_firmware.transport.shut_down();
+        }
         let _ = stop(host, session, Some(images.unload));
     }
     result
+}
+
+/// Starts FECS and GPCCS. `init_graphics` is PGRAPH's setup
+/// ([`gp100_gr_init::init`](super::gp100_gr_init::init)). No channel may exist.
+///
+/// A card with a protected region, or with PFIFO in use, is refused before anything is changed. To
+/// read the bounds of the regions, the selector in `WPR_INFO` is written, and it is put back before
+/// the refusal.
+///
+/// On an error [`stop`] has run already, and its own error is only in the notes. So the caller asks
+/// [`Session::needs_stop`] and [`Session::still_protected`] after every error. A session that is
+/// [`distrusted`] or [`unreadable`] is refused before the card is touched. The transport is shut
+/// down on every path.
+///
+/// [`distrusted`]: Session::distrusted
+/// [`unreadable`]: Session::unreadable
+#[inline(never)]
+pub fn start<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    layout: Layout,
+    images: &Images<'_>,
+    pmu_firmware: PmuFirmware<'_>,
+    init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
+) -> Result<ContextSizes, Error> {
+    start_with(
+        host,
+        session,
+        layout,
+        images,
+        pmu_firmware,
+        init_graphics,
+        false,
+    )
+}
+
+/// Like [`start`], but leaves the transport ready after `Ok` for read-only requests through
+/// [`Session::post_start`]. On an error the transport is shut down before [`stop`] runs. The caller
+/// shuts the transport down before [`stop`] on every path, and sends no request after an error.
+#[inline(never)]
+pub fn start_keeping_transport<H: Host>(
+    host: &mut H,
+    session: &mut Session,
+    layout: Layout,
+    images: &Images<'_>,
+    pmu_firmware: PmuFirmware<'_>,
+    init_graphics: impl FnOnce(&mut H) -> Result<(), Error>,
+) -> Result<ContextSizes, Error> {
+    start_with(
+        host,
+        session,
+        layout,
+        images,
+        pmu_firmware,
+        init_graphics,
+        true,
+    )
 }
 
 /// Compares the voltage while the card is in use. A change stops the PMU for good, and so does a

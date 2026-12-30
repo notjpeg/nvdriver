@@ -646,6 +646,13 @@ unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Fi
     Ok(firmware)
 }
 
+/// The PMU session and its retained transport, owned together on the heap.
+#[derive(Default)]
+struct PmuSession {
+    session: Session,
+    transport: Transport,
+}
+
 /// FECS and GPCCS run, their context sizes are read, and the region is held until [`retire`].
 #[must_use = "the region stays protected until `retire`"]
 pub(super) struct SignedGr {
@@ -655,7 +662,9 @@ pub(super) struct SignedGr {
     topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
-    session: Heap<Session>,
+    /// The session and the transport kept ready by the start; [`retire`] shuts the transport down
+    /// before [`secure_boot::stop`].
+    pmu: Heap<PmuSession>,
 }
 
 impl SignedGr {
@@ -681,6 +690,12 @@ impl SignedGr {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
         unsafe { nv_rs_gp100_signed_gr_log(pci, main, zcull, pm) };
+    }
+
+    /// Shuts the retained transport down without touching registers, for a teardown that cannot
+    /// lock them.
+    pub(super) fn shut_down_transport(&mut self) {
+        self.pmu.get().transport.shut_down();
     }
 }
 
@@ -883,12 +898,7 @@ pub(super) fn start(
     let boot_vector = boot_vector(buffers.region.as_slice())
         .ok_or_else(|| failed((Prepare::PmuFirmware, -22)))?;
     let no_memory = || failed((Prepare::PmuFirmware, -12));
-    let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
-    let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
-    let pmu = PmuFirmware {
-        boot_vector,
-        transport: transport.get(),
-    };
+    let mut pmu = on_heap::<PmuSession>().ok_or_else(no_memory)?;
     let images = Images {
         region: buffers.region.as_slice(),
         tables: buffers.tables.as_slice(),
@@ -905,28 +915,50 @@ pub(super) fn start(
         Some(slot) => slot,
         None => return Err(report(pci, (Prepare::PmuFirmware, -12))),
     };
-    let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        let read = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
-        // SAFETY: the slot is owned here and written once before `start` returns.
-        unsafe { topology.get().as_mut_ptr().write(read) };
-        Ok(())
-    });
+    let mut started = {
+        let state = pmu.get();
+        let firmware_start = PmuFirmware {
+            boot_vector,
+            transport: &mut state.transport,
+        };
+        secure_boot::start_keeping_transport(
+            guard,
+            &mut state.session,
+            layout,
+            &images,
+            firmware_start,
+            |guard| {
+                let read = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+                // SAFETY: the slot is owned here and written once before `start` returns.
+                unsafe { topology.get().as_mut_ptr().write(read) };
+                Ok(())
+            },
+        )
+    };
     // A stop posted during the last step must not report a running engine.
     if started.is_ok() {
         if let Err(error) = step_gate(pci) {
             // The last step already wrote the region, so stop it here and let
             // `start_failed`/`finish` retry anything that remains while keeping
             // the stop request as the error.
-            let _ = secure_boot::stop(guard, session.get(), Some(images.unload));
+            pmu.get().transport.shut_down();
+            let _ = secure_boot::stop(guard, &mut pmu.get().session, Some(images.unload));
             started = Err(error);
         }
     }
     let unload = images.unload;
-    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
+    let sizes = started
+        .map_err(|error| start_failed(guard, &mut pmu.get().session, unload, error))?;
     // SAFETY: the slot was written by `init_graphics` before a successful start returned.
     let topology = unsafe { Heap::<Topology>::from_raw(topology.into_raw().cast::<Topology>()) };
     let Some(topology) = topology else {
-        return Err(start_failed(guard, session.get(), unload, Error::PmuFirmware));
+        pmu.get().transport.shut_down();
+        return Err(start_failed(
+            guard,
+            &mut pmu.get().session,
+            unload,
+            Error::PmuFirmware,
+        ));
     };
     Ok(SignedGr {
         ctx_size: sizes.main,
@@ -934,7 +966,7 @@ pub(super) fn start(
         topology,
         firmware,
         unload_image: buffers.unload,
-        session,
+        pmu,
     })
 }
 
@@ -987,7 +1019,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
         // Only for a card that is marked as removed, and a removal waits for this worker first.
         return;
     };
-    let session = gr.session.get();
+    let session = &mut gr.pmu.get().session;
     let again = session.pmu_runs() && (session.distrusted() || session.unreadable());
     let result = secure_boot::check_in_use(&mut guard, session);
     let pci = guard.pci_token();
@@ -1025,10 +1057,12 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
     let SignedGr {
         firmware,
         unload_image,
-        mut session,
+        mut pmu,
         ..
     } = gr;
-    let session = session.get();
+    // The caller contract: the retained transport is shut down before the start is stopped.
+    pmu.get().transport.shut_down();
+    let session = &mut pmu.get().session;
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
     let unload = firmware.unload_acr().ok();
     if unload.is_none() {

@@ -4,9 +4,11 @@
 //! The ACR of driver 580.178.04 only protects the region. The PMU's firmware, which it
 //! authenticated and left ready in the PMU, loads the two falcons out of the region when it is
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
-//! [`REQUESTS`]. It never sends another one, and it writes no clock, voltage, power or fan register
-//! (stock divergence SD-262). The firmware could change the voltage by itself, so every step
-//! compares it first.
+//! [`REQUESTS`]. The default start sends no further request and shuts the transport down. A caller
+//! that needs read-only requests afterwards uses [`request_graphics_keeping_transport`] and
+//! [`PmuIo`], and shuts the transport down before [`stop`](super::stop). It writes no clock,
+//! voltage, power or fan register (stock divergence SD-262). The firmware could change the voltage
+//! by itself, so every step compares it first.
 use super::{
     answer,
     memory::{fetch, store_image, store_zeros, Layout, SURFACE_BYTES, SURFACE_VA},
@@ -30,6 +32,7 @@ use crate::{
             self, bootstrap_request, region_request, Transport, COMMAND_ELEMENT, FALCON_FECS,
             FALCON_GPCCS, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
         },
+        pmu_i2c::{FUNC_I2C_RX_QUEUE, UNIT_I2C},
         pmu_irq_service::{BIT_EXTERNAL_ERROR, BIT_HALT, BIT_MESSAGE, IRQSTAT},
         pmu_level::{clock_domain_13_classified, ClockDomain13},
         pmu_ls_start::{
@@ -67,7 +70,9 @@ const REQUESTS: [Request; 3] = [
 pub struct PmuFirmware<'a> {
     /// The PMU's entry in the region image, see [`boot_vector`].
     pub boot_vector: u32,
-    /// A fresh one. It is shut down after the last request.
+    /// A fresh one. The default start shuts it down after the last request;
+    /// [`request_graphics_keeping_transport`] keeps it ready and the caller shuts it down before
+    /// `stop`.
     pub transport: &'a mut Transport,
 }
 
@@ -268,7 +273,7 @@ pub fn start<H: Host>(
         host.write32(IRQSCLR, BIT_MESSAGE)?;
     }
     firmware.transport.set_pascal_command_heads();
-    let mut queues = Queues::new(host, layout.surface(), before);
+    let mut queues = PmuIo::new(host, layout.surface(), before);
     let received = firmware.transport.receive_init(&mut queues);
     let taken = queues.finish(note::PMU_FIRST_MESSAGE, received);
     if taken.is_err() {
@@ -286,10 +291,7 @@ pub fn start<H: Host>(
     Ok(())
 }
 
-/// Sends [`REQUESTS`]. The firmware runs on afterwards, without another request, until the teardown
-/// resets the PMU.
-#[inline(never)]
-pub fn request_graphics<H: Host>(
+fn request_graphics_loop<H: Host>(
     host: &mut H,
     surface: u64,
     before: &Voltage,
@@ -303,14 +305,50 @@ pub fn request_graphics<H: Host>(
         }
         host.note(note::LOAD_STAGE, stage);
     }
-    note_queue(host, transport);
-    transport.shut_down();
-    result?;
+    result
+}
+
+fn graphics_sctl<H: Host>(host: &mut H) -> Result<(), Error> {
     for base in [FECS_FALCON_BASE, GPCCS_FALCON_BASE] {
         let value = host.read32(base + FALCON_SCTL)?;
         host.note(note::GRAPHICS_SCTL, value);
     }
     Ok(())
+}
+
+/// Sends [`REQUESTS`]. The firmware runs on afterwards, without another request, until the teardown
+/// resets the PMU. The transport is shut down on every path.
+#[inline(never)]
+pub fn request_graphics<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+) -> Result<(), Error> {
+    let result = request_graphics_loop(host, surface, before, transport);
+    note_queue(host, transport);
+    transport.shut_down();
+    result?;
+    graphics_sctl(host)
+}
+
+/// Like [`request_graphics`], but keeps the transport ready after `Ok` for read-only post-start
+/// requests. On an error it shuts the transport down before returning. The caller shuts it down
+/// before `stop`.
+#[inline(never)]
+pub fn request_graphics_keeping_transport<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+) -> Result<(), Error> {
+    let result = request_graphics_loop(host, surface, before, transport);
+    note_queue(host, transport);
+    let result = result.and_then(|()| graphics_sctl(host));
+    if result.is_err() {
+        transport.shut_down();
+    }
+    result
 }
 
 /// What the queue has seen: messages with a number or checksum out of order, refused ones, and the
@@ -334,7 +372,7 @@ fn send<H: Host>(
         Request::Region => (note::REGION_REQUEST, region_request(1, 0)),
         Request::Bootstrap(falcon) => (note::BOOTSTRAP_REQUEST, bootstrap_request(falcon, true)),
     };
-    let mut queues = Queues::new(host, surface, before);
+    let mut queues = PmuIo::new(host, surface, before);
     let outcome = transport.execute_outcome(&mut queues, &mut bytes);
     let answered = queues.finish(code, outcome.status);
     // A short reply has no status and counts as success here. Whether the firmware of a real card
@@ -349,26 +387,81 @@ fn send<H: Host>(
     voltage::check(host, before)
 }
 
-/// The queues of the surface. An event message is refused: none is expected.
-struct Queues<'a, H> {
+/// A surface address for `bytes` at `offset`, checked so the copy stays inside the surface and
+/// keeps word alignment.
+pub(super) fn surface_address(surface: u64, offset: u32, bytes: usize) -> Result<u64, Error> {
+    let end = u64::from(offset).checked_add(bytes as u64);
+    let aligned = offset.is_multiple_of(4) && bytes.is_multiple_of(4);
+    match end {
+        Some(end) if end <= SURFACE_BYTES && aligned => Ok(surface + u64::from(offset)),
+        _ => Err(Error::PmuFirmware),
+    }
+}
+
+/// The request limits of the transport and its command memory.
+pub(super) fn check_request(request: &[u8], scratch_bytes: usize) -> Result<(), Error> {
+    let heap = request
+        .len()
+        .checked_add(scratch_bytes)
+        .and_then(|bytes| bytes.checked_add(0x17));
+    let fits = heap.is_some_and(|bytes| (bytes & !3) < COMMAND_ELEMENT as usize);
+    let ok = request.len() >= 0x10 && request.len() <= pmu_fbq::REQUEST_BYTES_LIMIT && fits;
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::PmuFirmware)
+    }
+}
+
+/// This stage permits only the read-only I2C receive request after the start. Voltage and clock
+/// writes are refused until a later stage adds their checks.
+pub(super) fn check_read_only(request: &[u8]) -> Result<(), Error> {
+    let read = request.len() >= 3 && request[1] == UNIT_I2C && request[2] == FUNC_I2C_RX_QUEUE;
+    if read {
+        Ok(())
+    } else {
+        Err(Error::PmuFirmware)
+    }
+}
+
+/// A ready transport with no failed or irregular message state.
+pub(super) fn check_transport(transport: &Transport) -> Result<(), Error> {
+    let ready = transport.is_ready()
+        && !transport.has_failed()
+        && !transport.is_falcon_halted()
+        && transport.irregular_messages == 0
+        && transport.rejected_messages == 0;
+    if ready {
+        Ok(())
+    } else {
+        Err(Error::PmuFirmware)
+    }
+}
+
+/// The queues of the surface, also used for read-only post-start requests. An event message is
+/// refused: none is expected.
+pub(super) struct PmuIo<'a, H: Host> {
     host: &'a mut H,
     surface: u64,
     voltage: &'a Voltage,
     /// The first error of `host`, which an `NvStatus` cannot name.
     error: Option<Error>,
+    /// The result of the stop that a failed voltage comparison tried.
+    voltage_stop: Option<Result<(), Error>>,
 }
 
-impl<'a, H: Host> Queues<'a, H> {
-    fn new(host: &'a mut H, surface: u64, voltage: &'a Voltage) -> Self {
+impl<'a, H: Host> PmuIo<'a, H> {
+    pub(super) fn new(host: &'a mut H, surface: u64, voltage: &'a Voltage) -> Self {
         Self {
             host,
             surface,
             voltage,
             error: None,
+            voltage_stop: None,
         }
     }
 
-    fn keep<T>(&mut self, result: Result<T, Error>) -> Result<T, NvStatus> {
+    pub(super) fn keep<T>(&mut self, result: Result<T, Error>) -> Result<T, NvStatus> {
         result.map_err(|error| {
             self.error.get_or_insert(error);
             pmu_fbq::GENERIC
@@ -376,16 +469,85 @@ impl<'a, H: Host> Queues<'a, H> {
     }
 
     fn at(&self, offset: u32, bytes: usize) -> Result<u64, NvStatus> {
-        let fits = u64::from(offset) + bytes as u64 <= SURFACE_BYTES;
-        if fits && offset.is_multiple_of(4) && bytes.is_multiple_of(4) {
-            Ok(self.surface + u64::from(offset))
-        } else {
-            Err(NvStatus::INVALID_ARGUMENT)
+        surface_address(self.surface, offset, bytes).map_err(|_| NvStatus::INVALID_ARGUMENT)
+    }
+
+    /// Compares the voltage words. A failure records the error and how the stop of the PMU went.
+    pub(super) fn check_voltage(&mut self) -> Result<(), Error> {
+        match voltage::compare(self.host, self.voltage) {
+            Ok(()) => Ok(()),
+            Err((error, stopped)) => {
+                self.voltage_stop = Some(stopped);
+                self.error.get_or_insert(error);
+                Err(error)
+            }
+        }
+    }
+
+    /// The result of the PMU stop that a failed voltage comparison tried, if there was one.
+    pub(super) fn voltage_stop(&mut self) -> Option<Result<(), Error>> {
+        self.voltage_stop.take()
+    }
+
+    /// An exchange after the start: a full, clean caller reply, no irregular or refused message,
+    /// and the voltage unchanged at the end.
+    pub(super) fn call(
+        &mut self,
+        transport: &mut Transport,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<(), Error> {
+        check_transport(transport)?;
+        check_request(request, scratch_bytes)?;
+        let outcome = transport.execute_with_scratch_outcome(
+            self,
+            pmu_fbq::Queue::Low,
+            request,
+            scratch_bytes,
+            None,
+        );
+        let mut result = match self.error {
+            Some(error) => Err(error),
+            None => match outcome.status {
+                Ok(status) if status == NvStatus::OK => Ok(()),
+                Ok(status) if status == pmu_fbq::TIMEOUT => Err(Error::Timeout),
+                _ => Err(Error::PmuFirmware),
+            },
+        };
+        let clean = outcome.published
+            && outcome.has_clean_caller_reply()
+            && transport.is_ready()
+            && !transport.has_failed()
+            && !transport.is_falcon_halted()
+            && transport.irregular_messages == 0
+            && transport.rejected_messages == 0;
+        if result.is_ok() && !clean {
+            result = Err(Error::PmuFirmware);
+        }
+        if result.is_ok() {
+            result = self.check_voltage();
+        }
+        if let Err(error) = result {
+            self.error.get_or_insert(error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reads surface bytes after a request. Bounds and alignment are checked first.
+    pub(super) fn read_surface(&mut self, offset: u32, out: &mut [u8]) -> Result<(), Error> {
+        let address = surface_address(self.surface, offset, out.len())?;
+        match fetch(self.host, address, out) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.error.get_or_insert(error);
+                Err(error)
+            }
         }
     }
 
     /// Notes how an exchange went: its status, with bit 16 for a failure on this side.
-    fn finish(self, code: u32, result: Result<NvStatus, NvStatus>) -> Result<(), Error> {
+    pub(super) fn finish(self, code: u32, result: Result<NvStatus, NvStatus>) -> Result<(), Error> {
         let value = match result {
             Ok(status) => status.0,
             Err(status) => 1 << 16 | status.0,
@@ -400,7 +562,7 @@ impl<'a, H: Host> Queues<'a, H> {
     }
 }
 
-impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
+impl<H: Host> pmu_fbq::Io for PmuIo<'_, H> {
     type Timeout = u64;
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -447,10 +609,20 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
         let mut word = [0; 4];
         self.surface_read(0, &mut word)?;
         self.host.write32(BUS_FLUSH, 1)?;
-        let result = voltage::wait(self.host, self.voltage, |host| {
-            Ok(answer(host, BUS_FLUSH)?.filter(|value| value & 3 == 0))
-        });
-        self.keep(result).map(|_| ())
+        let start = self.host.monotonic_ns();
+        loop {
+            match answer(self.host, BUS_FLUSH) {
+                Ok(Some(value)) if value & 3 == 0 => return Ok(()),
+                Ok(_) => {}
+                Err(error) => return self.keep(Err(error)),
+            }
+            let checked = self.check_voltage();
+            self.keep(checked)?;
+            if self.host.monotonic_ns().wrapping_sub(start) >= ANSWER_NS {
+                return self.keep(Err(Error::Timeout));
+            }
+            self.host.tick();
+        }
     }
 
     fn timeout_start(&mut self) -> Result<u64, NvStatus> {
@@ -459,7 +631,7 @@ impl<H: Host> pmu_fbq::Io for Queues<'_, H> {
 
     /// Every pass of a wait compares the voltage first.
     fn timeout_check(&mut self, started: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        let checked = voltage::check(self.host, self.voltage);
+        let checked = self.check_voltage();
         self.keep(checked)?;
         self.host.tick();
         let elapsed = self.host.monotonic_ns().wrapping_sub(*started);
