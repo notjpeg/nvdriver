@@ -43,11 +43,49 @@ pub const RAILS: usize = 2;
 /// The longest message.
 pub const MESSAGE_BYTES: usize = RPC_SIZE_VOLT_SET_VOLTAGE;
 
-const FUNC_CLK_MEASURE: u8 = 0x09;
+/// `RM_PMU_UNIT_CLK` `CLK_MEASURE` function (`0x09`).
+pub const FUNC_CLK_MEASURE: u8 = 0x09;
 const FUNC_CLK_LOAD: u8 = 0x0a;
 const FUNC_CLK_SET: u8 = 0x0b;
-const CLK_MEASURE_BYTES: usize = 0x94;
+/// A `CLK_MEASURE` request and its reply: header, the domain bit at `+0x10`, and one `u32` word per
+/// domain bit from `+0x14`.
+pub const CLK_MEASURE_BYTES: usize = 0x94;
 const CLK_LOAD_BYTES: usize = 0x20;
+/// Where a `CLK_MEASURE` reply's per-domain words begin.
+const CLK_MEASURE_WORDS: usize = 0x14;
+
+/// Slot of a single-bit clock domain in a `CLK_MEASURE` request and reply. `None` for zero, more
+/// than one bit, or a slot whose `u32` word would fall outside [`CLK_MEASURE_BYTES`].
+pub fn clk_measure_slot(domain: u32) -> Option<usize> {
+    if domain == 0 || !domain.is_power_of_two() {
+        return None;
+    }
+    let slot = domain.trailing_zeros() as usize;
+    let end = CLK_MEASURE_WORDS
+        .checked_add(slot.checked_mul(4)?)?
+        .checked_add(4)?;
+    (end <= CLK_MEASURE_BYTES).then_some(slot)
+}
+
+/// Builds one read-only `RM_PMU_UNIT_CLK` `CLK_MEASURE` request for a single domain bit.
+pub fn build_clk_measure_rpc(domain: u32) -> Option<[u8; CLK_MEASURE_BYTES]> {
+    clk_measure_slot(domain)?;
+    let mut rpc = [0u8; CLK_MEASURE_BYTES];
+    rpc[1] = UNIT_CLK;
+    rpc[2] = FUNC_CLK_MEASURE;
+    idx::put_u32(&mut rpc, 0x10, domain);
+    Some(rpc)
+}
+
+/// Extracts the measured clock in kHz for `domain` from a clean `CLK_MEASURE` reply. `None` when
+/// `domain` is not a single bit or the reply did not echo it at `+0x10`.
+pub fn parse_clk_measure_reply(reply: &[u8; CLK_MEASURE_BYTES], domain: u32) -> Option<u32> {
+    let slot = clk_measure_slot(domain)?;
+    if idx::u32(reply, 0x10) != domain {
+        return None;
+    }
+    Some(idx::u32(reply, CLK_MEASURE_WORDS + 4 * slot))
+}
 
 /// A rail in a message: its number, then the voltage and the lowest one allowed in microvolts.
 const RAIL_RECORD: usize = 0x18;

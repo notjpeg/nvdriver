@@ -37,6 +37,7 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session, Stage,
     },
+    gp100_pmu_survey::{self, Survey, SurveyError},
     gp100_power_sensor::Layout as PowerLayout,
     gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
@@ -50,6 +51,7 @@ use nv_rs_core::le::idx;
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_gp100_pmu_i2c() -> bool;
+    fn nv_rs_gp100_pmu_survey() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -348,6 +350,13 @@ pub(super) fn enabled() -> bool {
 pub(super) fn pmu_i2c_enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_pmu_i2c() }
+}
+
+/// Whether the module parameter `gp100_pmu_survey` is on. Only a running signed GP100 session
+/// runs the one-shot read-only PMU survey; without one the option changes nothing.
+pub(super) fn pmu_survey_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_pmu_survey() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -791,6 +800,21 @@ impl SignedGr {
             Ok(()) => 0,
             Err(error) => error.errno(),
         }
+    }
+
+    /// One read-only PMU survey over the retained transport's post-start handle: rails 0 and 1,
+    /// then the four report clocks. A session or transport that is not ready returns
+    /// [`SurveyError::NotReady`] without sending a request. On any error no further request is
+    /// sent; the post-start session applies the existing failure policy and the transport is left
+    /// for [`SignedGr::shut_down_transport`] at teardown.
+    pub(super) fn survey_pmu(&mut self, host: &mut impl Host) -> Result<Survey, SurveyError> {
+        let PmuSession {
+            session, transport, ..
+        } = self.pmu.get();
+        let mut post = session
+            .post_start(transport)
+            .map_err(|_| SurveyError::NotReady)?;
+        gp100_pmu_survey::survey_post_start(&mut post, host)
     }
 
     /// Shuts the retained transport down without touching registers, for a teardown that cannot

@@ -369,7 +369,11 @@ Existing entries keep their original numbers.
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. A GP100 whose signed start succeeded saves a golden
   graphics context before channels are offered; a failed save fails the activation. The CPU does not read the board's
   power sensor then; with `gp100_pmu_i2c=1` the running session reads board power through the post-start read-only I2C
-  receive requests once a second and clears live power on stop or teardown. The start is refused when a retired page is where the region goes, when the list of retired pages
+  receive requests once a second and clears live power on stop or teardown. With `gp100_pmu_survey=1` it also sends
+  one read-only `VOLT_RAIL_GET_VOLTAGE` request for each rail and one `CLK_MEASURE` request for each of the four report
+  clock domains once at runtime start, through the same post-start allowlist (no SET, no `VOLT_LOAD` or `CLK_LOAD`, no
+  clock, voltage or table write); a failure stops the survey at once and fails the session closed as for the I2C path.
+  The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
   The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
