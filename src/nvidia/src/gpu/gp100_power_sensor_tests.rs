@@ -14,7 +14,7 @@ struct Image {
 const PERF: usize = 0x100;
 const DCB: usize = 0x200;
 const CCB: usize = 0x240;
-const EXT: usize = 0x280;
+const EXT: usize = 0x2a0;
 const SENSORS: usize = 0x300;
 const TOPOLOGY: usize = 0x400;
 
@@ -76,8 +76,14 @@ impl Image {
     fn channel(&mut self, i: usize, ty: u8, a: u8, b: u8) {
         let e = TOPOLOGY + 6 + 22 * i;
         self.rom[e] = ty;
+        self.channel_word(i, 6, IDENTITY_SLOPE);
         self.rom[e + 14] = a;
         self.rom[e + 15] = b;
+    }
+
+    fn channel_word(&mut self, i: usize, at: usize, value: u32) {
+        let e = TOPOLOGY + 6 + 22 * i + at;
+        self.rom[e..e + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     fn parse(&self) -> Result<Layout, Refusal> {
@@ -146,6 +152,30 @@ fn the_secondary_bus_selects_the_secondary_ccb_entry() {
 }
 
 #[test]
+fn the_absent_default_bus_sentinel_is_refused_even_with_sixteen_entries() {
+    let mut img = Image::p100();
+    // A 16th CCB entry keeps index 0x0f inside the table, but it is still the absent-bus
+    // sentinel rather than entry 15.
+    img.rom[CCB + 2] = 16;
+    let entry15 = CCB + 6 + 4 * 15;
+    img.rom[entry15..entry15 + 4].copy_from_slice(&2u32.to_le_bytes());
+    img.rom[CCB + 4] = 0x0f;
+    assert_eq!(img.parse(), Err(Refusal::Ccb));
+    // The low nibble of a default byte is the selected entry (adjacent reader semantics).
+    img.rom[CCB + 4] = 0x1f;
+    assert_eq!(img.parse(), Err(Refusal::Ccb));
+    img.rom[CCB + 4] = 0x02;
+    assert_eq!(img.parse().map(|l| l.port), Ok(2));
+    // The secondary default has the same sentinel.
+    img.rom[EXT + 7] = 0x10;
+    img.rom[EXT + 11] = 0x10;
+    img.rom[CCB + 5] = 0x0f;
+    assert_eq!(img.parse(), Err(Refusal::Ccb));
+    img.rom[CCB + 5] = 0x01;
+    assert_eq!(img.parse().map(|l| l.port), Ok(1));
+}
+
+#[test]
 fn layouts_that_are_not_the_recorded_one_are_refused() {
     let refused = |f: &dyn Fn(&mut Image)| {
         let mut img = Image::p100();
@@ -178,11 +208,25 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
     assert_eq!(refused(&|i| i.rom[EXT + 10] = 0x80), Refusal::Address);
     assert_eq!(refused(&|i| i.rom[EXT + 10] = 0x90), Refusal::Address);
     assert_eq!(refused(&|i| i.rom[EXT + 11] = 0x10), Refusal::Address);
-    // Topology: channel 0 not derived, a board channel not a sensor input, or naming a missing one.
+    // Topology: too short a header or entry, channel 0 not derived, a board channel not a sensor
+    // input, or naming a missing one.
+    assert_eq!(refused(&|i| i.rom[TOPOLOGY + 1] = 5), Refusal::Topology);
+    assert_eq!(refused(&|i| i.rom[TOPOLOGY + 2] = 21), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(0, 1, 0, 1)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(3, 2, 0, 0)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(4, 1, 2, 2)), Refusal::Topology);
     assert_eq!(refused(&|i| i.channel(4, 1, 0, 0)), Refusal::Topology);
+    // Channel 3 and 4 current calibration must be the identity: slope 0x1000, offset 0.
+    assert_eq!(
+        refused(&|i| i.channel_word(3, 6, 0x2000)),
+        Refusal::Topology
+    );
+    assert_eq!(refused(&|i| i.channel_word(4, 6, 0)), Refusal::Topology);
+    assert_eq!(refused(&|i| i.channel_word(3, 10, 1)), Refusal::Topology);
+    assert_eq!(
+        refused(&|i| i.channel_word(4, 10, 0xffff_ffff)),
+        Refusal::Topology
+    );
     // Channel 0's offset is four bytes; the upper half is not discarded, and it stays <= 2000 mA.
     assert_eq!(
         refused(&|i| i.rom[TOPOLOGY + 6 + 12] = 1),
