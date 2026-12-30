@@ -280,6 +280,10 @@ static bool gp100_pmu_survey;
 module_param(gp100_pmu_survey, bool, 0400);
 MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs gp100_signed_gr=1; no clock, voltage or table writes; default: 0)");
 bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
+static unsigned int gp100_cilp;
+module_param(gp100_cilp, uint, 0400);
+MODULE_PARM_DESC(gp100_cilp, "Tesla P100 (GP100) signed runtime only: 1 = give CUDA contexts the compute preemption mode they ask for, CILP (instruction level), instead of CTA (thread block). The context's MAIN image gets compute mode 2 at 0x84 and its save counters 0xd0..0xdc are zeroed; no preemption buffer is added. A MAIN that does not take CILP runs CTA (note 43490012). The first 32 contexts of an activation log their save counters at teardown (notes 43490010 and 43490011); a FECS CILP-save-done interrupt is cleared and counted (note 43490014). Other GPUs and 0 = CTA as before (default: 0)");
+unsigned int nv_rs_gp100_cilp(void) { return gp100_cilp; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
 static bool nv_rs_going_down(void)
