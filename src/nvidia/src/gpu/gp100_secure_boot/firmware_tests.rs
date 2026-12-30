@@ -5,12 +5,12 @@ use super::{
         card::{
             with_images, with_start, with_start_in, with_start_keeping, Card, Wrong, BOOT_VECTOR,
             FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ, FECS, GPCCS, MMU_COPY, PMC, PMC_BITS,
-            PMU, VOLTAGE_AT_REST, VRAM,
+            PMU, RAILS_AT_REST, VOLTAGE_AT_REST, VRAM,
         },
         check_in_use,
         graphics::MAX_IMAGE_BYTES,
-        memory::{CODE_BYTES, REGION_BYTES, SURFACE_BYTES},
-        start as start_session, stop, stop_after_failure, Stage, PMC_ENABLE,
+        memory::{CODE_BYTES, REGION_BYTES, SURFACE_BYTES, SURFACE_VA},
+        start as start_session, stop, stop_after_failure, Stage, VoltageGuard, PMC_ENABLE,
     },
     *,
 };
@@ -26,8 +26,8 @@ use crate::{
         pmu_i2c::{self, encode_rx_reg16, SURFACE_I2C_OFFSET},
         pmu_level::{CLOCK_DIVIDER, CLOCK_MUX, CLOCK_PLL_COEFFICIENT, CLOCK_PLL_CONFIG},
         pmu_volt::{
-            build_volt_rail_get_voltage_rpc, FUNC_VOLT_RAIL_GET_VOLTAGE, FUNC_VOLT_SET_VOLTAGE,
-            UNIT_VOLT,
+            build_volt_load_rpc, build_volt_rail_get_voltage_rpc, FUNC_VOLT_RAIL_GET_VOLTAGE,
+            FUNC_VOLT_SET_VOLTAGE, RPC_SIZE_VOLT_SET_VOLTAGE, UNIT_VOLT,
         },
     },
     le,
@@ -36,6 +36,38 @@ use std::{vec, vec::Vec};
 
 /// Region, FECS, GPCCS: `RM_PMU_UNIT_ACR` functions 0 and 2.
 const THREE_REQUESTS: [(u8, u8, u32, u8); 3] = [(10, 0, 1, 0), (10, 2, 2, 1), (10, 2, 3, 1)];
+/// The rail window the write-session tests allow on both rails, in microvolts.
+const GUARD_MIN_UV: [u32; 2] = [600_000, 600_000];
+const GUARD_MAX_UV: [u32; 2] = [1_000_000, 1_000_000];
+const HIGH_UV: [u32; 2] = [800_000, 800_000];
+
+fn voltage_guard() -> VoltageGuard {
+    VoltageGuard::new(RAILS_AT_REST, GUARD_MIN_UV, GUARD_MAX_UV).unwrap()
+}
+
+/// A `VOLT_SET_VOLTAGE` or `VOLT_SANITY_CHECK` message for both rails, floor equal to target.
+fn volt_request(function: u8, targets: [u32; 2]) -> [u8; RPC_SIZE_VOLT_SET_VOLTAGE] {
+    let mut rpc = [0u8; RPC_SIZE_VOLT_SET_VOLTAGE];
+    rpc[1] = 0x0e;
+    rpc[2] = function;
+    rpc[0x10] = 1;
+    rpc[0x14] = 2;
+    for (rail, target) in targets.into_iter().enumerate() {
+        let record = 0x18 + rail * 0x18;
+        rpc[record] = rail as u8;
+        le::idx::put_u32(&mut rpc, record + 4, target);
+        le::idx::put_u32(&mut rpc, record + 8, target);
+    }
+    rpc
+}
+
+/// A clock message of `bytes` with the given function.
+fn clk_request(function: u8, bytes: usize) -> Vec<u8> {
+    let mut rpc = vec![0u8; bytes];
+    rpc[1] = 0x0d;
+    rpc[2] = function;
+    rpc
+}
 
 #[test]
 fn the_pmu_firmware_gets_three_requests_and_runs_until_the_stop() {
@@ -955,7 +987,7 @@ fn a_pmu_survey_failure_stops_at_the_failing_request_and_fails_closed() {
 #[test]
 fn a_pmu_survey_range_failure_stops_without_distrusting_the_session() {
     let mut card = Card::new();
-    card.survey_rails_uv = [0, 668_750];
+    card.rails_uv = [0, 668_750];
     with_start_keeping(&mut card, |card, session, unload, transport, result| {
         assert!(result.is_ok());
         let survey = {
@@ -1019,7 +1051,8 @@ fn a_post_start_request_checks_its_bounds_limits_and_read_only_unit() {
                 post.call(card, &mut request, too_much_scratch),
                 Err(Error::PmuFirmware)
             );
-            // Voltage and clock writes are refused before anything reaches the transport.
+            // Voltage and clock writes and table SETs are refused before anything reaches the
+            // transport, also without a guard.
             let mut volt = vec![0u8; 0xd8];
             volt[1] = 0x0e;
             volt[2] = 0x02;
@@ -1028,6 +1061,12 @@ fn a_post_start_request_checks_its_bounds_limits_and_read_only_unit() {
             clk[1] = 0x0d;
             clk[2] = 0x0b;
             assert_eq!(post.call(card, &mut clk, 0), Err(Error::PmuFirmware));
+            let mut group = boardobj_group_request(0x0e, 0x12, false).unwrap();
+            assert_eq!(post.call(card, &mut group, 0), Err(Error::PmuFirmware));
+            assert_eq!(
+                post.write_surface(card, 0, &[0u8; 4]),
+                Err(Error::PmuFirmware)
+            );
             assert_eq!(card.requests.len(), before);
             // Surface reads check bounds and word alignment the same way.
             let mut four = [0u8; 4];
@@ -1080,6 +1119,7 @@ fn a_failed_post_start_request_fails_closed() {
                 "{wrong:?}"
             );
             assert!(!session.pmu_runs(), "{wrong:?}");
+            assert!(!transport.is_ready(), "{wrong:?}");
             assert!(session.post_start(transport).is_err(), "{wrong:?}");
             transport.shut_down();
             assert!(!transport.is_ready(), "{wrong:?}");
@@ -1299,6 +1339,40 @@ fn a_post_start_i2c_read_classifies_sensor_and_firmware_failures() {
 }
 
 #[test]
+fn the_default_post_start_still_keeps_strict_read_only_gating() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        {
+            let mut post = session.post_start(transport).unwrap();
+            let mut i2c = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            assert_eq!(
+                post.call(card, &mut i2c, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES),
+                Ok(())
+            );
+            assert_eq!(card.requests.len(), 4);
+            // The read-only handle refuses every write request and every surface write.
+            let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, HIGH_UV);
+            assert_eq!(post.call(card, &mut set, 0), Err(Error::PmuFirmware));
+            let mut clk = clk_request(0x0a, 0x20);
+            assert_eq!(post.call(card, &mut clk, 0), Err(Error::PmuFirmware));
+            let mut group = boardobj_group_request(0x0e, 0x12, false).unwrap();
+            assert_eq!(post.call(card, &mut group, 0), Err(Error::PmuFirmware));
+            assert_eq!(
+                post.write_surface(card, 0, &[0u8; 4]),
+                Err(Error::PmuFirmware)
+            );
+            assert_eq!(card.requests.len(), 4);
+            assert!(transport.is_ready());
+        }
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
 fn a_p100_poller_stops_through_the_retained_post_start_session() {
     let layout = p100_power_layout();
     let mut card = Card::new();
@@ -1363,6 +1437,396 @@ fn a_p100_poller_stops_through_the_retained_post_start_session() {
             );
         }
         assert_eq!(card.requests.len(), requests);
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn boardobj_group_request_builds_only_known_envelopes() {
+    let group = boardobj_group_request(0x0e, 0x12, false).unwrap();
+    assert_eq!(group[0], 0);
+    assert_eq!(group[1], 0x0e);
+    assert_eq!(group[2], 0x00);
+    assert_eq!(group[3], 0);
+    // Byte 4 is left zero for the transport's status preset.
+    assert_eq!(group[4], 0);
+    assert_eq!(group[0x10], 0x12);
+    assert_eq!(group[0x11], 0);
+    let copy = boardobj_group_request(0x14, 0x23, true).unwrap();
+    assert_eq!(copy[0x10], 0x23);
+    assert_eq!(copy[0x11], 1);
+    for (unit, class) in [
+        (0x0e, 0x01),
+        (0x0e, 0x22),
+        (0x0d, 0x07),
+        (0x12, 0x12),
+        (0x99, 0x12),
+    ] {
+        assert_eq!(
+            boardobj_group_request(unit, class, false),
+            Err(Error::PmuFirmware)
+        );
+    }
+}
+
+#[test]
+fn a_write_post_start_accepts_exact_clock_voltage_and_table_requests() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            assert_eq!(card.requests.len(), 3);
+            let mut load = build_volt_load_rpc();
+            assert_eq!(post.call(card, &mut load, 0), Ok(()));
+            let mut rail = build_volt_rail_get_voltage_rpc(0);
+            assert_eq!(post.call(card, &mut rail, 0), Ok(()));
+            let mut sanity = volt_request(0x05, HIGH_UV);
+            assert_eq!(post.call(card, &mut sanity, 0), Ok(()));
+            // A target in the window becomes pending, then verifies on readback.
+            card.rails_uv = HIGH_UV;
+            let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, HIGH_UV);
+            assert_eq!(post.call(card, &mut set, 0), Ok(()));
+            for rail in 0..2 {
+                let mut get = build_volt_rail_get_voltage_rpc(rail);
+                assert_eq!(post.call(card, &mut get, 0), Ok(()));
+            }
+            for (function, bytes) in [(0x09, 0x94), (0x0a, 0x20), (0x0b, 0xd8)] {
+                let mut clk = clk_request(function, bytes);
+                assert_eq!(post.call(card, &mut clk, 0), Ok(()));
+            }
+            let mut i2c = encode_rx_reg16(2, 0x40, 0xfe, 100);
+            assert_eq!(
+                post.call(card, &mut i2c, pmu_i2c::SCRATCH_ALIGNED_REG16_BYTES),
+                Ok(())
+            );
+            assert_eq!(card.requests.len(), 13);
+        }
+        assert_eq!(guard.baseline_uv(), HIGH_UV);
+        assert_eq!(guard.pending_uv(), [None, None]);
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_write_post_start_accepts_allowlisted_table_set_and_copy_out_requests() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            for (unit, class, copy_out) in [
+                (0x0e, 0x12, false),
+                (0x0e, 0x13, false),
+                (0x0e, 0x14, false),
+                (0x14, 0x22, false),
+                (0x0d, 0x01, false),
+                (0x13, 0x1c, false),
+                (0x18, 0x28, true),
+            ] {
+                let mut group = boardobj_group_request(unit, class, copy_out).unwrap();
+                assert_eq!(
+                    post.call(card, &mut group, 0x40),
+                    Ok(()),
+                    "{unit:#x} {class:#x} {copy_out}"
+                );
+            }
+            assert_eq!(card.requests.len(), 10);
+        }
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_write_post_start_refuses_unknown_requests_and_bad_envelopes() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let before = card.requests.len();
+            let mut bad: Vec<(Vec<u8>, Error)> = Vec::new();
+            for (unit, function, len) in [
+                (0x0e, 0x06, 0xd8),
+                (0x0d, 0x0c, 0xd8),
+                (0x01, 0x02, 0x1c),
+                (0x0e, 0x03, 0x20),
+                (0x0d, 0x0b, 0x20),
+                (0x0e, 0x04, 0x10),
+                (0x0d, 0x09, 0x20),
+            ] {
+                let mut rpc = vec![0u8; len];
+                rpc[1] = unit;
+                rpc[2] = function;
+                bad.push((rpc, Error::PmuFirmware));
+            }
+            for (unit, class, byte4, copy_out) in [
+                (0x12, 0x12, 0, 0),
+                (0x0e, 0x22, 0, 0),
+                (0x0e, 0x12, 0x1b, 0),
+                (0x0e, 0x12, 0, 2),
+            ] {
+                let mut group = boardobj_group_request(0x0e, 0x12, false).unwrap();
+                group[1] = unit;
+                group[0x10] = class;
+                group[4] = byte4;
+                group[0x11] = copy_out;
+                bad.push((group.to_vec(), Error::PmuFirmware));
+            }
+            for (count, rail, floor_bad) in
+                [(0, 0, false), (3, 0, false), (2, 2, true), (2, 0, true)]
+            {
+                let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, HIGH_UV);
+                set[0x14] = count;
+                set[0x18] = rail;
+                if floor_bad {
+                    le::idx::put_u32(&mut set, 0x18 + 8, HIGH_UV[0] + 1);
+                }
+                bad.push((set.to_vec(), Error::PmuFirmware));
+            }
+            let mut zero_target = volt_request(FUNC_VOLT_SET_VOLTAGE, [0, HIGH_UV[1]]);
+            le::idx::put_u32(&mut zero_target, 0x18 + 4, 0);
+            le::idx::put_u32(&mut zero_target, 0x18 + 8, 0);
+            bad.push((zero_target.to_vec(), Error::PmuFirmware));
+            let mut out_of_window = volt_request(FUNC_VOLT_SET_VOLTAGE, HIGH_UV);
+            le::idx::put_u32(&mut out_of_window, 0x18 + 4, GUARD_MAX_UV[0] + 250);
+            le::idx::put_u32(&mut out_of_window, 0x18 + 8, GUARD_MAX_UV[0]);
+            bad.push((out_of_window.to_vec(), Error::VoltageWindow));
+            let mut bad_rail = build_volt_rail_get_voltage_rpc(0);
+            bad_rail[0x14] = 2;
+            bad.push((bad_rail.to_vec(), Error::PmuFirmware));
+            for (mut request, expected) in bad {
+                assert_eq!(
+                    post.call(card, &mut request, 0),
+                    Err(expected),
+                    "{request:?}"
+                );
+                assert_eq!(card.requests.len(), before);
+            }
+            let mut good = clk_request(0x0a, 0x20);
+            assert_eq!(post.call(card, &mut good, 0), Ok(()));
+            assert_eq!(card.requests.len(), before + 1);
+            assert!(transport.is_ready());
+        }
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn the_voltage_guard_validates_its_window_and_baseline() {
+    assert!(VoltageGuard::new(RAILS_AT_REST, [700_000, 600_000], GUARD_MAX_UV).is_none());
+    assert!(VoltageGuard::new(RAILS_AT_REST, GUARD_MIN_UV, [600_000, 1_000_000]).is_none());
+    assert!(VoltageGuard::new(RAILS_AT_REST, [0, 0], GUARD_MAX_UV).is_none());
+    assert!(VoltageGuard::new(RAILS_AT_REST, [700_000, 700_000], [600_000, 1_000_000]).is_none());
+    let guard = voltage_guard();
+    assert_eq!(guard.baseline_uv(), RAILS_AT_REST);
+    assert_eq!(guard.pending_uv(), [None, None]);
+}
+
+#[test]
+fn a_write_session_voltage_guard_accepts_only_verified_rail_targets() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            for rail in 0..2 {
+                let mut get = build_volt_rail_get_voltage_rpc(rail);
+                assert_eq!(post.call(card, &mut get, 0), Ok(()));
+            }
+        }
+        assert_eq!(guard.baseline_uv(), RAILS_AT_REST);
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, HIGH_UV);
+            assert_eq!(post.call(card, &mut set, 0), Ok(()));
+        }
+        // The target is pending, not the baseline, until its readback arrives.
+        assert_eq!(guard.baseline_uv(), RAILS_AT_REST);
+        assert_eq!(guard.pending_uv(), [Some(HIGH_UV[0]), Some(HIGH_UV[1])]);
+        card.rails_uv = HIGH_UV;
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let mut get = build_volt_rail_get_voltage_rpc(0);
+            assert_eq!(post.call(card, &mut get, 0), Ok(()));
+        }
+        assert_eq!(guard.baseline_uv(), [HIGH_UV[0], RAILS_AT_REST[1]]);
+        assert_eq!(guard.pending_uv(), [None, Some(HIGH_UV[1])]);
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let mut get = build_volt_rail_get_voltage_rpc(1);
+            assert_eq!(post.call(card, &mut get, 0), Ok(()));
+            // The verified value is the new baseline for an ordinary readback.
+            let mut get_again = build_volt_rail_get_voltage_rpc(0);
+            assert_eq!(post.call(card, &mut get_again, 0), Ok(()));
+        }
+        assert_eq!(guard.baseline_uv(), HIGH_UV);
+        assert_eq!(guard.pending_uv(), [None, None]);
+        // Move back down only after the targets verify.
+        card.rails_uv = RAILS_AT_REST;
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, RAILS_AT_REST);
+            assert_eq!(post.call(card, &mut set, 0), Ok(()));
+            for rail in 0..2 {
+                let mut get = build_volt_rail_get_voltage_rpc(rail);
+                assert_eq!(post.call(card, &mut get, 0), Ok(()));
+            }
+        }
+        assert_eq!(guard.baseline_uv(), RAILS_AT_REST);
+        assert_eq!(guard.pending_uv(), [None, None]);
+        assert!(transport.is_ready());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_write_session_voltage_guard_rejects_drift_outside_and_baseline_mismatch() {
+    // Baseline mismatch: inside the window, but different from the verified baseline.
+    for (set_target, rail, uv) in [
+        (None, 0, 700_000),
+        (None, 0, GUARD_MAX_UV[0] + 1),
+        (None, 1, GUARD_MIN_UV[1] - 1),
+        // Drift after a target: inside the window, different from the pending target.
+        (Some(HIGH_UV), 0, 799_000),
+        // The old baseline is no longer accepted once a target is pending.
+        (Some(HIGH_UV), 0, RAILS_AT_REST[0]),
+    ] {
+        let mut card = Card::new();
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok());
+            let mut guard = voltage_guard();
+            let called = {
+                let mut post = session.post_start_write(transport, &mut guard).unwrap();
+                if let Some(target) = set_target {
+                    let mut set = volt_request(FUNC_VOLT_SET_VOLTAGE, target);
+                    assert_eq!(post.call(card, &mut set, 0), Ok(()));
+                }
+                card.rails_uv[usize::from(rail)] = uv;
+                let mut get = build_volt_rail_get_voltage_rpc(rail);
+                post.call(card, &mut get, 0)
+            };
+            assert_eq!(
+                called,
+                Err(Error::VoltageWindow),
+                "{set_target:?} {rail} {uv}"
+            );
+            assert_eq!(card.requests.len(), 4 + usize::from(set_target.is_some()));
+            assert!(!card.pmu_live);
+            assert!(session.distrusted());
+            assert!(!session.voltage_changed() && !session.unreadable());
+            assert!(!session.pmu_runs());
+            assert!(!transport.is_ready());
+            assert!(session.post_start_write(transport, &mut guard).is_err());
+            assert!(session.post_start(transport).is_err());
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!session.still_protected());
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn a_write_post_start_failure_shuts_the_transport_down_and_accepts_no_more() {
+    for (wrong, expected) in [
+        (Wrong::Refuses(3), Error::PmuFirmware),
+        (Wrong::NoReply(3), Error::Timeout),
+        (Wrong::Irregular(3), Error::PmuFirmware),
+        (Wrong::Halts(3), Error::PmuFirmware),
+        (Wrong::Event(3), Error::PmuFirmware),
+        (Wrong::TrailingRefused(3), Error::PmuFirmware),
+        (Wrong::Short(3), Error::PmuFirmware),
+    ] {
+        let mut card = Card::with(wrong);
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok(), "{wrong:?}");
+            let mut guard = voltage_guard();
+            let called = {
+                let mut post = session.post_start_write(transport, &mut guard).unwrap();
+                let mut request = clk_request(0x0a, 0x20);
+                post.call(card, &mut request, 0)
+            };
+            assert_eq!(called, Err(expected), "{wrong:?}");
+            assert_eq!(card.requests.len(), 4, "{wrong:?}");
+            assert!(!card.pmu_live, "{wrong:?}");
+            assert!(session.distrusted(), "{wrong:?}");
+            assert!(
+                !session.voltage_changed() && !session.unreadable(),
+                "{wrong:?}"
+            );
+            assert!(!session.pmu_runs(), "{wrong:?}");
+            assert!(!transport.is_ready(), "{wrong:?}");
+            assert!(
+                session.post_start_write(transport, &mut guard).is_err(),
+                "{wrong:?}"
+            );
+            assert!(session.post_start(transport).is_err(), "{wrong:?}");
+            assert_eq!(card.requests.len(), 4, "{wrong:?}");
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()), "{wrong:?}");
+            assert!(!session.still_protected(), "{wrong:?}");
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn a_write_session_writes_only_preencoded_surface_bytes_within_bounds() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        let called = {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let bytes = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+            assert_eq!(post.write_surface(card, 0x40, &bytes), Ok(()));
+            assert_eq!(card.surface_get(0x40), 0x4433_2211);
+            assert_eq!(card.surface_get(0x44), 0x8877_6655);
+            let stores = card.stores.len();
+            for (offset, bytes) in [
+                (0x40, &[][..]),
+                (0x40, &[0x11, 0x22, 0x33][..]),
+                (2, &[0xaa; 4][..]),
+                (SURFACE_BYTES as u32, &[0xaa; 4][..]),
+                ((SURFACE_BYTES - 4) as u32, &[0xaa; 8][..]),
+            ] {
+                assert_eq!(
+                    post.write_surface(card, offset, bytes),
+                    Err(Error::PmuFirmware)
+                );
+            }
+            assert_eq!(card.stores.len(), stores);
+            assert_eq!(card.surface_get(0x40), 0x4433_2211);
+            // A word that does not keep the write fails the session.
+            let address = card.translate(SURFACE_VA + 0x80);
+            card.stuck = Some(address);
+            post.write_surface(card, 0x80, &[0xaa; 4])
+        };
+        assert_eq!(called, Err(Error::Memory));
+        assert!(!transport.is_ready());
+        assert!(!card.pmu_live);
+        assert!(session.distrusted());
+        assert!(!session.voltage_changed() && !session.unreadable());
         transport.shut_down();
         assert_eq!(stop(card, session, Some(unload)), Ok(()));
         card.assert_restored();
