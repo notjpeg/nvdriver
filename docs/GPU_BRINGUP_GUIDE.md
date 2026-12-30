@@ -546,6 +546,7 @@ the driver proved the head was handed off.
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
 - `4c470020`: A Maxwell or Pascal GPU was not started, because no memory size could be measured. The value is register `0x100ce0`. On Pascal the size comes from this register, and 0 means that nothing initialized the card. On Maxwell the size comes from the FBPA registers and `0x100ce0` is only the second source: a healthy GTX 850M gives a PRI error (`0xbad.....`) there.
+- `43490010`..`43490014`: GP100 compute preemption (CILP) diagnostics with `gp100_signed_gr=1` and `gp100_cilp=1`; see [the table](#notes-of-gp100-compute-preemption-cilp).
 - `4c470301`..`4c470388`, but for the next entry: Signed start of a Tesla P100 (`gp100_signed_gr=1`); see [the table](#notes-of-the-signed-start-of-a-tesla-p100).
 - `4c470350`..`4c47035f`: Start of a Tesla P100 that no firmware initialized (`gp100_cold_post=1`). `4c47035d` is the result, `4c470351` the reason of a refusal; see [the tables](INSTALL.md#starting-a-tesla-p100-that-no-firmware-initialized).
 - `4c470440`..`4c470448`: The memory-controller words after such a start (`gp100_cold_fb`). `4c470440` is the result: the groups that were written (`7` = all), `80` when `gp100_cold_fb=128` only logged the words, or `0x1000` plus a code. `1001`, `1002`, `1003` and `1005`: a check refused, and nothing was written. `1004`: a register access failed, before, during or after the writes, so nothing, a part or everything was written. `4c470441` then names the register, and `4c470442` its value (the errno for `1004`).
@@ -576,6 +577,18 @@ A start with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) writes these notes, and
 | `4c470317` | The result of the unload firmware, which frees the region, and of the PMU's reset after it: `0` only when both succeeded, otherwise the error of the unload firmware, or of the PMU's reset when the unload succeeded. A nonzero value does not necessarily mean the unload firmware failed. There is a second one only after a failure. `4c470319` is also the error of the PMU's reset, when that failed. A `0` does not confirm that the region is free; check bit `8` of `4c470360`. |
 | `4c470344`..`4c47034b` | Memory regions 1 and 2, start and limit in units of 64 KiB, each before the start and after the stop. |
 | `4c470360` | The end of a stop: `0` when everything was put back. Otherwise the sum of what failed: `1` the reset of GR and PFIFO, `2` the MMU's buffers, `4` the PMU's reset or the unload firmware, `8` a region is still protected, `10` the engine enables, `20` a previous stop attempt did not stop the PMU firmware, `40` a voltage setting changed, `80` a voltage register did not read, or the card is gone. A second one is another try. |
+
+#### Notes of GP100 compute preemption (CILP)
+
+With [`gp100_signed_gr=1`](MODULE_PARAMETERS.md) and `gp100_cilp=1` (default off) on a Tesla P100 PCIe 16 GB, these notes show what the per-TSG MAIN image took. Values are hexadecimal.
+
+| Note | Meaning |
+|---|---|
+| `43490010` | A context's MAIN save counters at teardown: `cilp<<16 \| cta`, each saturated to 16 bits. The first 32 contexts of an activation write it. |
+| `43490011` | The same context's mode word (`0x84` read back) and WFI counter: `mode<<16 \| wfi`, saturated as above. |
+| `43490012` | A MAIN did not take the CILP mode word: `1` the CILP write failed and CTA was written, `2` the CTA write failed too (the context is not used). |
+| `43490013` | The save counters of a new context could not be zeroed (value: that counter's MAIN offset). |
+| `43490014` | FECS raised `CTXSW_INTR1` (CILP save done) and it was cleared (value: count; emitted for the first and every 1024th). |
 
 ---
 

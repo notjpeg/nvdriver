@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
@@ -71,6 +72,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_gp100_cilp() -> u32;
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -2518,6 +2520,31 @@ fn pramin_write_pair_checked_pci(
     restore.map_err(|st| (st, true))
 }
 
+/// Writes one PRAMIN word through the `0x1700` window and verifies the selected window, the
+/// flush, and the word readback before restoring the previous window. False when any step could
+/// not be confirmed, so a caller never leaves the MAIN field unverified.
+fn write_pramin_word_verified(
+    phys: u64,
+    value: u32,
+    mut read: impl FnMut(u64) -> Option<u32>,
+    mut write: impl FnMut(u64, u32) -> bool,
+    mut flush: impl FnMut() -> bool,
+) -> bool {
+    let Some(saved) = read(PRAMIN_WIN_REG).filter(|&v| v != u32::MAX && v >> 20 != 0xbad) else {
+        return false;
+    };
+    let window = (phys >> 16) as u32;
+    let data = PRAMIN_BASE + (phys & 0xffff);
+    let verified = write(PRAMIN_WIN_REG, window)
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && write(data, value)
+        && flush()
+        && read(PRAMIN_WIN_REG) == Some(window)
+        && read(data) == Some(value);
+    let restored = write(PRAMIN_WIN_REG, saved) && read(PRAMIN_WIN_REG) == Some(saved);
+    verified && restored
+}
+
 /// One legacy `NV_UFLUSH_*` operation: write 1 to `reg` and poll until the `mask` bits clear.
 /// An all-ones or `0xbad` read is not a completed flush.
 fn uflush_checked_pci(pci: *mut c_void, reg: u64, mask: u32) -> Result<(), NvStatus> {
@@ -2647,6 +2674,10 @@ pub struct LiveEngine {
     /// A GP100 whose FECS and GPCCS this driver started (`gp100_signed_gr`): `gr_ctx_vram`
     /// holds a golden image and channels can run. False on every other legacy chip.
     signed_gr: bool,
+    /// `gp100_cilp`: contexts whose save counters were noted at teardown in this activation.
+    cilp_teardown_notes: u32,
+    /// `gp100_cilp`: FECS CTXSW_INTR1 (CILP save done) interrupts cleared in this activation.
+    cilp_fecs_intr1: u32,
     /// Bytes allocated for the golden attribute CB; zero uses [`GOLDEN_ATTRIB_CB_SIZE`].
     golden_attrib_cb_bytes: u32,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
@@ -2997,6 +3028,8 @@ impl LiveEngine {
             shared_globals_retained_in_default: false,
             pending_runlist_reenable_mask: 0,
             signed_gr: false,
+            cilp_teardown_notes: 0,
+            cilp_fecs_intr1: 0,
             golden_attrib_cb_bytes: 0,
             tsg_gr_ctxs: KernelVec::new(),
             tsg_gr_mappings: KernelVec::new(),
@@ -4166,6 +4199,17 @@ impl LiveEngine {
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
         write.and(restore)
+    }
+
+    /// PRAMIN window write of one word whose selection, flush and readback all verify.
+    fn pramin_write32_verified(&self, phys: u64, value: u32) -> bool {
+        write_pramin_word_verified(
+            phys,
+            value,
+            |reg| self.read_pri_register(reg as u32),
+            |reg, word| self.write_pascal_register(reg, word).is_ok(),
+            || self.flush_bus_checked().is_ok(),
+        )
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
@@ -8706,6 +8750,8 @@ impl LiveEngine {
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
+        self.cilp_teardown_notes = 0;
+        self.cilp_fecs_intr1 = 0;
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
@@ -9970,6 +10016,10 @@ self.gr_golden_ready = false;
                 return Ok((slot.vram, main_sz));
             }
         }
+        let compute_preemption =
+            runlists.and_then(|rl| rl.gp107_compute_preemption(self.gpu_id, group_id));
+        // Resolve any already-pending CE retirement BEFORE selecting an inactive cached slot
+        // or allocating fresh VRAM from the monotonic internal arena.
         if self.scrub_ce.retire_pending
             && !runlists.is_some_and(|rl| self.stop_scrub_ce(rl))
         {
@@ -10009,7 +10059,7 @@ self.gr_golden_ready = false;
                     return Err(NvStatus(0x65));
                 }
             }
-            if !self.finish_cloned_context(vram) {
+            if !self.finish_cloned_context(vram, compute_preemption) {
                 // Kept inactive: the next bind rewrites it.
                 self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
                 return Err(NvStatus(0x65));
@@ -10067,7 +10117,7 @@ self.gr_golden_ready = false;
                 return Err(NvStatus(0x65));
             }
         }
-        if !self.finish_cloned_context(vram) {
+        if !self.finish_cloned_context(vram, compute_preemption) {
             let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
                 active: false,
                 retire_unconfirmed: false,
@@ -11148,7 +11198,13 @@ self.gr_golden_ready = false;
 
     /// Gives a copy of the GP100 golden image the header of a context that has not run yet, and
     /// reads it back. True, with nothing written, for every other chip.
-    fn finish_cloned_context(&self, vram: u64) -> bool {
+    ///
+    /// `0x84` starts at CTA (`1`) in the header, as before; CILP (`2`) overwrites it only when the
+    /// group asks for CILP and [`Self::gp100_cilp_on`] allows it. A CILP word that does not verify
+    /// is rewritten as a verified CTA (`1`), with note 0x43490012 (`1` when CTA verifies, `2` when
+    /// it does not). With CILP on, the four save-operation counters are zeroed for the new context.
+    fn finish_cloned_context(&self, vram: u64, mode: Option<ComputePreemptMode>) -> bool {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
         if !self.signed_gr {
             return true;
         }
@@ -11156,11 +11212,126 @@ self.gr_golden_ready = false;
         let written = header
             .iter()
             .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok());
-        written
+        if !(written
             && self.flush_bus_checked().is_ok()
             && header
                 .iter()
-                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
+                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value)))
+        {
+            return false;
+        }
+        let cilp_on = self.gp100_cilp_on();
+        if cilp_on {
+            self.zero_gp100_save_counters(vram);
+        }
+        if mode != Some(ComputePreemptMode::Cilp) || !cilp_on {
+            return true;
+        }
+        if self.pramin_write32_verified(
+            vram + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS,
+            ComputePreemptMode::Cilp as u32,
+        ) {
+            return true;
+        }
+        let cta = self.pramin_write32_verified(
+            vram + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS,
+            ComputePreemptMode::Cta as u32,
+        );
+        // SAFETY: `self.pci` is null or the engine's live adapter token; a note copies scalars.
+        unsafe { nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_FALLBACK, if cta { 1 } else { 2 }) };
+        cta
+    }
+
+    /// Whether this engine is a GP100 whose FECS and GPCCS this driver started: the signed
+    /// Pascal graphics owner (`gp100_signed_gr`).
+    fn is_signed_gp100(&self) -> bool {
+        self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) && self.has_signed_gr()
+    }
+
+    /// `gp100_cilp` is non-zero, the chip is a GP100, and the signed Pascal graphics owner runs
+    /// it (`nv_rs_core::gpu::pascal_cilp::cilp_allowed`). Off: every path is as before.
+    fn gp100_cilp_on(&self) -> bool {
+        nv_rs_core::gpu::pascal_cilp::cilp_allowed(
+            // SAFETY: `nv_rs_gp100_cilp` reads a scalar read-only module parameter.
+            unsafe { nv_rs_gp100_cilp() },
+            self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100),
+            self.has_signed_gr(),
+        )
+    }
+
+    /// Writes the effective compute preemption mode to a group's MAIN `0x84` through the verified
+    /// PRAMIN writer. CILP falls back to a verified CTA with note 0x43490012 and returns whether
+    /// the MAIN is left verified; a write that does not verify returns false.
+    fn gp107_program_main_compute_preemption(
+        &self,
+        main: u64,
+        mode: ComputePreemptMode,
+    ) -> bool {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let effective = cilp::main_compute_mode(mode, self.gp100_cilp_on());
+        let write = |mode: ComputePreemptMode| {
+            self.pramin_write32_verified(
+                main + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS,
+                mode as u32,
+            )
+        };
+        if effective != ComputePreemptMode::Cilp {
+            return write(effective);
+        }
+        if write(ComputePreemptMode::Cilp) {
+            return true;
+        }
+        let cta = write(ComputePreemptMode::Cta);
+        // SAFETY: `self.pci` is null or the engine's live adapter token; a note copies scalars.
+        unsafe { nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_FALLBACK, if cta { 1 } else { 2 }) };
+        cta
+    }
+
+    /// `gp100_cilp`: zero the MAIN save-operation counters of a new context (`0xd0..=0xdc`), so a
+    /// teardown note counts only its own saves. A failure costs that note its meaning (0x43490013).
+    fn zero_gp100_save_counters(&self, main: u64) {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+            if !self.pramin_write32_verified(main + offset, 0) {
+                // SAFETY: `self.pci` is null or the engine's live adapter token; a note copies scalars.
+                unsafe {
+                    nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_COUNTERS, offset as u32)
+                };
+                return;
+            }
+        }
+    }
+
+    /// `gp100_cilp`: note the save counters and the mode word (`0x84`, `0xd0..=0xdc`) of a group's
+    /// MAIN before its slot is released. Reads only; at most the first 32 contexts of an activation.
+    #[cold]
+    #[inline(never)]
+    fn note_gp100_cilp_teardown(&mut self, group: u32) {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        if !self.gp100_cilp_on() || self.cilp_teardown_notes >= cilp::NOTE_CILP_TEARDOWN_LIMIT {
+            return;
+        }
+        let Some(main) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+            .map(|ctx| ctx.vram)
+        else {
+            return;
+        };
+        self.cilp_teardown_notes += 1;
+        let read = |offset: u64| self.pramin_read32_checked(main + offset);
+        let (saves, mode_wfi) = cilp::teardown_note_values(
+            read(cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS),
+            read(cilp::MAIN_NUM_WFI_SAVE_OPS),
+            read(cilp::MAIN_NUM_CTA_SAVE_OPS),
+            read(cilp::MAIN_NUM_CILP_SAVE_OPS),
+        );
+        // SAFETY: `self.pci` is null or the engine's live adapter token; the notes copy scalars.
+        unsafe {
+            nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_SAVES, saves);
+            nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_MODE_WFI, mode_wfi);
+        }
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
@@ -13971,6 +14142,37 @@ self.gr_golden_ready = false;
         Ok(())
     }
 
+    /// `gp100_cilp`: clears a FECS `CTXSW_INTR1` ("CILP save done", nvgpu
+    /// `gp10b_gr_intr_handle_fecs_error`) at FECS and counts it (note 0x43490014, first and every
+    /// 1024th). Returns the PGRAPH bits worth an error line, with FECS_ERROR stripped only when
+    /// `CTXSW_INTR1` was the only FECS host bit. Off, or without FECS_ERROR: `gr_intr`.
+    fn clear_gp100_cilp_intr1(&mut self, gr_intr: u32) -> u32 {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        if gr_intr & cilp::PGRAPH_INTR_FECS_ERROR == 0 || !self.gp100_cilp_on() {
+            return gr_intr;
+        }
+        let host = self
+            .read_pri_register(cilp::FECS_HOST_INT_STATUS)
+            .unwrap_or(u32::MAX);
+        let Some(clear) = cilp::fecs_intr1_clear(gr_intr, host) else {
+            return gr_intr;
+        };
+        if self
+            .pci_write32_checked(u64::from(cilp::FECS_HOST_INT_CLEAR), clear)
+            .is_err()
+        {
+            return gr_intr;
+        }
+        self.cilp_fecs_intr1 = self.cilp_fecs_intr1.wrapping_add(1);
+        if self.cilp_fecs_intr1 % 1024 == 1 {
+            // SAFETY: `self.pci` is null or the engine's live adapter token; a note copies scalars.
+            unsafe {
+                nv_rs_bringup_note(self.pci, cilp::NOTE_CILP_FECS_INTR1, self.cilp_fecs_intr1)
+            };
+        }
+        cilp::gr_bits_after_intr1(gr_intr, host)
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`), PBDMA interrupts,
     /// GV100 non-replayable HUB MMU faults (`0x100e4c..0x100e60`), and PGRAPH interrupts/SW
     /// methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`), returning a [`PfifoPollOutcome`]
@@ -14029,6 +14231,9 @@ self.gr_golden_ready = false;
                 drained_zero = true;
                 break;
             }
+            // The original `gr_intr` still acknowledges PGRAPH_INTR below; the clear hook only
+            // removes the FECS CILP-save interrupt at its source and counts it.
+            self.clear_gp100_cilp_intr1(gr_intr);
             if (gr_intr & 0x10) != 0 {
                 let Ok(trap_addr) = self.pci_read32_checked(0x40_0704) else {
                     return outcome.combine(PfifoPollOutcome::RetryableIoError);
@@ -14722,6 +14927,46 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.present(gpu) && self.is_signed_gp100()
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        if !self.present(gpu) || !self.is_signed_gp100() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(self
+            .tsg_gr_ctxs
+            .iter()
+            .any(|ctx| ctx.active && ctx.group_id == group))
+    }
+
+    fn gp100_cilp(&self, gpu: u32) -> bool {
+        self.present(gpu) && self.gp100_cilp_on()
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        if !self.present(gpu) || !self.is_signed_gp100() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(ctx) = self
+            .tsg_gr_ctxs
+            .iter()
+            .find(|ctx| ctx.active && ctx.group_id == group)
+        else {
+            return status::INVALID_STATE;
+        };
+        if !self.gp107_program_main_compute_preemption(ctx.vram, mode) {
+            return status::INVALID_STATE;
+        }
+        status::OK
+    }
+
     fn timestamp(&mut self, _gpu: u32) -> [u32; 2] {
         for _ in 0..8 {
             let hi1 = self.rd32(TIMER_HI_REG);
@@ -15088,6 +15333,7 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        self.note_gp100_cilp_teardown(group);
         // The id can go to a new group.
         let (byte, bit) = Self::preempt_bit(group);
         self.preempt_overdue[byte] &= !bit;
@@ -18846,6 +19092,34 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.uses_pascal_runtime_ramfc(gpu))
+    }
+
+    fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
+        self.by_gpu(gpu)
+            .ok_or(status::NOT_SUPPORTED)?
+            .gp107_has_gr_main(gpu, group)
+    }
+
+    fn gp100_cilp(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu)
+            .is_some_and(|engine| engine.gp100_cilp(gpu))
+    }
+
+    fn gp107_write_compute_preemption(
+        &mut self,
+        gpu: u32,
+        group: u32,
+        mode: ComputePreemptMode,
+    ) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::INVALID_STATE, |engine| {
+                engine.gp107_write_compute_preemption(gpu, group, mode)
+            })
+    }
+
     fn timestamp(&mut self, gpu: u32) -> [u32; 2] {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.timestamp(gpu),
@@ -20040,6 +20314,10 @@ mod tests {
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
+    unsafe extern "C" {
+        fn fixture_gp100_cilp_set(value: u32);
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn pfifo_quarantine_preserves_pgraph_rearm_after_quiesce() {
@@ -20408,6 +20686,8 @@ mod tests {
         bus_flushes: usize,
         fail_bus_flush_after: Option<usize>,
         fail_write_phys: Option<u64>,
+        /// Exact physical word whose PRAMIN writes fail (unlike `fail_write_phys`, not `+ 4`).
+        fail_write_word_phys: Option<u64>,
         fail_write_remaining: Option<usize>,
         skip_fail_write_hits: usize,
         fail_read_phys: Option<u64>,
@@ -20496,6 +20776,7 @@ mod tests {
                 bus_flushes: 0,
                 fail_bus_flush_after: None,
                 fail_write_phys: None,
+                fail_write_word_phys: None,
                 fail_write_remaining: None,
                 skip_fail_write_hits: 0,
                 fail_read_phys: None,
@@ -20867,19 +21148,21 @@ mod tests {
             }
             if (PRAMIN_BASE..PRAMIN_BASE + 0x10_0000).contains(&offset) {
                 let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
-                if let Some(target) = self.fail_write_phys {
-                    if phys == target || phys == target + 4 {
-                        if self.skip_fail_write_hits > 0 {
-                            self.skip_fail_write_hits -= 1;
-                        } else if self.fail_write_remaining != Some(0) {
-                            if let Some(remaining) = &mut self.fail_write_remaining {
-                                *remaining -= 1;
-                            }
-                            if self.fail_pramin_win_read_after_write_fail {
-                                self.fail_pramin_win_read_armed = true;
-                            }
-                            return Err(status::INVALID_STATE);
+                let failing_phys = self.fail_write_word_phys == Some(phys)
+                    || self
+                        .fail_write_phys
+                        .is_some_and(|target| phys == target || phys == target + 4);
+                if failing_phys {
+                    if self.skip_fail_write_hits > 0 {
+                        self.skip_fail_write_hits -= 1;
+                    } else if self.fail_write_remaining != Some(0) {
+                        if let Some(remaining) = &mut self.fail_write_remaining {
+                            *remaining -= 1;
                         }
+                        if self.fail_pramin_win_read_after_write_fail {
+                            self.fail_pramin_win_read_armed = true;
+                        }
+                        return Err(status::INVALID_STATE);
                     }
                 }
                 if val == 0 {
@@ -42375,6 +42658,589 @@ mod tests {
         );
         assert!(eng.deactivate());
         assert!(!eng.has_signed_gr());
+        eng.clear_and_free();
+    }
+
+    struct Gp100CilpParam;
+
+    impl Gp100CilpParam {
+        fn set(value: u32) -> Self {
+            // SAFETY: the kernel-unit fixture stores one scalar module parameter value.
+            unsafe { fixture_gp100_cilp_set(value) };
+            Self
+        }
+    }
+
+    impl Drop for Gp100CilpParam {
+        fn drop(&mut self) {
+            // SAFETY: resets the same scalar so a test leaves the next one at the default.
+            unsafe { fixture_gp100_cilp_set(0) };
+        }
+    }
+
+    struct ModeRunlists(Option<ComputePreemptMode>);
+
+    impl RunlistOwner for ModeRunlists {
+        fn submit_runlist(&self, _engine: &mut dyn Engine, _gpu: u32, _rl: u32) -> NvStatus {
+            status::OK
+        }
+        fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+            self.0
+        }
+    }
+
+    fn activate_signed_gp100(mock: &MockPraminGuard, gpu_id: u32) -> LiveEngine {
+        use nv_rs_core::gpu::gr_golden as gg;
+        mock.with(|m| {
+            m.fecs_golden_ok = true;
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_BASE),
+                (GOLDEN_BUNDLE_CB_VA >> 8) as u32,
+            );
+            m.plain_regs.insert(
+                u64::from(gg::SCC_RM_BUNDLE_CB_SIZE),
+                0x8000_0000 | GOLDEN_BUNDLE_CB_SIZE >> 8,
+            );
+        });
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut eng = LiveEngine::new();
+        with_gp100_graphics(|graphics| {
+            assert_eq!(
+                eng.activate_legacy(gpu_id, mock.pci(), gp100, 0x2600, 1 << 32, false, Some(graphics)),
+                Ok(())
+            );
+        });
+        eng
+    }
+
+    fn synthetic_signed_gp100(mock: &MockPraminGuard, vram: u64) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 7;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        eng.signed_gr = true;
+        assert!(
+            eng.tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: true,
+                    retire_unconfirmed: false,
+                    release_requested: false,
+                    join_recovery_pending: false,
+                    group_id: 3,
+                    vram,
+                })
+                .is_some()
+        );
+        eng
+    }
+
+    #[test]
+    fn signed_gp100_cilp_clone_stamps_cilp_and_zeroes_save_counters() {
+        use nv_rs_core::gpu::{gr_golden as gg, pascal_cilp as cilp};
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let expected = eng.vram_cursor - 0x3000;
+        let (vram, size) = eng
+            .gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp)))
+            .unwrap();
+        assert_eq!((vram, size), (expected, 0x3000));
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                let expected = if offset == cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS {
+                    2
+                } else {
+                    value
+                };
+                assert_eq!(
+                    m.vram.get(&(vram + offset)).copied().unwrap_or(0),
+                    expected,
+                    "{offset:#x}"
+                );
+            }
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                assert_eq!(
+                    m.vram.get(&(vram + offset)).copied().unwrap_or(0),
+                    0,
+                    "{offset:#x}"
+                );
+            }
+            assert!(m.bus_flushes > 0);
+        });
+        assert!(take_test_notes().is_empty());
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_clone_falls_back_to_cta_on_failed_write() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        let expected = eng.vram_cursor - 0x3000;
+        mock.with(|m| {
+            m.fail_write_word_phys = Some(expected + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS);
+            m.skip_fail_write_hits = 2;
+            m.fail_write_remaining = Some(1);
+        });
+        let (vram, _) = eng
+            .gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp)))
+            .unwrap();
+        assert_eq!(vram, expected);
+        mock.with(|m| {
+            assert_eq!(
+                m.vram
+                    .get(&(vram + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS))
+                    .copied(),
+                Some(1)
+            );
+        });
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FALLBACK, 1)]);
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_clone_falls_back_to_cta_on_failed_readback() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        let expected = eng.vram_cursor - 0x3000;
+        mock.with(|m| {
+            m.ones_read_phys = Some(expected + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS);
+            m.ones_read_skip = 1;
+            m.ones_read_remaining = 1;
+        });
+        let (vram, _) = eng
+            .gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp)))
+            .unwrap();
+        assert_eq!(vram, expected);
+        mock.with(|m| {
+            assert_eq!(
+                m.vram
+                    .get(&(vram + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS))
+                    .copied(),
+                Some(1)
+            );
+        });
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FALLBACK, 1)]);
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_clone_fails_closed_when_cta_fallback_fails() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        let expected = eng.vram_cursor - 0x3000;
+        mock.with(|m| {
+            m.fail_write_word_phys = Some(expected + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS);
+            m.skip_fail_write_hits = 2;
+            m.fail_write_remaining = None;
+        });
+        assert_eq!(
+            eng.gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp))),
+            Err(NvStatus(0x65))
+        );
+        mock.with(|m| {
+            assert_eq!(
+                m.vram
+                    .get(&(expected + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS))
+                    .copied(),
+                Some(1)
+            );
+        });
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FALLBACK, 2)]);
+        assert!(eng.tsg_gr_ctxs.iter().all(|ctx| !ctx.active));
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_clone_notes_failed_counter_zero() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let expected = eng.vram_cursor - 0x3000;
+        mock.with(|m| {
+            m.fail_write_word_phys = Some(expected + cilp::MAIN_NUM_WFI_SAVE_OPS);
+            m.skip_fail_write_hits = 1;
+            m.fail_write_remaining = None;
+        });
+        let (vram, _) = eng
+            .gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp)))
+            .unwrap();
+        assert_eq!(vram, expected);
+        assert_eq!(
+            take_test_notes(),
+            [(cilp::NOTE_CILP_COUNTERS, cilp::MAIN_NUM_WFI_SAVE_OPS as u32)]
+        );
+        mock.with(|m| {
+            assert_eq!(
+                m.vram
+                    .get(&(vram + cilp::MAIN_COMPUTE_PREEMPTION_OPTIONS))
+                    .copied(),
+                Some(2)
+            );
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                assert_eq!(
+                    m.vram.get(&(vram + offset)).copied(),
+                    Some(0xdead),
+                    "{offset:#x}"
+                );
+            }
+        });
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_off_keeps_the_clone_header_and_counters() {
+        use nv_rs_core::gpu::{gr_golden as gg, pascal_cilp as cilp};
+        let _param = Gp100CilpParam::set(0);
+        let mock = MockPraminGuard::install();
+        let mut eng = activate_signed_gp100(&mock, 7);
+        let _ = take_test_notes();
+        assert!(!eng.gp100_cilp(7));
+        assert!(eng.uses_pascal_runtime_ramfc(7));
+        let golden = eng.gr_ctx_vram;
+        mock.with(|m| {
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                m.vram.insert(golden + offset, 0xdead);
+            }
+        });
+        let expected = eng.vram_cursor - 0x3000;
+        let (vram, _) = eng
+            .gr_context_buffer_for_group(3, &ModeRunlists(Some(ComputePreemptMode::Cilp)))
+            .unwrap();
+        assert_eq!(vram, expected);
+        mock.with(|m| {
+            for (offset, value) in gg::gp100::CLONED_CONTEXT_HEADER {
+                assert_eq!(
+                    m.vram.get(&(vram + offset)).copied().unwrap_or(0),
+                    value,
+                    "{offset:#x}"
+                );
+            }
+            for offset in cilp::MAIN_SAVE_OP_COUNTERS {
+                assert_eq!(
+                    m.vram.get(&(vram + offset)).copied(),
+                    Some(0xdead),
+                    "{offset:#x}"
+                );
+            }
+        });
+        assert!(take_test_notes().is_empty());
+        assert!(eng.deactivate());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_hooks_gate_on_param_and_signed_owner() {
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = synthetic_signed_gp100(&mock, 0x10_0000);
+        assert!(eng.gp100_cilp(7));
+        assert!(!eng.gp100_cilp(8));
+        assert!(eng.uses_pascal_runtime_ramfc(7));
+        assert!(!eng.uses_pascal_runtime_ramfc(8));
+        assert_eq!(eng.gp107_has_gr_main(7, 3), Ok(true));
+        assert_eq!(eng.gp107_has_gr_main(7, 4), Ok(false));
+
+        eng.signed_gr = false;
+        assert!(!eng.gp100_cilp(7));
+        assert!(!eng.uses_pascal_runtime_ramfc(7));
+        assert_eq!(eng.gp107_has_gr_main(7, 3), Err(status::NOT_SUPPORTED));
+
+        eng.signed_gr = true;
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        assert!(!eng.gp100_cilp(7));
+        assert!(!eng.uses_pascal_runtime_ramfc(7));
+        assert_eq!(eng.gp107_has_gr_main(7, 3), Err(status::NOT_SUPPORTED));
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cta),
+            status::NOT_SUPPORTED
+        );
+        eng.clear_and_free();
+
+        let mut pool = LiveEnginePool::new();
+        {
+            let e = &mut pool.engines[0];
+            e.active = true;
+            e.gpu_id = 7;
+            e.pci = mock.pci();
+            e.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+            e.signed_gr = true;
+            assert!(
+                e.tsg_gr_ctxs
+                    .push(TsgGrCtx {
+                        active: true,
+                        retire_unconfirmed: false,
+                        release_requested: false,
+                        join_recovery_pending: false,
+                        group_id: 3,
+                        vram: 0x10_0000,
+                    })
+                    .is_some()
+            );
+        }
+        assert!(pool.uses_pascal_runtime_ramfc(7));
+        assert!(pool.gp100_cilp(7));
+        assert_eq!(pool.gp107_has_gr_main(7, 3), Ok(true));
+        assert_eq!(
+            pool.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cta),
+            status::OK
+        );
+        mock.with(|m| {
+            assert_eq!(m.vram.get(&0x10_0084).copied(), Some(1));
+        });
+        assert!(!pool.gp100_cilp(8));
+        assert!(!pool.uses_pascal_runtime_ramfc(8));
+        assert_eq!(pool.gp107_has_gr_main(8, 3), Err(status::NOT_SUPPORTED));
+        assert_eq!(
+            pool.gp107_write_compute_preemption(8, 3, ComputePreemptMode::Cta),
+            status::INVALID_STATE
+        );
+        pool.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_write_hook_verifies_and_falls_back_to_cta() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = synthetic_signed_gp100(&mock, 0x10_0000);
+        let _ = take_test_notes();
+
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cta),
+            status::OK
+        );
+        mock.with(|m| assert_eq!(m.vram.get(&0x10_0084).copied(), Some(1)));
+
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cilp),
+            status::OK
+        );
+        mock.with(|m| assert_eq!(m.vram.get(&0x10_0084).copied(), Some(2)));
+        assert!(take_test_notes().is_empty());
+
+        // Parameter off maps CILP to CTA without a fallback note.
+        // SAFETY: scalar fixture reset is restored by `_param` on drop.
+        unsafe { fixture_gp100_cilp_set(0) };
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cilp),
+            status::OK
+        );
+        mock.with(|m| assert_eq!(m.vram.get(&0x10_0084).copied(), Some(1)));
+        assert!(take_test_notes().is_empty());
+
+        // SAFETY: scalar fixture restored by `_param` on drop.
+        unsafe { fixture_gp100_cilp_set(1) };
+        mock.with(|m| {
+            m.fail_write_phys = Some(0x10_0084);
+            m.fail_write_remaining = Some(1);
+        });
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cilp),
+            status::OK
+        );
+        mock.with(|m| assert_eq!(m.vram.get(&0x10_0084).copied(), Some(1)));
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FALLBACK, 1)]);
+
+        mock.with(|m| {
+            m.fail_write_phys = Some(0x10_0084);
+            m.fail_write_remaining = None;
+        });
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cilp),
+            status::INVALID_STATE
+        );
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FALLBACK, 2)]);
+
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_write_remaining = None;
+        });
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 4, ComputePreemptMode::Cta),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            eng.gp107_write_compute_preemption(8, 3, ComputePreemptMode::Cta),
+            status::NOT_SUPPORTED
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_teardown_notes_read_mode_and_save_counters() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = synthetic_signed_gp100(&mock, 0x10_0000);
+        mock.with(|m| {
+            m.vram.insert(0x10_0084, 2);
+            m.vram.insert(0x10_00d0, 0x1_0000);
+            m.vram.insert(0x10_00d4, 3);
+            m.vram.insert(0x10_00d8, 7);
+            m.vram.insert(0x10_00dc, 40);
+        });
+        let _ = take_test_notes();
+        eng.method_buffers_free(7, 3);
+        assert_eq!(
+            take_test_notes(),
+            [
+                (cilp::NOTE_CILP_SAVES, 40 << 16 | 3),
+                (cilp::NOTE_CILP_MODE_WFI, 2 << 16 | 0xffff),
+            ]
+        );
+        nv_rs_core::rmapi::channel::Engine::release_group_rm_gr_ctx(
+            &mut eng,
+            7,
+            3,
+            &IdleRunlists,
+        );
+        assert!(eng.tsg_gr_ctxs.iter().all(|ctx| !ctx.active || ctx.group_id != 3));
+
+        assert!(
+            eng.tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: true,
+                    retire_unconfirmed: false,
+                    release_requested: false,
+                    join_recovery_pending: false,
+                    group_id: 4,
+                    vram: 0x10_1000,
+                })
+                .is_some()
+        );
+        eng.cilp_teardown_notes = cilp::NOTE_CILP_TEARDOWN_LIMIT;
+        let _ = take_test_notes();
+        eng.method_buffers_free(7, 4);
+        assert!(take_test_notes().is_empty());
+
+        eng.cilp_teardown_notes = 0;
+        assert!(
+            eng.tsg_gr_ctxs
+                .push(TsgGrCtx {
+                    active: true,
+                    retire_unconfirmed: false,
+                    release_requested: false,
+                    join_recovery_pending: false,
+                    group_id: 5,
+                    vram: 0x10_2000,
+                })
+                .is_some()
+        );
+        // SAFETY: scalar fixture reset by `_param` on drop.
+        unsafe { fixture_gp100_cilp_set(0) };
+        eng.method_buffers_free(7, 5);
+        assert!(take_test_notes().is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_intr1_clear_counts_and_strips_only_solo_host_bit() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = synthetic_signed_gp100(&mock, 0x10_0000);
+        mock.with(|m| m.plain_regs.insert(u64::from(cilp::FECS_HOST_INT_STATUS), 0x2));
+        let _ = take_test_notes();
+
+        let bits = eng.clear_gp100_cilp_intr1(cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        assert_eq!(bits, 0x10);
+        mock.with(|m| {
+            assert!(m.reg_writes.contains(&(u64::from(cilp::FECS_HOST_INT_CLEAR), 0x2)));
+        });
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FECS_INTR1, 1)]);
+
+        // Another FECS host bit keeps FECS_ERROR in the error bits; the count still rises.
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(cilp::FECS_HOST_INT_STATUS), 0x3);
+            m.reg_writes.clear();
+        });
+        let bits = eng.clear_gp100_cilp_intr1(cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        assert_eq!(bits, cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        mock.with(|m| {
+            assert!(m.reg_writes.contains(&(u64::from(cilp::FECS_HOST_INT_CLEAR), 0x2)));
+        });
+        assert!(take_test_notes().is_empty());
+
+        // No CTXSW_INTR1 bit: no clear and no count.
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(cilp::FECS_HOST_INT_STATUS), 0x1);
+            m.reg_writes.clear();
+        });
+        let bits = eng.clear_gp100_cilp_intr1(cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        assert_eq!(bits, cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        mock.with(|m| {
+            assert!(!m.reg_writes.contains(&(u64::from(cilp::FECS_HOST_INT_CLEAR), 0x2)));
+        });
+        assert_eq!(eng.cilp_fecs_intr1, 2);
+
+        // Parameter off leaves the interrupt untouched.
+        mock.with(|m| m.plain_regs.insert(u64::from(cilp::FECS_HOST_INT_STATUS), 0x2));
+        // SAFETY: scalar fixture reset by `_param` on drop.
+        unsafe { fixture_gp100_cilp_set(0) };
+        let bits = eng.clear_gp100_cilp_intr1(cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        assert_eq!(bits, cilp::PGRAPH_INTR_FECS_ERROR | 0x10);
+        assert_eq!(eng.cilp_fecs_intr1, 2);
+
+        // SAFETY: scalar fixture reset by `_param` on drop.
+        unsafe { fixture_gp100_cilp_set(1) };
+        eng.cilp_fecs_intr1 = 1024;
+        let _ = take_test_notes();
+        assert_eq!(
+            eng.clear_gp100_cilp_intr1(cilp::PGRAPH_INTR_FECS_ERROR),
+            0
+        );
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FECS_INTR1, 1025)]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn signed_gp100_cilp_intr1_service_clears_before_ack() {
+        use nv_rs_core::gpu::pascal_cilp as cilp;
+        let _param = Gp100CilpParam::set(1);
+        let mock = MockPraminGuard::install();
+        let mut eng = synthetic_signed_gp100(&mock, 0x10_0000);
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [cilp::PGRAPH_INTR_FECS_ERROR, 0].into());
+            m.plain_regs.insert(u64::from(cilp::FECS_HOST_INT_STATUS), 0x2);
+        });
+        let _ = take_test_notes();
+        eng.service_interrupts();
+        mock.with(|m| {
+            assert!(m.reg_writes.contains(&(u64::from(cilp::FECS_HOST_INT_CLEAR), 0x2)));
+            assert!(m.reg_writes.contains(&(0x40_0100, cilp::PGRAPH_INTR_FECS_ERROR)));
+        });
+        assert_eq!(take_test_notes(), [(cilp::NOTE_CILP_FECS_INTR1, 1)]);
         eng.clear_and_free();
     }
 

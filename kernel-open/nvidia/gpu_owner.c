@@ -272,6 +272,10 @@ static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
 MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04 and saving a golden graphics context so channels can run (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+static unsigned int gp100_cilp;
+module_param(gp100_cilp, uint, 0400);
+MODULE_PARM_DESC(gp100_cilp, "Tesla P100 (GP100) signed runtime only: 1 = give CUDA contexts the compute preemption mode they ask for, CILP (instruction level), instead of CTA (thread block). The context's MAIN image gets compute mode 2 at 0x84 and its save counters 0xd0..0xdc are zeroed; no preemption buffer is added. A MAIN that does not take CILP runs CTA (note 43490012). The first 32 contexts of an activation log their save counters at teardown (notes 43490010 and 43490011); a FECS CILP-save-done interrupt is cleared and counted (note 43490014). Other GPUs and 0 = CTA as before (default: 0)");
+unsigned int nv_rs_gp100_cilp(void) { return gp100_cilp; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
 static bool nv_rs_going_down(void)
