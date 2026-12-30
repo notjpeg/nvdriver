@@ -2,10 +2,10 @@
 //! IMEM/DMEM scrub wait, [`gp100_gr_init::init`] and the post-reset GR/PFIFO fault-state cleanup
 //! of stock `_nv033468rm` / `_nv033167rm`.
 //!
-//! This is a pure [`Io`] sequence: it has no hardware caller yet and touches no register outside
-//! the passed `Io`. The caller holds runlist scheduling and owns the FECS/GPCCS re-bootstrap after
-//! this returns. Clock overrides, PMU firmware, voltage, golden context and PFIFO scheduling
-//! (`0x2630`) are untouched.
+//! This is a pure [`Io`] sequence and touches no register outside the passed `Io`. The signed
+//! GP100 runtime reaches it through `gp100_secure_boot::reset_graphics` (`SignedGr::reset_gr`); the
+//! caller holds runlist scheduling and owns the FECS/GPCCS re-bootstrap after this returns. Clock
+//! overrides, PMU firmware, voltage, golden context and PFIFO scheduling (`0x2630`) are untouched.
 use super::bar0_poll::checked;
 use super::gp100_gr_init::{self, read, wait, Topology};
 use super::gr_golden::{Io, GENERIC, GR_CUR_CTX, PMC_ENABLE};

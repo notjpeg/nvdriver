@@ -1014,3 +1014,57 @@ fn a_release_that_works_at_the_second_try_is_no_error() {
         }
     });
 }
+
+/// A register host that records whether anything was written.
+#[derive(Default)]
+struct RecordingHost {
+    writes: u32,
+    reads: u32,
+    clock: u64,
+}
+
+impl RegisterIo for RecordingHost {
+    fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+        self.reads += 1;
+        Ok(0)
+    }
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+impl Host for RecordingHost {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.clock += u64::from(microseconds) * 1000;
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        self.clock
+    }
+    fn tick(&mut self) {
+        self.clock += 4_000_000;
+    }
+    fn note(&mut self, _: u32, _: u32) {}
+}
+
+#[test]
+fn a_gr_reset_requires_a_running_session_before_touching_the_transport_or_registers() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut transport = Transport::for_pascal();
+        let mut io = InitIo::new();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        assert!(transport.is_ready());
+        let mut gr = running_with_transport(firmware, transport);
+        let mut card = RecordingHost::default();
+        let rc = gr.reset_gr(&mut card, ptr::null_mut());
+        assert_eq!(rc, Error::PmuFirmware.errno());
+        assert_eq!((card.reads, card.writes), (0, 0));
+        // The retained transport and the session are left for teardown.
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        assert!(!gr.pmu.as_ref().session.distrusted());
+        assert!(!gr.pmu.as_ref().session.unreadable());
+        gr.shut_down_transport();
+        assert!(!gr.pmu.as_ref().transport.is_ready());
+    });
+}

@@ -1219,6 +1219,40 @@ pub(crate) fn stop(pci: *mut c_void) {
     // a failed close keeps the entry claimed: the handlers may still point at it
 }
 
+/// After a GR reset: re-arms the MSI (`0x88704 = 0`) and re-asserts the owned PMC non-stall and
+/// stall enables if the GP100 events entry is on and healthy. Only bits this activation owns are
+/// written; a stopped, tripped (storm guard) or stall-off entry is left off, and a parked stall
+/// bit stays masked for `MC_SERVICE_INTERRUPTS` ([`kick_parked`]). Foreign stall bits are never
+/// touched. A no-op when events were not started for `pci`.
+#[inline(never)]
+pub(crate) fn rearm_after_gr_reset(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    let _lock = EventsLock::acquire();
+    let pci = e.pci();
+    if pci.is_null()
+        || !e.on.load(Ordering::Acquire)
+        || e.tripped.load(Ordering::Acquire)
+        || e.stall_off.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let mut io = Io(pci);
+    io.wr(ns::MSI_REARM, 0);
+    let nonstall = e.nonstall.load(Ordering::Acquire);
+    if nonstall != 0 {
+        io.wr(ns::PMC_INTR_EN_SET_NONSTALL, nonstall);
+    }
+    let owned_stall = e.owned_stall_mask();
+    if owned_stall != 0 && !e.stall_parked.load(Ordering::Acquire) {
+        io.wr(ns::PMC_INTR_EN_SET_STALL, owned_stall);
+    }
+}
+
 /// `MC_SERVICE_INTERRUPTS` (`rmapi_node.rs`), right after its service, with the RM API node lock
 /// held: a GP100 stall bit that was left masked (busy lock, round limit) is serviced and enabled
 /// again. Without this, a parked bit stayed masked until the module was unloaded, and every later

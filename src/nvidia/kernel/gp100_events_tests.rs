@@ -676,3 +676,87 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
     let _lock = EventsLock::acquire();
     release(e);
 }
+
+#[test]
+fn rearm_after_gr_reset_reasserts_owned_enables_and_masks_fail_closed() {
+    let f = TestFixture::new(24, mode::NONSTALL | mode::GR_STALL);
+    program_valid_ptop(f.pci);
+    start(f.pci);
+    let (nonstall, stall) = {
+        let _lock = EventsLock::acquire();
+        let e = find(f.pci).unwrap();
+        (e.owned_nonstall_mask(), e.owned_stall_mask())
+    };
+    assert!(nonstall != 0 && stall != 0);
+
+    // The GR reset / servicer mask clears both PMC enable banks.
+    let mut io = Io(f.pci);
+    io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, nonstall);
+    io.wr(ns::PMC_INTR_EN_CLEAR_STALL, stall);
+    assert_eq!(io.rd(ns::PMC_INTR_EN_NONSTALL) & nonstall, 0);
+    assert_eq!(io.rd(ns::PMC_INTR_EN_STALL) & stall, 0);
+
+    // SAFETY: single-threaded host fixture log reset before the helper runs.
+    unsafe { fixture_access_reset() };
+    rearm_after_gr_reset(f.pci);
+    let log = access_log();
+    let wrote = |offset: u32, value: u32| {
+        log.iter()
+            .any(|&(kind, off, val)| kind == b'w' as u32 && off == u64::from(offset) && val == value)
+    };
+    assert!(wrote(ns::MSI_REARM, 0), "MSI is re-armed");
+    assert!(wrote(ns::PMC_INTR_EN_SET_NONSTALL, nonstall));
+    assert!(wrote(ns::PMC_INTR_EN_SET_STALL, stall));
+    let mut io = Io(f.pci);
+    assert_eq!(io.rd(ns::PMC_INTR_EN_NONSTALL) & nonstall, nonstall);
+    assert_eq!(io.rd(ns::PMC_INTR_EN_STALL) & stall, stall);
+
+    // Storm guard tripped: fail closed, no write at all.
+    {
+        let _lock = EventsLock::acquire();
+        let e = find(f.pci).unwrap();
+        e.tripped.store(true, Ordering::Release);
+    }
+    // SAFETY: single-threaded host fixture log reset.
+    unsafe { fixture_access_reset() };
+    rearm_after_gr_reset(f.pci);
+    assert!(access_log().iter().all(|a| a.0 == b'r' as u32));
+
+    // Stall service turned off: also stays off.
+    {
+        let _lock = EventsLock::acquire();
+        let e = find(f.pci).unwrap();
+        e.tripped.store(false, Ordering::Release);
+        e.stall_off.store(true, Ordering::Release);
+    }
+    // SAFETY: single-threaded host fixture log reset.
+    unsafe { fixture_access_reset() };
+    rearm_after_gr_reset(f.pci);
+    assert!(access_log().iter().all(|a| a.0 == b'r' as u32));
+
+    // A parked stall bit stays masked for MC_SERVICE_INTERRUPTS; non-stall and MSI return.
+    {
+        let _lock = EventsLock::acquire();
+        let e = find(f.pci).unwrap();
+        e.stall_off.store(false, Ordering::Release);
+        e.stall_parked.store(true, Ordering::Release);
+    }
+    // SAFETY: single-threaded host fixture log reset.
+    unsafe { fixture_access_reset() };
+    rearm_after_gr_reset(f.pci);
+    let log = access_log();
+    assert!(log.iter().any(|&(kind, off, value)| {
+        kind == b'w' as u32 && off == u64::from(ns::PMC_INTR_EN_SET_NONSTALL) && value == nonstall
+    }));
+    assert!(!log.iter().any(|&(kind, off, _)| {
+        kind == b'w' as u32 && off == u64::from(ns::PMC_INTR_EN_SET_STALL)
+    }));
+
+    // Stopped or unknown entry: no-op; null token is ignored.
+    stop(f.pci);
+    // SAFETY: single-threaded host fixture log reset.
+    unsafe { fixture_access_reset() };
+    rearm_after_gr_reset(f.pci);
+    rearm_after_gr_reset(core::ptr::null_mut());
+    assert!(access_log().is_empty());
+}
