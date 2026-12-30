@@ -2554,6 +2554,25 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+/// The PWR_DEVICE poll mask shared by GV100 and GP100: every non-physical channel of
+/// `mask`, plus each physical channel `i` (of `n`) for which `polled(i)` is true. The
+/// caller reads the sensor behind each physical channel.
+pub(super) fn pwr_poll_mask(
+    mask: u32,
+    phys_mask: u32,
+    n: usize,
+    mut polled: impl FnMut(usize) -> Option<bool>,
+) -> Option<u32> {
+    let mut out = mask & !phys_mask;
+    for i in 0..n {
+        let bit = 1u32 << i;
+        if phys_mask & bit != 0 && polled(i)? {
+            out |= bit;
+        }
+    }
+    Some(out)
+}
+
 // _nv051697rm builds the polling mask through each channel's +0x60 callback.
 // The ROM-only inputs are described in stock divergence SD-74.
 fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
@@ -2564,27 +2583,20 @@ fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
     // The polling callback only needs the sensor type and I2C slot.
     let devices = RomRows::new(vb.rom.get(devices..)?, 3, 2, 4, 2)?;
     let mut i2c_devices = None;
-    let mut mask = channels.mask & !channels.phys_mask;
-    for i in 0..channels.n {
-        let bit = 1 << i;
-        if channels.phys_mask & bit == 0 {
-            continue;
-        }
+    pwr_poll_mask(channels.mask, channels.phys_mask, channels.n, |i| {
         let channel = channels.channel_offset(i);
         let index = usize::from(vb.b(channel + 14)?);
         // _nv015452rm forwards the query to the underlying device. The
         // INA3221 channels, including Quadro's channel 10, are polled.
         let device = devices.at(index)?;
-        if pwr_sensor_class(device[0]) == 1 {
-            if i2c_devices.is_none() {
-                i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
-            }
-            if i2c_devices.as_ref()?.at(usize::from(device[1]))?[0] == 0x4e {
-                mask |= bit;
-            }
+        if pwr_sensor_class(device[0]) != 1 {
+            return Some(false);
         }
-    }
-    Some(mask)
+        if i2c_devices.is_none() {
+            i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
+        }
+        Some(i2c_devices.as_ref()?.at(usize::from(device[1]))?[0] == 0x4e)
+    })
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
