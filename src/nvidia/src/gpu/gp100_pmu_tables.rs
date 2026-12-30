@@ -2,8 +2,9 @@
 //! builds from the card's VBIOS, plus their request and copy-out metadata.
 //!
 //! Scope: pure VBIOS encoding only. Nothing here touches a GPU register or a
-//! PMU transport, and there is no caller yet. The VOLT/THERM/CLK super-surface
-//! groups and Stage 5 upload wiring are not implemented here.
+//! PMU transport, and there is no caller yet. The VOLT/THERM/CLK metadata,
+//! VBIOS-shape validator and refusal-only encoder hooks live in
+//! `gp100_pmu_volt_therm_clk`; Stage 5 upload wiring is not implemented.
 //!
 //! Evidence: [O] — the group layouts, surface offsets and constants were
 //! matched against the stock super-surface of Tesla P100-PCIE-16GB boards
