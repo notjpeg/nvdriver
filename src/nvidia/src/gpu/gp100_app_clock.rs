@@ -153,9 +153,7 @@ pub fn read_enable(params: &[u8]) -> Option<bool> {
 /// with no limit set, when both are 2379: which value it carries after `-ac` is inferred.)
 /// False when `out` is shorter than `CONTROL_BYTES`; `out` is then untouched.
 pub fn vpstates_control(out: &mut [u8], requested_mhz2: u16) -> bool {
-    let default = out
-        .get(DEFAULT_FLAG_OFFSET..DEFAULT_FLAG_OFFSET + 4)
-        .is_some_and(|word| word == 1u32.to_le_bytes());
+    let default = crate::le::get::u32(out, DEFAULT_FLAG_OFFSET) == Some(1);
     if crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(out) != crate::rmapi::status::OK {
         return false;
     }
