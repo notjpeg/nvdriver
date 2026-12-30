@@ -356,6 +356,14 @@ static bool gp100_pmu_survey;
 module_param(gp100_pmu_survey, bool, 0400);
 MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs gp100_signed_gr=1; no clock, voltage or table writes; default: 0)");
 bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
+static bool gp100_plan;
+module_param(gp100_plan, bool, 0400);
+MODULE_PARM_DESC(gp100_plan, "Opt in to the Tesla P100 (10de:15f8) application clock plan over the running signed PMU session and its guarded P100 clock/voltage move path (needs gp100_signed_gr=1; direct VOLT/CLK RPC path only, no unproven VOLT/THERM/CLK board-table upload; holds the measured boot rail voltages and never moves above the measured boot rung (no rail-raise path); bounded 4.5 s arrival watch per move; not validated on hardware yet; default: 0)");
+bool nv_rs_gp100_plan(void) { return gp100_plan; }
+static bool gp100_pwr_cap;
+module_param(gp100_pwr_cap, bool, 0400);
+MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power cap governor (needs gp100_plan=1, gp100_signed_gr=1, a live board-power poll reading and the guarded move path; enforces -pl as a clock-rung ceiling never below the floor rung, never writes a power-limit or voltage register; default: 0)");
+bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 static unsigned int gp100_cilp;
 module_param(gp100_cilp, uint, 0400);
 MODULE_PARM_DESC(gp100_cilp, "Tesla P100 (GP100) signed runtime only: 1 = give CUDA contexts the compute preemption mode they ask for, CILP (instruction level), instead of CTA (thread block). The context's MAIN image gets compute mode 2 at 0x84 and its save counters 0xd0..0xdc are zeroed; no preemption buffer is added. A MAIN that does not take CILP runs CTA (note 43490012). The first 32 contexts of an activation log their save counters at teardown (notes 43490010 and 43490011); a FECS CILP-save-done interrupt is cleared and counted (note 43490014). Other GPUs and 0 = CTA as before (default: 0)");

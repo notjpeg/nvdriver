@@ -2813,6 +2813,12 @@ bool nv_rs_gp100_pmu_i2c(void) { return fixture_gp100_pmu_i2c; }
 static bool fixture_gp100_pmu_survey;
 void fixture_gp100_pmu_survey_set(bool on) { fixture_gp100_pmu_survey = on; }
 bool nv_rs_gp100_pmu_survey(void) { return fixture_gp100_pmu_survey; }
+static bool fixture_gp100_plan;
+void fixture_gp100_plan_set(bool on) { fixture_gp100_plan = on; }
+bool nv_rs_gp100_plan(void) { return fixture_gp100_plan; }
+static bool fixture_gp100_pwr_cap;
+void fixture_gp100_pwr_cap_set(bool on) { fixture_gp100_pwr_cap = on; }
+bool nv_rs_gp100_pwr_cap(void) { return fixture_gp100_pwr_cap; }
 static u32 fixture_gp100_cilp;
 void fixture_gp100_cilp_set(u32 value) { fixture_gp100_cilp = value; }
 u32 nv_rs_gp100_cilp(void) { return fixture_gp100_cilp; }

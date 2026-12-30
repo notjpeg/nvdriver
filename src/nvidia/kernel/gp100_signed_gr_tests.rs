@@ -22,6 +22,8 @@ unsafe extern "C" {
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
     safe fn fixture_gp100_pmu_survey_set(on: bool);
+    safe fn fixture_gp100_plan_set(on: bool);
+    safe fn fixture_gp100_pwr_cap_set(on: bool);
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
@@ -481,6 +483,107 @@ fn the_pmu_survey_option_is_read_from_the_module_parameter() {
     fixture_gp100_pmu_survey_set(true);
     let _restore = Restore(|| fixture_gp100_pmu_survey_set(false));
     assert!(pmu_survey_enabled());
+}
+
+#[test]
+fn the_plan_and_power_cap_options_are_read_from_the_module_parameters() {
+    assert!(!plan_enabled());
+    assert!(!power_cap_enabled());
+    fixture_gp100_plan_set(true);
+    let _restore_plan = Restore(|| fixture_gp100_plan_set(false));
+    assert!(plan_enabled());
+    assert!(!power_cap_enabled());
+    fixture_gp100_pwr_cap_set(true);
+    let _restore_cap = Restore(|| fixture_gp100_pwr_cap_set(false));
+    assert!(power_cap_enabled());
+    assert!(plan_enabled());
+}
+
+#[test]
+fn a_plan_restore_outcome_is_noted_logged_and_refused_when_the_pmu_runs() {
+    use nv_rs_core::gpu::gp100_clock_move::Restore as PlanRestore;
+    use nv_rs_core::gpu::gp100_operating_point::Error as MoveError;
+    for (restored, outcome, failed) in [
+        (PlanRestore::Restored, 1u32, false),
+        (PlanRestore::NotNeeded, 2, false),
+        (PlanRestore::Failed(MoveError::NotReached), 3, true),
+        (PlanRestore::NotReady, 4, true),
+    ] {
+        for pmu_runs in [false, true] {
+            let _ = crate::rmapi_engine::take_test_notes();
+            log_lines();
+            let pci = ptr::null_mut();
+            let result = finish_plan_restore(pci, restored, pmu_runs);
+            let log = log_lines();
+            assert_eq!(
+                crate::rmapi_engine::take_test_notes(),
+                [(crate::gp100_plan::NOTE_GP100_PLAN_MOVE, (2u32 << 24) | outcome)]
+            );
+            assert_eq!(result, if failed && pmu_runs { Err(-5) } else { Ok(()) });
+            assert_eq!(log.contains("NOT RESTORED"), failed);
+            assert_eq!(log.contains("PMU was NOT STOPPED"), failed && pmu_runs);
+            assert_eq!(
+                take_stop(pci),
+                if failed && pmu_runs { Stop::Restore as u32 } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plan_without_the_opt_in_is_not_held_and_keeps_the_transport_and_session() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut transport = Transport::for_pascal();
+        let mut io = InitIo::new();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        let mut gr = running_with_transport(firmware, transport);
+        assert!(!gr.plan_active());
+        let status = inactive_plan_status(plan_enabled(), power_cap_enabled());
+        assert!(!status.enabled);
+        assert!(!status.ready);
+        assert!(!status.reading_fresh);
+        // A tick without a held plan sends nothing and reports readiness false.
+        let mut host = Plain::new(0, 0);
+        let view = crate::gp100_plan::PlanView::default();
+        let status =
+            gr.plan_tick(&mut host, ptr::null_mut(), view, Some(Some(55_000)), 1_000_000_000, None);
+        assert!(!status.enabled);
+        assert!(!status.ready);
+        assert!(!status.reading_fresh);
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        assert!(!gr.pmu.as_ref().session.distrusted());
+        // Parameter off: refused without touching the session or transport.
+        let rom = HeapBuf::alloc(64).unwrap();
+        let error = gr.enable_plan(rom, &mut host, None, false).err().unwrap();
+        assert_eq!(error, 0x0500);
+        assert!(!gr.plan_active());
+        // Parameter on with no VBIOS tables in a zero ROM: refused before any request.
+        fixture_gp100_plan_set(true);
+        let restore = Restore(|| fixture_gp100_plan_set(false));
+        let rom = HeapBuf::alloc(64).unwrap();
+        let error = gr.enable_plan(rom, &mut host, None, false).err().unwrap();
+        assert_eq!(error, crate::gp100_plan::PlanRefusal::Temperature.code());
+        let rom = HeapBuf::alloc(64).unwrap();
+        let temperature =
+            nv_rs_core::gpu::gp100_rail_target::Temperature::from_celsius(25).unwrap();
+        let error = gr
+            .enable_plan(rom, &mut host, Some(temperature), false)
+            .err()
+            .unwrap();
+        assert_eq!(error, crate::gp100_plan::PlanRefusal::Tables(1).code());
+        assert!(!gr.plan_active());
+        drop(restore);
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        assert!(!gr.pmu.as_ref().session.distrusted());
+        assert_eq!(
+            gr.plan_restore(&mut host),
+            nv_rs_core::gpu::gp100_clock_move::Restore::NotNeeded
+        );
+        gr.shut_down_transport();
+        assert!(!gr.pmu.as_ref().transport.is_ready());
+        assert!(!gr.plan_active());
+    });
 }
 
 #[test]

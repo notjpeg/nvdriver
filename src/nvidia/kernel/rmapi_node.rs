@@ -7781,6 +7781,7 @@ unsafe fn finish_node_after_engine_retirement(
     let facts = node.gpus.facts_mut(gpu_id);
     if let Some(facts) = facts {
         facts.gv100_gr_static_info_loaded = false;
+        facts.gp100_plan = nv_rs_core::gpu::gp100_plan::State::NEW;
         facts.pending_runtime_node_finalize = false;
         facts.video = None;
         facts.gp104_topology = None;
@@ -16716,6 +16717,70 @@ pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32, arch: [u32; 3], pci_device
         .unwrap_or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id).default_mw
         })
+}
+
+/// The GP100 plan control inputs read from `GpuFacts` and the accepted power limit: the
+/// application clock request and `gp100_power_cap::active_cap` of the limit in force against the
+/// board's default.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gp100PlanView {
+    pub app_clock: nv_rs_core::gpu::gp100_app_clock::AppClock,
+    pub cap_mw: Option<u32>,
+}
+
+/// The `GpuFacts` of the GPU at `pci`, under `nv_rs_rmapi_node_lock`. `None` without a node, a
+/// GPU id or facts.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn gp100_plan_facts_of(
+    pci: *mut core::ffi::c_void,
+) -> Option<&'static mut nv_rs_core::rmapi::gpu::GpuFacts> {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock` (or is this function, which takes it).
+    let node_ptr = unsafe { RMAPI_NODE_PTR };
+    if pci.is_null() || node_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock` (or is this function, which takes it).
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id == u32::MAX {
+        return None;
+    }
+    // SAFETY: the node and its GPU table are live under the node lock.
+    unsafe { (*node_ptr).gpus.facts_mut(gpu_id) }
+}
+
+/// Reads the GP100 plan control inputs for `pci` under the node lock. The caller holds the RM
+/// API lock when it needs to serialize against controls (lock order API -> node).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_plan_view(pci: *mut core::ffi::c_void) -> Option<Gp100PlanView> {
+    // SAFETY: the caller observes RM lock order and can sleep.
+    let _node = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: the node lock is held above.
+    let facts = unsafe { gp100_plan_facts_of(pci) }?;
+    // SAFETY: the node lock is held above.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let limit_mw = gpu_power_limit_mw(gpu_id);
+    let default_mw = gpu_default_power_limit_mw(gpu_id, facts.arch(), facts.pci_device_id);
+    Some(Gp100PlanView {
+        app_clock: facts.gp100_plan.app_clock,
+        cap_mw: nv_rs_core::gpu::gp100_power_cap::active_cap(limit_mw, default_mw),
+    })
+}
+
+/// Writes the runtime-owned GP100 plan status into `GpuFacts` without touching the
+/// control-owned application clock state. The caller holds the RM API lock when it needs to
+/// serialize against controls (lock order API -> node).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn update_gp100_plan_status(
+    pci: *mut core::ffi::c_void,
+    status: nv_rs_core::gpu::gp100_plan::RuntimeStatus,
+) {
+    // SAFETY: the caller observes RM lock order and can sleep.
+    let _node = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: the node lock is held above.
+    if let Some(facts) = unsafe { gp100_plan_facts_of(pci) } {
+        facts.gp100_plan.apply_runtime(status);
+    }
 }
 
 #[inline]

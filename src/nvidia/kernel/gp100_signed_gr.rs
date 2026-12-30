@@ -52,6 +52,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_pmu_survey() -> bool;
+    fn nv_rs_gp100_plan() -> bool;
+    fn nv_rs_gp100_pwr_cap() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -357,6 +359,21 @@ pub(super) fn pmu_i2c_enabled() -> bool {
 pub(super) fn pmu_survey_enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_pmu_survey() }
+}
+
+/// Whether the module parameter `gp100_plan` is on. Only a running signed GP100 session with
+/// the retained write session, parsed VBIOS tables and guarded move path holds a plan; without
+/// them the option changes nothing and the controls stay `NOT_SUPPORTED`.
+pub(super) fn plan_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_plan() }
+}
+
+/// Whether the module parameter `gp100_pwr_cap` is on. Only a ready plan with a fresh board
+/// power reading has a host power governor; without them `0x2080e61e` stays `NOT_SUPPORTED`.
+pub(super) fn power_cap_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_pwr_cap() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -680,6 +697,10 @@ struct PmuSession {
     session: Session,
     transport: Transport,
     power: BoardPower,
+    /// The bounded VBIOS PROM copy for `gp100_plan` (`None` when the plan is off or not ready).
+    plan_rom: Option<HeapBuf>,
+    /// The opt-in P100 clock plan and host power cap hold state.
+    plan: Option<Heap<crate::gp100_plan::Plan>>,
 }
 
 /// FECS and GPCCS run, their context sizes are read, and the region is held until [`retire`].
@@ -691,9 +712,10 @@ pub(super) struct SignedGr {
     topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
-    /// The session and the transport kept ready by the start; a write session restores the boot
-    /// clocks and rail voltages through its post-start handle and verifies them before [`retire`]
-    /// shuts the transport down and then calls [`secure_boot::stop`].
+    /// The session and the transport kept ready by the start, with the plan and its PROM copy;
+    /// a write session restores the boot clocks and rail voltages through its post-start handle
+    /// and verifies them before [`retire`] shuts the transport down and then calls
+    /// [`secure_boot::stop`].
     pmu: Heap<PmuSession>,
 }
 
@@ -745,6 +767,7 @@ impl SignedGr {
             session,
             transport,
             power,
+            ..
         } = self.pmu.get();
         let Some(layout) = power.layout else {
             return P100Poll::AlreadyStopped;
@@ -818,11 +841,229 @@ impl SignedGr {
         gp100_pmu_survey::survey_post_start(&mut post, host)
     }
 
+    /// Enables the opt-in P100 clock plan over the running signed session: parses the card's
+    /// own VBIOS tables from `rom`, checks the guarded move readiness (`TableSetup::None`), reads
+    /// the boot point through the read-only post-start handle and validates it against the
+    /// card's voltage/VFE tables at `temperature`. Sends no write. On refusal nothing is kept and
+    /// no register or PMU state changes.
+    #[inline(never)]
+    pub(super) fn enable_plan(
+        &mut self,
+        rom: HeapBuf,
+        host: &mut impl Host,
+        temperature: Option<nv_rs_core::gpu::gp100_rail_target::Temperature>,
+        reading_fresh: bool,
+    ) -> Result<nv_rs_core::gpu::gp100_plan::RuntimeStatus, u32> {
+        if !plan_enabled() {
+            return Err(0x0500);
+        }
+        let pwr_cap = power_cap_enabled();
+        let Some(temperature) = temperature else {
+            return Err(crate::gp100_plan::PlanRefusal::Temperature.code());
+        };
+        let plan = {
+            let PmuSession {
+                session, transport, ..
+            } = self.pmu.get();
+            crate::gp100_plan::Plan::new(
+                rom.as_slice(),
+                session,
+                transport,
+                host,
+                temperature,
+                pwr_cap,
+                reading_fresh,
+            )
+            .map_err(crate::gp100_plan::PlanRefusal::code)?
+        };
+        let status = {
+            let PmuSession {
+                session, transport, ..
+            } = self.pmu.get();
+            let distrusted = session.distrusted()
+                || session.unreadable()
+                || session.voltage_changed()
+                || !session.pmu_runs();
+            let transport_ready =
+                nv_rs_core::gpu::gp100_clock_move::transport_ready(transport);
+            plan.as_ref().status(distrusted, transport_ready)
+        };
+        let pmu = self.pmu.get();
+        pmu.plan_rom = Some(rom);
+        pmu.plan = Some(plan);
+        Ok(status)
+    }
+
+    /// Whether a plan is held for this signed session.
+    pub(super) fn plan_active(&self) -> bool {
+        self.pmu.as_ref().plan.is_some()
+    }
+
+    /// One plan hold tick: feeds the governor only on a poll tick (`poll: Some(Some(mw))` fresh,
+    /// `Some(None)` retry/stopped/no poll; `None` on a non-poll tick), follows the application
+    /// clock request and runs at most one checked `gp100_clock_move::move_card` when the target
+    /// rung differs. The caller holds the register lock, so no board-power poll, GR reset or
+    /// other move overlaps it. Returns the runtime status for `GpuFacts`; notes and warnings are
+    /// recorded here.
+    #[inline(never)]
+    pub(super) fn plan_tick(
+        &mut self,
+        host: &mut impl Host,
+        pci: *mut c_void,
+        view: crate::gp100_plan::PlanView,
+        poll: Option<Option<u32>>,
+        now_ns: u64,
+        temperature: Option<nv_rs_core::gpu::gp100_rail_target::Temperature>,
+    ) -> nv_rs_core::gpu::gp100_plan::RuntimeStatus {
+        let pwr_cap = power_cap_enabled();
+        let PmuSession {
+            session,
+            transport,
+            plan,
+            plan_rom,
+            ..
+        } = self.pmu.get();
+        let (Some(plan_heap), Some(rom)) = (plan.as_mut(), plan_rom.as_ref()) else {
+            return inactive_plan_status(plan_enabled(), pwr_cap);
+        };
+        let decision = plan_heap.get().tick(
+            rom.as_slice(),
+            session,
+            transport,
+            host,
+            view,
+            poll,
+            now_ns,
+            temperature,
+        );
+        log_plan_decision(pci, &decision);
+        let distrusted = session.distrusted()
+            || session.unreadable()
+            || session.voltage_changed()
+            || !session.pmu_runs();
+        let transport_ready = nv_rs_core::gpu::gp100_clock_move::transport_ready(transport);
+        let mut status = plan_heap.as_ref().status(distrusted, transport_ready);
+        status.pwr_cap = pwr_cap;
+        status
+    }
+
+    /// Restores the session's boot point through the guarded move path at teardown. A plan that
+    /// never moved returns `Restore::NotNeeded` without sending a request.
+    #[inline(never)]
+    pub(super) fn plan_restore(
+        &mut self,
+        host: &mut impl Host,
+    ) -> nv_rs_core::gpu::gp100_clock_move::Restore {
+        let PmuSession {
+            session,
+            transport,
+            plan,
+            plan_rom,
+            ..
+        } = self.pmu.get();
+        let (Some(plan), Some(rom)) = (plan.as_mut(), plan_rom.as_ref()) else {
+            return nv_rs_core::gpu::gp100_clock_move::Restore::NotNeeded;
+        };
+        plan.get()
+            .restore(rom.as_slice(), session, transport, host)
+    }
+
     /// Shuts the retained transport down without touching registers, for a teardown that cannot
-    /// lock them. Board power polling stops first.
+    /// lock them. Board power polling stops first and any held plan is dropped without a move.
     pub(super) fn shut_down_transport(&mut self) {
         self.stop_board_power();
-        self.pmu.get().transport.shut_down();
+        let pmu = self.pmu.get();
+        pmu.plan = None;
+        pmu.plan_rom = None;
+        pmu.transport.shut_down();
+    }
+
+    /// Attaches a plan to a test session without a signed start (kernel tests).
+    #[cfg(test)]
+    pub(crate) fn test_attach_plan(
+        &mut self,
+        plan: Heap<crate::gp100_plan::Plan>,
+        rom: HeapBuf,
+    ) {
+        let pmu = self.pmu.get();
+        pmu.plan = Some(plan);
+        pmu.plan_rom = Some(rom);
+    }
+}
+
+/// The status of a plan that is not held (parameter off or readiness refused): all readiness
+/// flags false, so the controls and `has_power_governor` stay refused.
+pub(super) fn inactive_plan_status(
+    enabled: bool,
+    pwr_cap: bool,
+) -> nv_rs_core::gpu::gp100_plan::RuntimeStatus {
+    nv_rs_core::gpu::gp100_plan::RuntimeStatus {
+        enabled,
+        ready: false,
+        pwr_cap,
+        reading_fresh: false,
+        guard_trip: false,
+        distrusted: false,
+        held_rung: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+        target_rung: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+        governor_ceiling: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+    }
+}
+
+/// Records one plan tick's move and governor decision as bring-up notes and kernel log lines
+/// (`4c47002a`, `4c47002b`). A guard trip, the floor and a lost reading warn.
+#[inline(never)]
+fn log_plan_decision(pci: *mut c_void, decision: &nv_rs_core::gpu::gp100_plan::HoldDecision) {
+    if decision.move_outcome != 0 {
+        let value = (1u32 << 24)
+            | (u32::from(decision.move_from & 0xff) << 16)
+            | (u32::from(decision.move_to & 0xff) << 8)
+            | u32::from(decision.move_outcome);
+        // SAFETY: `pci` is the live token of the guard whose registers are locked; the rest are
+        // numbers.
+        unsafe { nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_MOVE, value) };
+        if decision.move_outcome == 3 {
+            log(
+                pci,
+                c"gp100_plan: a checked move left an unverified position; the plan is stopped",
+                -5,
+            );
+        }
+    }
+    if let Some(governor) = decision.governor {
+        use nv_rs_core::gpu::gp100_power_cap::Decision;
+        let (kind, mean) = match governor {
+            Decision::Down { mean_mw, .. } => (1u32, mean_mw),
+            Decision::Up { mean_mw, .. } => (2, mean_mw),
+            Decision::Released { mean_mw } => (3, mean_mw),
+            Decision::Floor { mean_mw, .. } => (4, mean_mw),
+            Decision::Lost { ceiling } => (
+                5,
+                ceiling.map_or(u32::MAX, |rung| rung as u32),
+            ),
+            Decision::None => return,
+        };
+        let head = (kind << 24)
+            | (u32::from(decision.move_from & 0xff) << 16)
+            | (u32::from(decision.target & 0xff) << 8);
+        // SAFETY: `pci` is the live token of the guard; the values are numbers.
+        unsafe {
+            nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, head);
+            nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, mean);
+        }
+        match kind {
+            4 => log(
+                pci,
+                c"gp100_plan: power cap held at the floor rung; the cap cannot lower it further",
+                0,
+            ),
+            5 => log(
+                pci,
+                c"gp100_plan: board power reading lost; holding the clock ceiling and not raising it",
+                0,
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -1189,9 +1430,26 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, mut gr: SignedGr) -> Result
         mut pmu,
         ..
     } = gr;
-    // The caller contract: a write session first restores the boot point through its post-start
-    // handle and verifies it (no live caller yet), then the retained transport is shut down before
-    // the start is stopped.
+    // The opt-in plan restores its boot point through the guarded write session before the
+    // retained transport is shut down and the start is stopped. While a restore failed or was
+    // not verified and the PMU still runs, the PMU is not stopped and the card is refused.
+    let plan = pmu.get().plan.take();
+    let plan_rom = pmu.get().plan_rom.take();
+    if let Some(mut plan) = plan {
+        let restored = match plan_rom.as_ref() {
+            Some(rom) => {
+                let PmuSession {
+                    session, transport, ..
+                } = pmu.get();
+                plan.get().restore(rom.as_slice(), session, transport, guard)
+            }
+            None => nv_rs_core::gpu::gp100_clock_move::Restore::NotNeeded,
+        };
+        let pmu_runs = pmu.get().session.pmu_runs();
+        finish_plan_restore(pci, restored, pmu_runs)?;
+    }
+    // The caller contract: the retained transport is shut down after the boot point is restored
+    // and before the start is stopped.
     pmu.get().transport.shut_down();
     let session = &mut pmu.get().session;
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
@@ -1205,6 +1463,47 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, mut gr: SignedGr) -> Result
         firmware,
     });
     release(pci, guard, session, unload)
+}
+
+/// Finishes the teardown restore of a held plan: records note `4c47002a` kind 2, logs a failed
+/// restore, and refuses later opens while the PMU still runs. `Err(-5)` means the caller must
+/// leave the retained transport up and not stop the PMU.
+fn finish_plan_restore(
+    pci: *mut c_void,
+    restored: nv_rs_core::gpu::gp100_clock_move::Restore,
+    pmu_runs: bool,
+) -> Result<(), i32> {
+    let (outcome, failed) = match restored {
+        nv_rs_core::gpu::gp100_clock_move::Restore::Restored => (1u32, false),
+        nv_rs_core::gpu::gp100_clock_move::Restore::NotNeeded => (2, false),
+        nv_rs_core::gpu::gp100_clock_move::Restore::Failed(_) => (3, true),
+        nv_rs_core::gpu::gp100_clock_move::Restore::NotReady => (4, true),
+    };
+    // SAFETY: `pci` is the live token of the guard; the value is a number.
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            crate::gp100_plan::NOTE_GP100_PLAN_MOVE,
+            (2u32 << 24) | outcome,
+        )
+    };
+    if failed {
+        log(
+            pci,
+            c"gp100_plan: the boot clock point was NOT RESTORED",
+            -5,
+        );
+        if pmu_runs {
+            log(
+                pci,
+                c"gp100_plan: the PMU was NOT STOPPED, its firmware may still change the voltage; end every program and shut the machine down",
+                -5,
+            );
+            refuse(pci, Stop::Restore);
+            return Err(-5);
+        }
+    }
+    Ok(())
 }
 
 /// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves

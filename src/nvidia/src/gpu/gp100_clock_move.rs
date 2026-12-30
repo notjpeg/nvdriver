@@ -24,10 +24,15 @@
 //!   and refuses every later call, so a restore after such a failure gets no RPC either.
 //!
 //! Teardown: a move that reached the target returns a [`MoveResult`] holding the boot snapshot.
-//! The caller restores the boot point with [`MoveResult::restore_boot`] and checks
-//! [`MoveResult::may_stop`] before it shuts the transport down and calls
-//! [`gp100_secure_boot::stop`]; while `may_stop` is false the transport and session stay alive
-//! and the PMU is not stopped. No kernel caller or module parameter uses this path yet.
+//! The caller restores the boot point with [`MoveResult::restore_boot`] (or
+//! [`restore_card_boot`] after several moves) and checks [`MoveResult::may_stop`] before it shuts
+//! the transport down and calls [`gp100_secure_boot::stop`]; while `may_stop` is false the
+//! transport and session stay alive and the PMU is not stopped. The opt-in kernel plan
+//! (`gp100_plan=1`) is the caller: it runs one checked move per hold tick and restores the
+//! session's boot point at teardown. Its moves and restores use the bounded arrival watch
+//! [`Arrival::PLAN`] (4.5 s each, about 9 s at worst for a failed move and its restore while the
+//! RM API lock and register mutex are held, instead of 16 s with the full 8 s watch); the
+//! guarded session checks the rail window on every request and readback meanwhile.
 //!
 //! Readiness is never claimed for a caller that needs the VOLT/THERM/CLK board tables uploaded
 //! before a move: the byte-exact P100 table encoders are not proven in this tree, so
@@ -35,14 +40,16 @@
 
 use super::{
     gp100_clock_plan::{ClockPlan, Refused as ClockPlanRefused, CLOCKS},
+    gp100_clock_tables::ClockTables,
     gp100_operating_point::{
         self, build_clk_measure_rpc, parse_clk_measure_reply, restore_boot as restore_point,
-        Error as MoveError, Firmware, Outcome, Point, Rails, MEASURE_GAP_MS, MESSAGE_BYTES, RAILS,
+        Arrival, Error as MoveError, Firmware, Outcome, Point, Rails, MEASURE_GAP_MS,
+        MESSAGE_BYTES, RAILS,
     },
-    gp100_perf_tables::Vfe,
+    gp100_perf_tables::{Pstates, Vfe},
     gp100_rail_target::{self, FusePolicy, Refusal as TargetRefusal, Target, Temperature},
     gp100_secure_boot::{Host, PostStart, Session, VoltageGuard},
-    gp100_vbios_tables::{Error as VbiosError, Gp100Rom, Gp100Tables},
+    gp100_vbios_tables::{Error as VbiosError, Gp100Rom, Gp100Tables, Table},
     gp100_voltage::{VoltageTables, DOMAIN_LOGIC, DOMAIN_SRAM},
     pmu_fbq::Transport,
     pmu_volt::{
@@ -128,17 +135,23 @@ pub enum NotReady {
     TableEncoders,
 }
 
+/// Whether the retained post-start transport is ready for a move or a read: ready, not failed, no
+/// PMU Falcon halt, and no irregular or rejected message.
+pub fn transport_ready(transport: &Transport) -> bool {
+    transport.is_ready()
+        && !transport.has_failed()
+        && !transport.is_falcon_halted()
+        && transport.irregular_messages == 0
+        && transport.rejected_messages == 0
+}
+
 /// Whether a guarded move may run: a running signed session, its retained transport ready and the
 /// card's own tables parsed. The session and transport checks are those
 /// [`Session::post_start_write`] makes. `tables` is the result of [`CardTables::from_rom`]. A
 /// caller that needs the board tables uploaded first ([`TableSetup::Required`]) is always refused
 /// here.
-pub fn readiness(
-    session: &Session,
-    transport: &Transport,
-    tables: Result<&CardTables<'_>, TableRefusal>,
-    setup: TableSetup,
-) -> Result<(), NotReady> {
+/// Checks the signed session and retained transport without a table object.
+fn session_transport_ready(session: &Session, transport: &Transport) -> Result<(), NotReady> {
     let signed = session.needs_stop()
         && session.pmu_runs()
         && !session.distrusted()
@@ -148,21 +161,68 @@ pub fn readiness(
     if !signed {
         return Err(NotReady::SignedSession);
     }
-    let ready = transport.is_ready()
-        && !transport.has_failed()
-        && !transport.is_falcon_halted()
-        && transport.irregular_messages == 0
-        && transport.rejected_messages == 0;
-    if !ready {
+    if !transport_ready(transport) {
         return Err(NotReady::Transport);
     }
-    if let Err(refusal) = tables {
-        return Err(NotReady::Tables(refusal));
-    }
+    Ok(())
+}
+
+fn check_setup(setup: TableSetup) -> Result<(), NotReady> {
     if setup == TableSetup::Required {
         return Err(NotReady::TableEncoders);
     }
     Ok(())
+}
+
+pub fn readiness(
+    session: &Session,
+    transport: &Transport,
+    tables: Result<&CardTables<'_>, TableRefusal>,
+    setup: TableSetup,
+) -> Result<(), NotReady> {
+    session_transport_ready(session, transport)?;
+    if let Err(refusal) = tables {
+        return Err(NotReady::Tables(refusal));
+    }
+    check_setup(setup)
+}
+
+/// [`readiness`] for a caller that parsed the card's tables itself (for example on the heap).
+pub fn readiness_parts(
+    session: &Session,
+    transport: &Transport,
+    setup: TableSetup,
+) -> Result<(), NotReady> {
+    session_transport_ready(session, transport)?;
+    check_setup(setup)
+}
+
+/// Cross-checks already parsed P100 tables and builds the clock plan as [`CardTables::from_rom`]
+/// does. Large tables may be parsed into heap storage before this call.
+pub fn plan_from_parsed(
+    clocks: &ClockTables,
+    pstates: &Pstates,
+    voltage: &super::gp100_voltage::VoltageTables,
+    vfe: &Vfe<'_>,
+) -> Result<ClockPlan, TableRefusal> {
+    vfe.check_references(Table::VoltRail, voltage.rail_vfe_equations())
+        .map_err(TableRefusal::Vbios)?;
+    vfe.check_references(Table::VoltPolicy, voltage.policy_vfe_equations())
+        .map_err(TableRefusal::Vbios)?;
+    vfe.check_references(Table::ClockPrograms, clocks.programs.vfe_equations())
+        .map_err(TableRefusal::Vbios)?;
+    vfe.check_references(Table::Fll, clocks.flls.vfe_equations())
+        .map_err(TableRefusal::Vbios)?;
+    let plan = ClockPlan::from_tables(clocks, pstates).map_err(TableRefusal::ClockPlan)?;
+    for domain in [
+        super::gp100_voltage::DOMAIN_LOGIC,
+        super::gp100_voltage::DOMAIN_SRAM,
+    ] {
+        if voltage.device_for_domain(domain).is_none() {
+            return Err(TableRefusal::VoltageDevice(domain));
+        }
+    }
+    Ok(plan)
 }
 
 /// The [`Firmware`] of one guarded write handle. Every message goes through [`PostStart::call`],
@@ -400,6 +460,21 @@ impl MoveResult {
         transport: &mut Transport,
         host: &mut H,
     ) -> Restore {
+        let mut message = [0u8; MESSAGE_BYTES];
+        self.restore_boot_with_message(session, transport, host, &mut message, Arrival::FULL)
+    }
+
+    /// [`MoveResult::restore_boot`] using a caller-provided message buffer (for a caller that
+    /// keeps the buffer off the kernel stack) and the given arrival watch.
+    #[inline(never)]
+    pub fn restore_boot_with_message<H: Host>(
+        &mut self,
+        session: &mut Session,
+        transport: &mut Transport,
+        host: &mut H,
+        message: &mut [u8; MESSAGE_BYTES],
+        arrival: Arrival,
+    ) -> Restore {
         match self.position {
             Position::Boot => return Restore::NotNeeded,
             Position::Unknown => {
@@ -429,10 +504,15 @@ impl MoveResult {
             .iter()
             .zip(boot_uv)
             .any(|(target, boot)| *target < boot);
-        let mut message = [0u8; MESSAGE_BYTES];
         let restored = {
             let mut firmware = PostStartFirmware::new(&mut post, host);
-            restore_point(&mut firmware, &mut message, forward_falls, &self.boot.point)
+            restore_point(
+                &mut firmware,
+                message,
+                forward_falls,
+                &self.boot.point,
+                arrival,
+            )
         };
         match restored {
             Ok(()) => match verify_point(&mut post, host, &self.boot.point) {
@@ -467,37 +547,26 @@ pub enum Restore {
     NotReady,
 }
 
-/// Runs one guarded move: readiness, pure target validation before any RPC, the boot snapshot
-/// through a read-only handle, then [`gp100_operating_point::move_reversible`] over the guarded
-/// write handle, and a full verification of the resulting point. No board table is uploaded, no
-/// host register is written and no byte is fabricated.
-pub fn move_card<H: Host>(
+#[inline(never)]
+fn move_card_with<H: Host, F>(
     session: &mut Session,
     transport: &mut Transport,
     host: &mut H,
-    tables: &CardTables<'_>,
+    plan: &ClockPlan,
     rails: &Rails,
-    temperature: Temperature,
-    fuses: FusePolicy,
     target: Target,
-) -> Result<MoveResult, Refusal> {
-    readiness(session, transport, Ok(tables), TableSetup::None).map_err(Refusal::NotReady)?;
-
+    message: &mut [u8; MESSAGE_BYTES],
+    arrival: Arrival,
+    validate_target: F,
+) -> Result<MoveResult, Refusal>
+where
+    F: Fn(Target) -> Result<Point, TargetRefusal>,
+{
     // Validate the target before any RPC: a refused target sends nothing at all.
-    let validated = gp100_rail_target::validate(
-        tables.plan(),
-        tables.vfe(),
-        tables.voltage(),
-        rails,
-        temperature,
-        fuses,
-        target,
-    )
-    .map_err(Refusal::Target)?;
-    let target_point = *validated.point();
+    let target_point = validate_target(target).map_err(Refusal::Target)?;
 
     let snapshot = read_boot_snapshot(session, transport, host).map_err(Refusal::Snapshot)?;
-    let boot = boot_from_snapshot(tables.plan(), rails, snapshot).map_err(Refusal::Snapshot)?;
+    let boot = boot_from_snapshot(plan, rails, snapshot).map_err(Refusal::Snapshot)?;
     let now_uv = boot.point().rails_uv();
     let to_uv = target_point.rails_uv();
     let rises = now_uv.iter().zip(to_uv).any(|(now, to)| to > *now);
@@ -508,20 +577,11 @@ pub fn move_card<H: Host>(
     let min_uv = [now_uv[0].min(to_uv[0]), now_uv[1].min(to_uv[1])];
     let max_uv = [now_uv[0].max(to_uv[0]), now_uv[1].max(to_uv[1])];
     let mut guard = VoltageGuard::new(now_uv, min_uv, max_uv).ok_or(Refusal::Guard)?;
-    let mut message = [0u8; MESSAGE_BYTES];
     let validate = |point: &Point| {
-        gp100_rail_target::validate(
-            tables.plan(),
-            tables.vfe(),
-            tables.voltage(),
-            rails,
-            temperature,
-            fuses,
-            Target {
-                gpc2_khz: point.clocks_khz()[0],
-                rails_uv: point.rails_uv(),
-            },
-        )
+        validate_target(Target {
+            gpc2_khz: point.clocks_khz()[0],
+            rails_uv: point.rails_uv(),
+        })
         .map(|_| ())
     };
     let mut post = session
@@ -531,11 +591,12 @@ pub fn move_card<H: Host>(
         let mut firmware = PostStartFirmware::new(&mut post, host);
         gp100_operating_point::move_reversible(
             &mut firmware,
-            &mut message,
+            message,
             boot.point(),
             now_uv,
             &target_point,
             validate,
+            arrival,
         )
     };
     let outcome = verify_outcome(
@@ -544,8 +605,9 @@ pub fn move_card<H: Host>(
         &boot.point,
         &target_point,
         falls,
-        &mut message,
+        message,
         outcome,
+        arrival,
     );
     let position = if outcome.moved {
         Position::Target
@@ -568,6 +630,81 @@ pub fn move_card<H: Host>(
     })
 }
 
+/// Runs one guarded move: readiness, pure target validation before any RPC, the boot snapshot
+/// through a read-only handle, then [`gp100_operating_point::move_reversible`] over the guarded
+/// write handle, and a full verification of the resulting point. No board table is uploaded, no
+/// host register is written and no byte is fabricated.
+pub fn move_card<H: Host>(
+    session: &mut Session,
+    transport: &mut Transport,
+    host: &mut H,
+    tables: &CardTables<'_>,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    target: Target,
+) -> Result<MoveResult, Refusal> {
+    readiness(session, transport, Ok(tables), TableSetup::None).map_err(Refusal::NotReady)?;
+    let fuses = &fuses;
+    let validate = |target: Target| {
+        gp100_rail_target::validate(
+            tables.plan(),
+            tables.vfe(),
+            tables.voltage(),
+            rails,
+            temperature,
+            *fuses,
+            target,
+        )
+        .map(|validated| *validated.point())
+    };
+    let mut message = [0u8; MESSAGE_BYTES];
+    move_card_with(
+        session,
+        transport,
+        host,
+        tables.plan(),
+        rails,
+        target,
+        &mut message,
+        Arrival::FULL,
+        validate,
+    )
+}
+
+/// [`move_card`] for a caller that parsed the card's tables itself and uses the VBIOS default
+/// fuse policy. Returns the verified position only.
+#[inline(never)]
+pub fn move_card_defaults<H: Host>(
+    session: &mut Session,
+    transport: &mut Transport,
+    host: &mut H,
+    plan: &ClockPlan,
+    voltage: &super::gp100_voltage::VoltageTables,
+    vfe: &Vfe<'_>,
+    rails: &Rails,
+    temperature: Temperature,
+    target: Target,
+    message: &mut [u8; MESSAGE_BYTES],
+) -> Result<Position, Refusal> {
+    readiness_parts(session, transport, TableSetup::None).map_err(Refusal::NotReady)?;
+    let validate = |target: Target| {
+        gp100_rail_target::validate_defaults(plan, vfe, voltage, rails, temperature, target)
+    };
+    let result = move_card_with(
+        session,
+        transport,
+        host,
+        plan,
+        rails,
+        target,
+        message,
+        Arrival::PLAN,
+        validate,
+    )?;
+    Ok(result.position())
+}
+
 /// Checks the point a transaction left and, when a forward failure needs it, verifies the one
 /// restore it made. A move that reached the target but fails the full four-clock readback is
 /// restored to `boot` once in the reverse order; no second restore is tried.
@@ -579,6 +716,7 @@ fn verify_outcome<H: Host>(
     forward_falls: bool,
     message: &mut [u8; MESSAGE_BYTES],
     outcome: Outcome,
+    arrival: Arrival,
 ) -> Outcome {
     if outcome.moved {
         let Err(error) = verify_point(post, host, target) else {
@@ -586,7 +724,7 @@ fn verify_outcome<H: Host>(
         };
         let restored = {
             let mut firmware = PostStartFirmware::new(post, host);
-            restore_point(&mut firmware, message, forward_falls, boot)
+            restore_point(&mut firmware, message, forward_falls, boot, arrival)
         };
         let restore_error = match restored {
             Ok(()) => verify_point(post, host, boot).err(),
@@ -656,6 +794,100 @@ fn verify_point<H: Host>(
         }
     }
     Ok(())
+}
+
+/// Restores the session's boot point `boot` (the point read before any move) from wherever the
+/// card is now, through one guarded write handle, and verifies the restored point. The current
+/// rails are read first through a read-only handle so the guard window and the order of the
+/// restore are chosen from them: a boot point above the current rails rises voltage first, a boot
+/// point below them falls clocks first. A mixed rail direction is refused before any write.
+///
+/// Use this when the boot point is the session's (a previous move's own `MoveResult::boot` is
+/// the point before that move, not necessarily the point before the session). A card already at
+/// `boot` sends nothing; a session or transport that is not ready sends nothing. Returns
+/// [`Restore::Restored`] only when the boot point was restored and its rails and four clocks
+/// verified.
+pub fn restore_card_boot<H: Host>(
+    session: &mut Session,
+    transport: &mut Transport,
+    host: &mut H,
+    tables: &CardTables<'_>,
+    rails: &Rails,
+    boot: &Boot,
+) -> Restore {
+    let mut message = [0u8; MESSAGE_BYTES];
+    restore_card_boot_parts(
+        session,
+        transport,
+        host,
+        tables.plan(),
+        rails,
+        boot,
+        &mut message,
+        Arrival::FULL,
+    )
+}
+
+/// [`restore_card_boot`] for a caller that parsed the card's tables itself: the boot point and
+/// the clock plan are enough for the snapshot and restore checks.
+#[inline(never)]
+pub fn restore_card_boot_parts<H: Host>(
+    session: &mut Session,
+    transport: &mut Transport,
+    host: &mut H,
+    plan: &ClockPlan,
+    rails: &Rails,
+    boot: &Boot,
+    message: &mut [u8; MESSAGE_BYTES],
+    arrival: Arrival,
+) -> Restore {
+    if readiness_parts(session, transport, TableSetup::None).is_err() {
+        return Restore::NotReady;
+    }
+    let snapshot = match read_boot_snapshot(session, transport, host) {
+        Ok(snapshot) => snapshot,
+        Err(SnapshotError::NotReady) => return Restore::NotReady,
+        Err(SnapshotError::Reply(BootRequest::Rail(_))) => {
+            return Restore::Failed(MoveError::Reply(FUNC_VOLT_RAIL_GET_VOLTAGE))
+        }
+        Err(SnapshotError::Reply(BootRequest::Clock(_))) => {
+            return Restore::Failed(MoveError::Reply(gp100_operating_point::FUNC_CLK_MEASURE))
+        }
+        Err(_) => return Restore::Failed(MoveError::NotReached),
+    };
+    let current = match boot_from_snapshot(plan, rails, snapshot) {
+        Ok(current) => current,
+        Err(_) => return Restore::Failed(MoveError::NotReached),
+    };
+    if current.point == *boot.point() {
+        return Restore::NotNeeded;
+    }
+    let boot_uv = boot.point().rails_uv();
+    let current_uv = current.point.rails_uv();
+    let rises = boot_uv
+        .iter()
+        .zip(current_uv)
+        .any(|(boot, current)| *boot > current);
+    let falls = boot_uv
+        .iter()
+        .zip(current_uv)
+        .any(|(boot, current)| *boot < current);
+    if rises && falls {
+        return Restore::Failed(MoveError::Mixed);
+    }
+    let mut restore = MoveResult {
+        boot: *boot,
+        target: current.point,
+        outcome: Outcome {
+            moved: false,
+            changed: false,
+            restored: false,
+            error: None,
+            restore_error: None,
+        },
+        position: Position::Target,
+    };
+    restore.restore_boot_with_message(session, transport, host, message, arrival)
 }
 
 #[cfg(test)]
@@ -1433,6 +1665,92 @@ mod tests {
     }
 
     #[test]
+    fn restoring_the_session_boot_point_works_after_several_moves() {
+        let image = p100_image();
+        let tables = card_tables(&image).unwrap();
+        let rails = rails(&tables);
+
+        // Without a signed session nothing is sent.
+        let mut fresh_card = Card::new();
+        let mut fresh_session = Session::default();
+        let mut fresh_transport = Transport::default();
+        assert_eq!(
+            restore_card_boot(
+                &mut fresh_session,
+                &mut fresh_transport,
+                &mut fresh_card,
+                &tables,
+                &rails,
+                &Boot {
+                    snapshot: BootSnapshot {
+                        rails_uv: RAILS_AT_REST,
+                        clocks_khz: BOOT_CLOCKS,
+                    },
+                    point: Point::new(tables.plan(), 810_000, &rails, RAILS_AT_REST).unwrap(),
+                },
+            ),
+            Restore::NotReady
+        );
+        assert!(fresh_card.requests.is_empty());
+
+        let mut card = Card::new();
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok());
+            // First move: boot A -> rung B. Save the session boot point A.
+            let first = move_card(
+                session,
+                transport,
+                &mut *card,
+                &tables,
+                &rails,
+                temp(25),
+                FusePolicy::Defaults,
+                target(1_037_000, [681_250; 2]),
+            )
+            .unwrap();
+            let boot_a = *first.boot();
+            assert_eq!(boot_a.point().clocks_khz(), BOOT_CLOCKS);
+            // Second move: boot B -> high point C. Its own boot is B, not the session boot.
+            let second = move_card(
+                session,
+                transport,
+                &mut *card,
+                &tables,
+                &rails,
+                temp(25),
+                FusePolicy::Defaults,
+                target(u32::MAX, HIGH_UV),
+            )
+            .unwrap();
+            assert_eq!(second.position(), Position::Target);
+            assert_ne!(second.boot().point().clocks_khz(), BOOT_CLOCKS);
+            assert_eq!(card.rails_uv, HIGH_UV);
+            assert_eq!(card.survey_clocks_khz, tables.plan().point_khz(u32::MAX));
+
+            // Restoring A from C goes clocks first (a fall) and verifies rails and all four
+            // clocks of A.
+            let before = card.requests.len();
+            assert_eq!(
+                restore_card_boot(session, transport, &mut *card, &tables, &rails, &boot_a,),
+                Restore::Restored
+            );
+            assert_eq!(card.rails_uv, RAILS_AT_REST);
+            assert_eq!(card.survey_clocks_khz, BOOT_CLOCKS);
+            assert!(card.requests.len() > before);
+            assert!(session.pmu_runs() && !session.distrusted());
+            assert!(transport.is_ready());
+            // Already at boot: only the read-only snapshot is read, no write is sent.
+            let writes_at_boot = write_kinds(card).len();
+            assert_eq!(
+                restore_card_boot(session, transport, &mut *card, &tables, &rails, &boot_a,),
+                Restore::NotNeeded
+            );
+            assert_eq!(write_kinds(card).len(), writes_at_boot);
+            finish(card, session, unload, transport);
+        });
+    }
+
+    #[test]
     fn the_guard_window_refuses_an_out_of_window_target_before_the_transport() {
         let image = p100_image();
         let tables = card_tables(&image).unwrap();
@@ -1450,7 +1768,13 @@ mod tests {
             let stopped = {
                 let mut post = session.post_start_write(transport, &mut guard).unwrap();
                 let mut firmware = PostStartFirmware::new(&mut post, card);
-                gp100_operating_point::move_to(&mut firmware, &mut message, boot_uv, &target_point)
+                gp100_operating_point::move_to(
+                    &mut firmware,
+                    &mut message,
+                    boot_uv,
+                    &target_point,
+                    Arrival::FULL,
+                )
             };
             assert_eq!(
                 stopped,

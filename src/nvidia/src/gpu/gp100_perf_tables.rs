@@ -66,7 +66,26 @@ pub struct Pstates {
 }
 
 impl Pstates {
+    const fn empty() -> Self {
+        Self {
+            pstates: [None; MAX_PSTATES],
+            rows: 0,
+            flags0: 0,
+            initial_level: 0,
+            cpi: [0; 2],
+        }
+    }
+
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom)?;
+        Ok(out)
+    }
+
+    /// Parse into zeroed storage: writes the parsed P-state entries and sets the header
+    /// fields (`enabled()` only exposes the parsed entries).
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>) -> Result<()> {
         let table = Table::Pstates;
         let data = rom.perf_table(table, 0x00)?;
         let &[0x50, 10, 3, count, 6, clocks, flags0, initial, cpi0, cpi1, ..] = data else {
@@ -76,7 +95,6 @@ impl Pstates {
             return Err(Error::Header(table));
         }
         let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
-        let mut pstates = [None; MAX_PSTATES];
         let mut levels = 0u16;
         for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -87,37 +105,35 @@ impl Pstates {
                 return Err(bad);
             }
             levels |= 1 << record[0];
-            let mut clocks = [ClockBounds::default(); PSTATE_CLOCKS];
-            for (domain, bounds) in clocks.iter_mut().enumerate() {
+            let mut bounds = [ClockBounds::default(); PSTATE_CLOCKS];
+            for (domain, out) in bounds.iter_mut().enumerate() {
                 let at = 3 + domain * 6;
                 let param0 = u16_at(record, at);
                 let param1 = u32_at(record, at + 2);
-                *bounds = ClockBounds::from_pstate_words(param0, param1);
+                *out = ClockBounds::from_pstate_words(param0, param1);
                 if param0 >> 14 != 0
                     || param1 >> 28 != 0
-                    || bounds.min_mhz > bounds.nominal_mhz
-                    || bounds.nominal_mhz > bounds.max_mhz
+                    || out.min_mhz > out.nominal_mhz
+                    || out.nominal_mhz > out.max_mhz
                 {
                     return Err(bad);
                 }
             }
-            pstates[index] = Some(Pstate {
+            self.pstates[index] = Some(Pstate {
                 level: record[0],
                 flags0: record[1],
                 lpwr_entry: record[2],
-                clocks,
+                clocks: bounds,
             });
         }
         if levels & 1u16.checked_shl(u32::from(initial)).unwrap_or(0) == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            pstates,
-            rows: count,
-            flags0,
-            initial_level: initial,
-            cpi: [cpi0, cpi1],
-        })
+        self.rows = count;
+        self.flags0 = flags0;
+        self.initial_level = initial;
+        self.cpi = [cpi0, cpi1];
+        Ok(())
     }
 
     pub fn rows(&self) -> u8 {
@@ -246,6 +262,7 @@ fn vfield_rows<'a, const N: usize>(
 }
 
 impl<'a> Vfe<'a> {
+    #[inline(never)]
     pub fn from_rom(rom: &Gp100Rom<'a>, thermal: &Thermal<'_>) -> Result<Self> {
         let table = Table::Vfe;
         let data = rom.perf_table(table, 0x20)?;
@@ -290,18 +307,21 @@ impl<'a> Vfe<'a> {
                 return Err(Error::Record(Table::VfieldRegisters, index as u8));
             }
         }
-        let mut ids = [false; 256];
+        let mut ids = [0u64; 4];
         for (index, field) in self.fields.iter().enumerate() {
             let desc = u16_at(field, 1);
             let (start, stop, register) = (desc & 0x1f, (desc >> 5) & 0x1f, (desc >> 10) & 0xf);
+            let id = usize::from(field[0]);
+            let bucket = id / 64;
+            let bit = 1u64 << (id % 64);
             if desc >> 14 != 0
                 || start > stop
                 || usize::from(register) >= self.field_registers.len()
-                || ids[usize::from(field[0])]
+                || ids[bucket] & bit != 0
             {
                 return Err(Error::Record(Table::VfieldFields, index as u8));
             }
-            ids[usize::from(field[0])] = true;
+            ids[bucket] |= bit;
         }
         Ok(())
     }
@@ -398,19 +418,21 @@ impl<'a> Vfe<'a> {
             }
         }
         // No cycles: resolve equations whose successors are resolved.
-        let mut resolved = [false; MAX_EQUATIONS];
+        let mut resolved = [0u64; 4];
+        let is_resolved =
+            |bits: &[u64; 4], index: usize| bits[index / 64] & (1u64 << (index % 64)) != 0;
         loop {
             let mut progress = false;
             let mut pending = false;
             for (index, equation) in self.equations.iter().enumerate() {
-                if equation[0] == EQU_DISABLED || resolved[index] {
+                if equation[0] == EQU_DISABLED || is_resolved(&resolved, index) {
                     continue;
                 }
                 let ready = Self::successors(equation)
                     .iter()
-                    .all(|&n| n == SKIP || resolved[usize::from(n)]);
+                    .all(|&n| n == SKIP || is_resolved(&resolved, usize::from(n)));
                 if ready {
-                    resolved[index] = true;
+                    resolved[index / 64] |= 1u64 << (index % 64);
                     progress = true;
                 } else {
                     pending = true;
