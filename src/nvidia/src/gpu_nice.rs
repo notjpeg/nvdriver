@@ -244,6 +244,15 @@ impl ComputePreemptMode {
             _ => None,
         }
     }
+
+    /// The mode this request gets when CILP is not allowed: CILP falls back to CTA, other modes
+    /// pass through.
+    pub const fn main_mode(self, cilp_allowed: bool) -> Self {
+        match self {
+            Self::Cilp if !cilp_allowed => Self::Cta,
+            other => other,
+        }
+    }
 }
 
 /// Returns `true` when `0x2080_1210` must be emitted to transition a channel's compute preemption

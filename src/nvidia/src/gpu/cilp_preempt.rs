@@ -12,14 +12,8 @@ pub const NV_PGRAPH_PRI_FE_CTXSW_USER_STATE0: u32 = 0x0040_4170;
 /// `NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL` (SM instruction-level preemption enable).
 pub const NV_PGRAPH_PRI_GPCS_TPCS_SM_PREEMPT_CTL: u32 = 0x0041_9f9c;
 
-/// Compute preemption granularity (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_CTA_*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ComputePreemptMode {
-    Wfi = 0,  // Wait-For-Idle (non-preemptive)
-    Cta = 1,  // Thread-block (CTA) boundary
-    Cilp = 2, // Compute Instruction-Level Preemption (mid-warp)
-}
+/// Compute preemption granularity: the shared `gpu_nice` type (WFI, CTA, CILP).
+pub use crate::gpu_nice::ComputePreemptMode;
 
 /// Graphics preemption granularity (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,14 +61,10 @@ impl PreemptController {
         compute: ComputePreemptMode,
         gfx: GfxPreemptMode,
     ) -> NvStatus {
-        let effective_compute = if compute == ComputePreemptMode::Cilp && !self.cilp_supported {
-            if self.fail_on_no_cilp {
-                return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
-            }
-            ComputePreemptMode::Cta
-        } else {
-            compute
-        };
+        if compute == ComputePreemptMode::Cilp && !self.cilp_supported && self.fail_on_no_cilp {
+            return NvStatus(0x56); // NV_ERR_NOT_SUPPORTED
+        }
+        let effective_compute = compute.main_mode(self.cilp_supported);
         if gfx == GfxPreemptMode::Gfxp && !self.gfxp_supported {
             return NvStatus(0x56);
         }

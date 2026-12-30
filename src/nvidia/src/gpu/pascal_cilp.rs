@@ -57,7 +57,7 @@
 //! Everything here is pure; the kernel/engine hooks in later slices do the register accesses.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
-use crate::gpu::cilp_preempt::ComputePreemptMode;
+use crate::gpu_nice::ComputePreemptMode;
 
 /// MAIN image `compute_preemption_options` ([A] stock 580.178.04 `_nv033715rm` writes it at
 /// `0x66d7a1`; nvgpu `hw_ctxsw_prog_gp10b.h`).
@@ -115,21 +115,16 @@ pub const NOTE_CILP_TEARDOWN_LIMIT: u32 = 32;
 /// fallback when `cilp_allowed` is false comes from [`main_compute_mode`]. `None`: not a compute
 /// mode.
 pub const fn requested_compute_mode(word: u32, cilp_allowed: bool) -> Option<ComputePreemptMode> {
-    let mode = match word {
-        0 => ComputePreemptMode::Wfi,
-        1 => ComputePreemptMode::Cta,
-        2 => ComputePreemptMode::Cilp,
-        _ => return None,
+    let Some(mode) = ComputePreemptMode::from_u32(word) else {
+        return None;
     };
     Some(main_compute_mode(mode, cilp_allowed))
 }
 
-/// The mode a MAIN image gets for `mode`: CILP only when `cilp_allowed`, else CTA.
+/// The mode a MAIN image gets for `mode`: CILP only when `cilp_allowed`, else CTA
+/// ([`ComputePreemptMode::main_mode`]).
 pub const fn main_compute_mode(mode: ComputePreemptMode, cilp_allowed: bool) -> ComputePreemptMode {
-    match mode {
-        ComputePreemptMode::Cilp if !cilp_allowed => ComputePreemptMode::Cta,
-        other => other,
-    }
+    mode.main_mode(cilp_allowed)
 }
 
 /// Whether `gp100_cilp` turns CILP on for this engine: the parameter is non-zero, the chip is a
