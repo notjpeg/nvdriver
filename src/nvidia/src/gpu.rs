@@ -111,6 +111,7 @@ pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 pub mod gp100_pmu_survey;
+pub mod gp100_pmu_tables;
 pub mod gp100_power_sensor;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
