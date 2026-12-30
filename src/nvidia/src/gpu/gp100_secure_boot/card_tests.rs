@@ -181,6 +181,10 @@ pub struct Card {
     /// Optional reply to an `RM_PMU_UNIT_I2C` RX_QUEUE request: `(7-bit address, register) -> word`
     /// written big-endian at the I2C surface offset before the answer is posted.
     pub i2c_reply: Option<fn(u8, u8) -> u16>,
+    /// Rail replies of a read-only PMU survey, in µV.
+    pub survey_rails_uv: [u32; 2],
+    /// Clock replies of a read-only PMU survey, in the order of `gp100_pmu_survey::DOMAINS`.
+    pub survey_clocks_khz: [u32; 4],
     messages: u32,
     firmware_started_at: u64,
 }
@@ -247,6 +251,8 @@ impl Card {
             back_at: None,
             requests: Vec::new(),
             i2c_reply: None,
+            survey_rails_uv: [668_750, 668_750],
+            survey_clocks_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
             messages: 0,
             firmware_started_at: 0,
         }
@@ -416,6 +422,29 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
+        match (call.0, call.1) {
+            (0x0e, 0x04) => {
+                let rail = self.surface_get(request + 0x14) as usize;
+                let uv = self.survey_rails_uv.get(rail).copied().unwrap_or(0);
+                self.surface_put(request + 0x10, &uv.to_le_bytes());
+            }
+            (0x0d, 0x09) => {
+                let domain = self.surface_get(request + 0x10);
+                let slot = match domain {
+                    0x1000 => 0,
+                    0x4000 => 1,
+                    0x2000 => 2,
+                    0x8000 => 3,
+                    _ => usize::MAX,
+                };
+                if slot < 4 {
+                    let khz = self.survey_clocks_khz[slot];
+                    let at = 0x14 + 4 * domain.trailing_zeros();
+                    self.surface_put(request + at, &khz.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
         if let Some(reply) = self.i2c_reply {
             let addr7 = ((parameter & 0xff) >> 1) as u8;
             let reg = self.surface_get(request + 0x18) as u8;

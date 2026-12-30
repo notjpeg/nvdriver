@@ -352,6 +352,10 @@ static bool gp100_pmu_i2c;
 module_param(gp100_pmu_i2c, bool, 0400);
 MODULE_PARM_DESC(gp100_pmu_i2c, "Opt in to reading Tesla P100 (10de:15f8) board power through the running signed PMU firmware's read-only RM_PMU_UNIT_I2C unit channel (needs gp100_signed_gr=1; read-only, no clock or voltage writes, no CPU I2C fallback; default: 0)");
 bool nv_rs_gp100_pmu_i2c(void) { return gp100_pmu_i2c; }
+static bool gp100_pmu_survey;
+module_param(gp100_pmu_survey, bool, 0400);
+MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs gp100_signed_gr=1; no clock, voltage or table writes; default: 0)");
+bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
 static bool nv_rs_going_down(void)
