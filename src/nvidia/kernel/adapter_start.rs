@@ -4266,13 +4266,14 @@ fn retire_signed_gr(
     lease: &GpuLease,
     signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), i32> {
-    let Some(signed_gr) = signed_gr else {
+    let Some(mut signed_gr) = signed_gr else {
         return Ok(());
     };
     // SAFETY: process context, and the caller dropped its register guard.
     match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr),
         Err(error) => {
+            signed_gr.shut_down_transport();
             crate::gp100_signed_gr::not_released(lease.pci_token(), error);
             Err(error)
         }
