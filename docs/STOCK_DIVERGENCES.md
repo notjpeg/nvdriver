@@ -3896,14 +3896,14 @@ Existing entries keep their original numbers.
 
 ## LSF entry headers
 
-### SD-143 — Segment-table totals use checked arithmetic instead of wrapping
+### SD-3763 — Segment-table totals use checked arithmetic instead of wrapping
 
 - **Stock**: 580.178.04 `_nv043182rm` sums the segment-table `ucode_size` and `data_size` totals with wrapping 32-bit additions, so an overflowing table wraps to a small total.
 - **nvdriver**: `lsf_entry::Segments::parse` uses `checked_add` for every segment total and returns `Error::Overflow` when a sum exceeds `u32::MAX`; `wpr_blob` surfaces it as `Error::Entry(Error::Overflow)`.
 - **Why**: A wrapped total can pass the later image-bounds checks with a small size and admit a malformed segment table; rejecting the overflow fails closed before any Falcon image is placed.
 - **Stock's likely reason**: Guess: stock assumes the signed segment table fits the 32-bit header fields and does not guard the sums.
 - **Suspect it when**: A crafted or corrupt NVDEC segment table whose segment sizes sum past `u32::MAX` is refused with `Error::Entry(Error::Overflow)` where stock would wrap to a small `ucode_size` or `data_size`.
-- **Code**: `src/nvidia/src/gpu/lsf_entry.rs` (`Segments::parse`, comment `stock divergence SD-143`).
+- **Code**: `src/nvidia/src/gpu/lsf_entry.rs` (`Segments::parse`, comment `stock divergence SD-3763`).
 - **Status**: Open.
 
 ## VBIOS BIT token admission

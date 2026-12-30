@@ -182,10 +182,15 @@ impl Segments {
         let last = count
             .checked_mul(4)
             .and_then(|n| n.checked_add(6))
-            .filter(|index| index.checked_mul(4).is_some_and(|end| end < record.len()))
+            .filter(|index| {
+                index
+                    .checked_mul(4)
+                    .and_then(|start| start.checked_add(4))
+                    .is_some_and(|end| end <= record.len())
+            })
             .ok_or(Error::Descriptor)?;
-        // Stock divergence SD-143: the original wraps these 32-bit segment totals;
-        // refuse an overflow instead of admitting a wrapped small image size.
+        // Stock divergence SD-3763: the original wraps these 32-bit segment totals;
+        // refuse an overflow so a wrapped total never reaches the LSB header.
         let bootloader_code_size = word(1)?;
         let mut ucode_size = bootloader_code_size;
         let mut data_size = word(3)?;
@@ -528,6 +533,14 @@ mod tests {
 
     fn table(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn segment_table_rejects_truncated_trailing_word() {
+        // The trailing word starts at byte 40 and needs four bytes, so 41 bytes is short.
+        let mut bytes = table(&[0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        bytes.truncate(41);
+        assert_eq!(Segments::parse(&bytes), Err(Error::Descriptor));
     }
 
     #[test]
