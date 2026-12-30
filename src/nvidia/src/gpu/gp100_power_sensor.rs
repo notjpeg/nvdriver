@@ -10,18 +10,20 @@
 //! #2277):
 //! - DCB 4.1 (image +0x36), header length at +1 at least 23 -> CCB (I2C table, DCB+4) v4.1:
 //!   header length at +1 at least 6, byte 4 bits 3:0 names the primary and byte 5 bits 3:0 the
-//!   secondary CCB entry; entry bits 4:0 are the PMGR port. P100: primary = entry 2 = port 2,
-//!   secondary = entry 1 = port 1.
+//!   secondary CCB entry (`0x0f` = absent); entry bits 4:0 are the PMGR port. P100: primary =
+//!   entry 2 = port 2, secondary = entry 1 = port 1.
 //! - DCB+18 -> external device table v4.0: entry type, 8-bit address, bus (byte 2 bit 4: 0
 //!   primary, 1 secondary). P100: two INA3221 (`0x4e`) at `0x40` and `0x41` on the primary bus.
 //! - BIT `P` v2 +0x28 -> power sensor table v2.0: entry byte 0 type (1 = I2C device), byte 1 the
 //!   external device, byte 2 bit 0 set for 8.8 fixed-point shunts, then per INA3221 input a u16
 //!   shunt at +5, +7, +9 in mOhm as 8.8 fixed point (`0x0200` = 2.0 mOhm); 0 means the input is
 //!   unused.
-//! - BIT `P` v2 +0x3c -> power topology table v2.0 (NVIDIA's channels; channel 0 is the board
-//!   power draw). Type-1 entries name a sensor table entry (byte 14) and an input 0..=2
-//!   (byte 15). P100: channel 3 = sensor 0 input 0 (PCIe slot 12 V), channel 4 = sensor 0
-//!   input 2 (8-pin 12 V input); channel 0 carries the 400 mA offset as a u32 at +10.
+//! - BIT `P` v2 +0x3c -> power topology table v2.0 (header at least 6 bytes, entries at least
+//!   22 bytes; NVIDIA's channels; channel 0 is the board power draw). Mode-0 channels carry a
+//!   current-calibration slope at +6 (`0x1000` = 1.0) and offset at +10. Type-1 entries name a
+//!   sensor table entry (byte 14) and an input 0..=2 (byte 15). P100: channel 3 = sensor 0
+//!   input 0 (PCIe slot 12 V), channel 4 = sensor 0 input 2 (8-pin 12 V input), both with
+//!   identity slope and zero offset; channel 0 carries the 400 mA offset as a u32 at +10.
 //!
 //! [O] Board power equals channel 3 + channel 4 + the 400 mA offset, each at the
 //! current-weighted bus voltage of the two inputs (#2277: a measured fit across idle and load,
@@ -42,6 +44,10 @@ const EXTDEV_INA3221: u8 = 0x4e;
 const TOPOLOGY_BOARD: [u32; 2] = [3, 4];
 /// The topology channel carrying the current offset.
 const TOPOLOGY_TOTAL: u32 = 0;
+/// CCB default-bus value meaning no bus is selected.
+const CCB_DEFAULT_NONE: u8 = 0x0f;
+/// Identity current-calibration slope (`SFXP4_12`, 1.0).
+const IDENTITY_SLOPE: u32 = 0x1000;
 
 /// One INA3221 as the VBIOS places it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,8 +86,8 @@ pub enum Refusal {
     Bit,
     /// DCB is not 4.1 with its signature and a header of at least 23 bytes.
     Dcb,
-    /// CCB is not v4.1 with a 6-byte header and 4-byte entries, or a selected entry has no I2C
-    /// port below 10.
+    /// CCB is not v4.1 with a 6-byte header and 4-byte entries, or a selected default bus is
+    /// absent (`0x0f`) or has no I2C port below 10.
     Ccb,
     /// External device table is not v4.0 with 4-byte entries.
     Extdev,
@@ -288,7 +294,7 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
     } else {
         secondary_default & 0x0f
     };
-    if index >= ccb_count {
+    if index == CCB_DEFAULT_NONE || index >= ccb_count {
         return Err(Refusal::Ccb);
     }
     let ccb_entry = entry_at(ccb, u32::from(index), ccb_hdr, ccb_size, Refusal::Ccb)?;
@@ -302,7 +308,7 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
         return Err(Refusal::Topology);
     }
     let (tp_ver, tp_hdr, tp_size, tp_count) = table_head(rom, tp, true)?;
-    if tp_ver != 0x20 || tp_size < 16 || u32::from(tp_count) <= TOPOLOGY_BOARD[1] {
+    if tp_ver != 0x20 || tp_hdr < 6 || tp_size < 22 || u32::from(tp_count) <= TOPOLOGY_BOARD[1] {
         return Err(Refusal::Topology);
     }
     let channel = |i: u32| entry_at(tp, i, tp_hdr, tp_size, Refusal::Topology);
@@ -326,6 +332,13 @@ pub fn parse_layout(rom: &mut impl Rom) -> Result<Layout, Refusal> {
         let sensor = rails.iter().position(|&r| r == rail);
         let sensor = sensor.ok_or(Refusal::Topology)?;
         if ty != 1 || input > 2 {
+            return Err(Refusal::Topology);
+        }
+        // Type 1, mode 0 (the whole type byte is 1) uses +6 slope and +10 offset as channel
+        // current calibration; only the identity calibration is modelled for the board total.
+        if u32_at(rom, next(c, 6, Refusal::Topology)?)? != IDENTITY_SLOPE
+            || u32_at(rom, next(c, 10, Refusal::Topology)?)? != 0
+        {
             return Err(Refusal::Topology);
         }
         let shunt = sensors[sensor].shunt_q8[usize::from(input)];
