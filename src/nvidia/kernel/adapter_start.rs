@@ -2164,6 +2164,11 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// refused with the pipeline's `Refusal` discriminant, `020r` polling stopped with the
 /// `P100_STOP_*` reason `r`.
 const NOTE_GP100_PMU_POWER: u32 = 0x4c47_0026;
+/// One-shot read-only P100 PMU survey (`gp100_pmu_survey`): `0` on success, otherwise the
+/// `SurveyError::code` (bits 8..15 kind, low byte request slot or index).
+const NOTE_GP100_PMU_SURVEY: u32 = 0x4c47_0027;
+/// A successful P100 PMU survey: rail 0 and 1 in µV, then the four clocks in kHz, in order.
+const NOTE_GP100_PMU_SURVEY_VALUES: u32 = 0x4c47_0028;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -3811,6 +3816,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                     None => None,
                 };
+                // One-shot read-only PMU survey through the same retained session
+                // (`gp100_pmu_survey`); off, no request is sent.
+                #[cfg(not(nv_rs_edu_guest))]
+                start_gp100_pmu_survey(lease, pci, &mut signed);
                 let init_power_mw = match gp100_pmu_init {
                     Some(mw) => mw,
                     None => match legacy_ina3221 {
@@ -4198,6 +4207,49 @@ fn publish_legacy_board_power(
     // SAFETY: the caller passes the live PCI token of its lease and does not hold the node lock.
     unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None, false) };
     crate::rmapi_node::add_live_energy_mj(energy_gpu_id, energy.record(now_ns, hw_power_mw));
+}
+
+/// Runs the one-shot read-only P100 PMU survey when `gp100_pmu_survey` is on and a signed session
+/// is running. Parameter off, no running session, or registers that cannot be locked send
+/// nothing; a failure is recorded and logged without failing the open.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gp100_pmu_survey(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    signed: &mut Option<SignedSlot>,
+) {
+    if !crate::gp100_signed_gr::pmu_survey_enabled() {
+        return;
+    }
+    let Some(gr) = signed.as_mut().and_then(|slot| slot.get().running_mut()) else {
+        return;
+    };
+    // SAFETY: process context, no register guard is held.
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    match gr.survey_pmu(&mut guard) {
+        Ok(survey) => {
+            let values = survey.rails_uv.into_iter().chain(survey.clocks_khz);
+            // SAFETY: the lease keeps `pci` live for the calls.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GP100_PMU_SURVEY, 0);
+                for value in values {
+                    nv_rs_bringup_note(pci, NOTE_GP100_PMU_SURVEY_VALUES, value);
+                }
+            }
+        }
+        Err(error) => {
+            let code = error.code();
+            let what = c"gp100_pmu_survey: read-only PMU survey failed";
+            // SAFETY: the lease keeps `pci` live for the call; `what` is NUL-terminated.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GP100_PMU_SURVEY, code);
+                nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), code as i32);
+            }
+        }
+    }
 }
 
 /// Enables P100 board power on a running signed session when `gp100_pmu_i2c` is on and the

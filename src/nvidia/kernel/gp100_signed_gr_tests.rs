@@ -21,6 +21,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
+    safe fn fixture_gp100_pmu_survey_set(on: bool);
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
@@ -472,6 +473,32 @@ fn the_pmu_i2c_option_is_read_from_the_module_parameter() {
     fixture_gp100_pmu_i2c_set(true);
     let _restore = Restore(|| fixture_gp100_pmu_i2c_set(false));
     assert!(pmu_i2c_enabled());
+}
+
+#[test]
+fn the_pmu_survey_option_is_read_from_the_module_parameter() {
+    assert!(!pmu_survey_enabled());
+    fixture_gp100_pmu_survey_set(true);
+    let _restore = Restore(|| fixture_gp100_pmu_survey_set(false));
+    assert!(pmu_survey_enabled());
+}
+
+#[test]
+fn a_pmu_survey_without_a_started_session_sends_nothing_and_keeps_the_transport() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let mut transport = Transport::for_pascal();
+        let mut io = InitIo::new();
+        assert_eq!(transport.receive_init(&mut io), Ok(NvStatus::OK));
+        let mut gr = running_with_transport(firmware, transport);
+        let mut host = Plain::new(0, 0);
+        assert_eq!(gr.survey_pmu(&mut host), Err(SurveyError::NotReady));
+        assert!(!gr.pmu.as_ref().session.pmu_runs());
+        assert!(!gr.pmu.as_ref().session.distrusted());
+        assert!(gr.pmu.as_ref().transport.is_ready());
+        gr.shut_down_transport();
+        assert!(!gr.pmu.as_ref().transport.is_ready());
+    });
 }
 
 #[test]

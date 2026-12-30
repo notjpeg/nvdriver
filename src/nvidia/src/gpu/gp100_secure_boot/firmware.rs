@@ -23,10 +23,12 @@ use crate::{
         bar0_poll::is_pri_fault_word,
         ga10x_gsp::UFLUSH_FB_FLUSH as BUS_FLUSH,
         gp100_cold_devinit_pio::{MAILBOX1, SCTL},
+        gp100_operating_point::{CLK_MEASURE_BYTES, FUNC_CLK_MEASURE},
         legacy_hal::pre_gsp_boot::{
             start_falcon, FECS_FALCON_BASE, GPCCS_FALCON_BASE, PMU_FALCON_BASE,
         },
         ofa_nvjpg::FALCON_SCTL_OFF as FALCON_SCTL,
+        pmu_clk_groups::UNIT_CLK,
         pmu_events::Handler,
         pmu_fbq::{
             self, bootstrap_request, region_request, Transport, COMMAND_ELEMENT, FALCON_FECS,
@@ -40,6 +42,7 @@ use crate::{
             DMEMD, DMEM_BOUNDARY, HWCFG, INSTANCE, IRQSCLR, MAILBOX0, TRANSFER_INDEX,
         },
         pmu_surface_size::GV100_SUPER_SURFACE_BYTES,
+        pmu_volt::{FUNC_VOLT_RAIL_GET_VOLTAGE, RPC_SIZE_VOLT_RAIL_GET_VOLTAGE, UNIT_VOLT},
         registers::RegisterIo,
     },
     le::{get, idx},
@@ -413,11 +416,18 @@ pub(super) fn check_request(request: &[u8], scratch_bytes: usize) -> Result<(), 
     }
 }
 
-/// This stage permits only the read-only I2C receive request after the start. Voltage and clock
-/// writes are refused until a later stage adds their checks.
+/// After the start only the recorded read-only requests are allowed: the I2C receive
+/// (`RM_PMU_UNIT_I2C`), `VOLT_RAIL_GET_VOLTAGE` and `CLK_MEASURE`, with the exact length of the
+/// latter two. Voltage, clock and board-object writes stay refused.
 pub(super) fn check_read_only(request: &[u8]) -> Result<(), Error> {
-    let read = request.len() >= 3 && request[1] == UNIT_I2C && request[2] == FUNC_I2C_RX_QUEUE;
-    if read {
+    let i2c = request.len() >= 3 && request[1] == UNIT_I2C && request[2] == FUNC_I2C_RX_QUEUE;
+    let rail = request.len() == RPC_SIZE_VOLT_RAIL_GET_VOLTAGE
+        && request[1] == UNIT_VOLT
+        && request[2] == FUNC_VOLT_RAIL_GET_VOLTAGE;
+    let clk = request.len() == CLK_MEASURE_BYTES
+        && request[1] == UNIT_CLK
+        && request[2] == FUNC_CLK_MEASURE;
+    if i2c || rail || clk {
         Ok(())
     } else {
         Err(Error::PmuFirmware)

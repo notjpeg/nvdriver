@@ -17,11 +17,18 @@ use super::{
 use crate::{
     gpu::{
         gp100_acr,
+        gp100_operating_point::{build_clk_measure_rpc, FUNC_CLK_MEASURE},
+        gp100_pmu_survey::{self, Request as SurveyRequest, SurveyError},
         gr_golden::FECS_METHOD_PUSH,
         legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PMU_BIT,
+        pmu_clk_groups::UNIT_CLK,
         pmu_fbq::{self, Transport},
         pmu_i2c::{self, encode_rx_reg16, SURFACE_I2C_OFFSET},
         pmu_level::{CLOCK_DIVIDER, CLOCK_MUX, CLOCK_PLL_COEFFICIENT, CLOCK_PLL_CONFIG},
+        pmu_volt::{
+            build_volt_rail_get_voltage_rpc, FUNC_VOLT_RAIL_GET_VOLTAGE, FUNC_VOLT_SET_VOLTAGE,
+            UNIT_VOLT,
+        },
     },
     le,
 };
@@ -798,6 +805,170 @@ fn a_keeping_start_keeps_the_transport_ready_for_a_read_only_i2c_read() {
         assert!(!transport.is_ready());
         assert_eq!(stop(card, session, Some(unload)), Ok(()));
         assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn the_post_start_allowlist_accepts_only_the_recorded_read_only_requests() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let before = card.requests.len();
+        {
+            let mut post = session.post_start(transport).unwrap();
+            let mut rail = build_volt_rail_get_voltage_rpc(0);
+            assert_eq!(post.call(card, &mut rail, 0), Ok(()));
+            let mut rail = build_volt_rail_get_voltage_rpc(1);
+            assert_eq!(post.call(card, &mut rail, 0), Ok(()));
+            let mut clock = build_clk_measure_rpc(0x1000).unwrap();
+            assert_eq!(post.call(card, &mut clock, 0), Ok(()));
+            assert_eq!(card.requests.len(), before + 3);
+            let mut refused: Vec<Vec<u8>> = Vec::new();
+            let mut short = build_volt_rail_get_voltage_rpc(0).to_vec();
+            short.pop();
+            refused.push(short);
+            let mut long = build_volt_rail_get_voltage_rpc(0).to_vec();
+            long.push(0);
+            refused.push(long);
+            let mut short = build_clk_measure_rpc(0x1000).unwrap().to_vec();
+            short.pop();
+            refused.push(short);
+            let mut long = build_clk_measure_rpc(0x1000).unwrap().to_vec();
+            long.push(0);
+            refused.push(long);
+            let mut set_voltage = vec![0u8; 0xd8];
+            set_voltage[1] = UNIT_VOLT;
+            set_voltage[2] = FUNC_VOLT_SET_VOLTAGE;
+            refused.push(set_voltage);
+            let mut set_clock = vec![0u8; 0xd8];
+            set_clock[1] = UNIT_CLK;
+            set_clock[2] = 0x0b;
+            refused.push(set_clock);
+            let mut load_clock = vec![0u8; 0x20];
+            load_clock[1] = UNIT_CLK;
+            load_clock[2] = 0x0a;
+            refused.push(load_clock);
+            let mut group_set = vec![0u8; 0x14];
+            group_set[1] = UNIT_VOLT;
+            group_set[2] = 0x00;
+            refused.push(group_set);
+            for mut request in refused {
+                assert_eq!(
+                    post.call(card, &mut request[..], 0),
+                    Err(Error::PmuFirmware),
+                    "{:02x?}",
+                    request[..0x18.min(request.len())].to_vec()
+                );
+            }
+            assert_eq!(card.requests.len(), before + 3);
+        }
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_pmu_survey_reads_the_two_rails_and_four_clocks_over_the_post_start_session() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let before = card.requests.len();
+        let survey = {
+            let mut post = session.post_start(transport).unwrap();
+            gp100_pmu_survey::survey_post_start(&mut post, card)
+        }
+        .unwrap();
+        assert_eq!(survey.rails_uv, [668_750, 668_750]);
+        assert_eq!(
+            survey.clocks_khz,
+            [810_000, 1_544_000, 1_544_000, 1_670_000]
+        );
+        assert_eq!(card.requests.len(), before + 6);
+        assert_eq!(
+            &card.requests[before..],
+            [
+                (UNIT_VOLT, FUNC_VOLT_RAIL_GET_VOLTAGE, 0, 0),
+                (UNIT_VOLT, FUNC_VOLT_RAIL_GET_VOLTAGE, 0, 1),
+                (UNIT_CLK, FUNC_CLK_MEASURE, 0x1000, 0),
+                (UNIT_CLK, FUNC_CLK_MEASURE, 0x4000, 0),
+                (UNIT_CLK, FUNC_CLK_MEASURE, 0x2000, 0),
+                (UNIT_CLK, FUNC_CLK_MEASURE, 0x8000, 0),
+            ]
+        );
+        assert_eq!(card.writes_to(0x2_0000..0x2_1000), 0);
+        assert_eq!(card.writes_to(0x13_0000..0x13_8000), 0);
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn a_pmu_survey_failure_stops_at_the_failing_request_and_fails_closed() {
+    let refusal = |firmware| SurveyError::Refused(SurveyRequest::Rail(0), firmware);
+    for (wrong, expected) in [
+        (
+            Wrong::NoReply(3),
+            SurveyError::Timeout(SurveyRequest::Rail(0)),
+        ),
+        (
+            Wrong::Halts(3),
+            SurveyError::Transport(SurveyRequest::Rail(0)),
+        ),
+        (
+            Wrong::Irregular(3),
+            SurveyError::Transport(SurveyRequest::Rail(0)),
+        ),
+        (
+            Wrong::Short(3),
+            SurveyError::Transport(SurveyRequest::Rail(0)),
+        ),
+        (
+            Wrong::Event(3),
+            SurveyError::Transport(SurveyRequest::Rail(0)),
+        ),
+        (Wrong::Refuses(3), refusal(NvStatus(0x56))),
+        (Wrong::FwStatus(0x30, 3), refusal(NvStatus(0x14))),
+    ] {
+        let mut card = Card::with(wrong);
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok(), "{wrong:?}");
+            let survey = {
+                let mut post = session.post_start(transport).unwrap();
+                gp100_pmu_survey::survey_post_start(&mut post, card)
+            };
+            assert_eq!(survey, Err(expected), "{wrong:?}");
+            assert_eq!(card.requests.len(), 4, "{wrong:?}");
+            assert!(session.post_start(transport).is_err(), "{wrong:?}");
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()), "{wrong:?}");
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn a_pmu_survey_range_failure_stops_without_distrusting_the_session() {
+    let mut card = Card::new();
+    card.survey_rails_uv = [0, 668_750];
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let survey = {
+            let mut post = session.post_start(transport).unwrap();
+            gp100_pmu_survey::survey_post_start(&mut post, card)
+        };
+        assert_eq!(survey, Err(SurveyError::RailRange { rail: 0, uv: 0 }));
+        assert_eq!(card.requests.len(), 4);
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && session.pmu_runs());
+        assert!(session.post_start(transport).is_ok());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
         card.assert_restored();
     });
 }
