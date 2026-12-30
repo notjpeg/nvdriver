@@ -48,13 +48,13 @@
 //!
 //! ## `0x84` and the cloned-context header
 //!
-//! `gr_golden::gp100::CLONED_CONTEXT_HEADER` carries `(0x84, 1)` (CTA) for a copied per-TSG MAIN
-//! image. That header must not stay a second uncoordinated writer of the compute preemption word:
-//! the clone path must write the effective mode from [`main_compute_mode`] (CILP only when
-//! [`cilp_allowed`], else CTA) to `0x84` after the header, verify the readback, and fall back to
-//! a verified CTA when CILP does not take.
+//! `gr_golden::gp100::CLONED_CONTEXT_HEADER` writes `(0x84, 1)` (CTA) so a fresh per-TSG MAIN
+//! starts in CTA. The engine clone path (`finish_cloned_context`) overwrites `0x84` with the
+//! mode from [`main_compute_mode`] only when the group asks for CILP and [`cilp_allowed`] holds,
+//! verifying the write; otherwise the verified CTA header word stands, and a failed CILP write
+//! falls back to a verified CTA. No second path writes `0x84`.
 //!
-//! Everything here is pure; the kernel/engine hooks in later slices do the register accesses.
+//! Everything here is pure; the kernel/engine hooks do the register accesses.
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::cilp_preempt::ComputePreemptMode;

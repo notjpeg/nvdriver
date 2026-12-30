@@ -520,10 +520,8 @@ pub(super) fn check_read_only(request: &[u8]) -> Result<(), Error> {
 const UNIT_PERF: u8 = 0x13;
 const UNIT_PMGR: u8 = 0x18;
 /// `RM_PMU_UNIT_CLK` clock requests, as in `gp100_operating_point`.
-const FUNC_CLK_MEASURE: u8 = 0x09;
 const FUNC_CLK_LOAD: u8 = 0x0a;
 const FUNC_CLK_SET: u8 = 0x0b;
-const CLK_MEASURE_BYTES: usize = 0x94;
 const CLK_LOAD_BYTES: usize = 0x20;
 const CLK_SET_BYTES: usize = 0xd8;
 

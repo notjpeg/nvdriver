@@ -679,6 +679,7 @@ extern void *mock_param_allow_laptop_tgp_override(void);
 extern void *mock_param_v100_p0_volt_uv(void);
 extern void *mock_param_runtime_engines(void);
 extern void *mock_param_firmware_provenance(void);
+extern void *mock_param_gp100_cilp(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_offset_mhz(void);
 extern void *mock_cb_arg_gpc_clk_offset_mhz(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_max_mhz(void);
@@ -2310,6 +2311,10 @@ static void test_runtime_kthread_and_requests(void)
 
 int main(void)
 {
+    assert(nv_rs_gp100_cilp() == 0);
+    *(unsigned int *)mock_param_gp100_cilp() = 1;
+    assert(nv_rs_gp100_cilp() == 1);
+    *(unsigned int *)mock_param_gp100_cilp() = 0;
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();

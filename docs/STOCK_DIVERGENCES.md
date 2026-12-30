@@ -348,7 +348,9 @@ Existing entries keep their original numbers.
   `0x2634`. Once a group has used that up, each further default wait for it ends after 50 ms
   (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. On Pascal the recovery after a GPU fault
   waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
-  and #2037 reports a GP107 on which a channel behind a fault was never preempted.
+  and #2037 reports a GP107 on which a channel behind a fault was never preempted. With
+  `gp100_signed_gr=1` and `gp100_cilp=1` (default off) a signed-start GP100 gives a CUDA context
+  CILP, as stock does (SD-263).
 - **Why.** GM107 stops compute only between thread blocks. Pascal
   without CILP (nvdriver does not turn it on) stops a kernel between thread blocks only, so a long
   one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
@@ -409,6 +411,16 @@ Existing entries keep their original numbers.
 - **Status.** Active for class-5 status after a clean `PERF LOAD` (SD-219).
 - **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
   `Stock divergences SD-36 and SD-107`).
+
+### SD-263: GP100 CILP is opt-in behind `gp100_cilp=1` and falls back to verified CTA
+
+- **Stock:** 580.178.04 turns CILP on for compute contexts, so a long kernel can be preempted mid-execution; the field report observed a long kernel stop inside all-SM silences while small kernels ran, and it continued with correct results.
+- **nvdriver:** `0x20801210` reaches the channel handler on a signed-start GP100 (`gp100_signed_gr=1`). With `gp100_cilp=0` (default), a CILP request is stored as CTA and the clone header keeps `0x84 = 1` as before. With `gp100_cilp=1` on a signed-start GP100 (`10de:15f8`), a CILP request writes `2` to the per-TSG MAIN `0x84` through a verified PRAMIN window write and zeroes the save counters `0xd0..0xdc`; a MAIN is never left unverified: a failed CILP word is rewritten as verified CTA (`1`) with note `43490012`. The first 32 contexts of an activation log their save counters and mode at teardown (notes `43490010`/`43490011`), and a FECS `CTXSW_INTR1` (CILP save done) is cleared and counted (note `43490014`). Other GPUs, an unsigned GP100, or `gp100_cilp=0` keep CTA, and the stub `0x20801210` answer is unchanged where no signed Pascal runtime owns the channels.
+- **Why:** the `0x84` and `0xd0..0xdc` MAIN offsets come from nvgpu's gp10b definitions and are not yet independently proven on GP100 in this tree; the verified write, CTA fallback, teardown notes and field preemption test are the safety net. CILP has not been validated on hardware behind this start, and PR 332 saw FECS wedge in a CILP save on GP102, so CILP is strictly gated to the signed-start board and defaults off.
+- **Stock's likely reason:** stock turns CILP on for compute contexts to preempt long kernels at instruction granularity.
+- **Suspect it when:** with `gp100_cilp=1` a CUDA context still stops only between thread blocks, a MAIN write does not take the requested mode, or notes `43490012`/`43490013` appear.
+- **Code:** `src/nvidia/src/gpu/pascal_cilp.rs`, `src/nvidia/kernel/rmapi_engine.rs` (`gp100_cilp_on`, `finish_cloned_context`, `gp107_program_main_compute_preemption`, `note_gp100_cilp_teardown`, `clear_gp100_cilp_intr1`), `src/nvidia/src/rmapi/channel.rs` (`set_gp107_compute_preemption`), `kernel-open/nvidia/gpu_owner.c` (`gp100_cilp`).
+- **Status:** open (default off; hardware acceptance pending).
 
 ### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is asked for nothing else
 
