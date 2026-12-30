@@ -187,6 +187,15 @@ pub struct Card {
     pub rails_uv: [u32; 2],
     /// Clock replies of a read-only PMU survey, in the order of `gp100_pmu_survey::DOMAINS`.
     pub survey_clocks_khz: [u32; 4],
+    /// Whether a clean `CLK_SET` moves the measured clocks to the requested values. `false`: the
+    /// clocks stay where they are (a clock that never reaches its target).
+    pub clocks_follow: bool,
+    /// A rail that a clean `VOLT_SET_VOLTAGE` does not move to its target.
+    pub stuck_rail: Option<usize>,
+    /// A clock domain (slot in `CLOCKS` order) that a clean `CLK_SET` does not move.
+    pub stuck_clock: Option<usize>,
+    /// CRC-32 of the bytes from `+0x10` of every fixed-length request, in arrival order.
+    pub checksums: Vec<((u8, u8), u32)>,
     messages: u32,
     firmware_started_at: u64,
 }
@@ -255,6 +264,10 @@ impl Card {
             i2c_reply: None,
             rails_uv: RAILS_AT_REST,
             survey_clocks_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
+            clocks_follow: true,
+            stuck_rail: None,
+            stuck_clock: None,
+            checksums: Vec::new(),
             messages: 0,
             firmware_started_at: 0,
         }
@@ -424,7 +437,22 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
+        if let Some(len) = fixed_request_bytes(call.0, call.1) {
+            let checksum = self.request_checksum(request, len);
+            self.checksums.push(((call.0, call.1), checksum));
+        }
         match (call.0, call.1) {
+            (0x0e, 0x02) => {
+                let count = usize::from(self.surface_get(request + 0x14) as u8);
+                for slot in 0..count.min(2) {
+                    let record = request + 0x18 + slot as u32 * 0x18;
+                    let rail = self.surface_get(record) as usize;
+                    let uv = self.surface_get(record + 4);
+                    if rail < 2 && self.stuck_rail != Some(rail) {
+                        self.rails_uv[rail] = uv;
+                    }
+                }
+            }
             (0x0e, 0x04) => {
                 let rail = usize::from(flag);
                 let uv = self.rails_uv.get(rail).copied().unwrap_or(0);
@@ -443,6 +471,24 @@ impl Card {
                     let khz = self.survey_clocks_khz[slot];
                     let at = 0x14 + 4 * domain.trailing_zeros();
                     self.surface_put(request + at, &khz.to_le_bytes());
+                }
+            }
+            (0x0d, 0x0b) if self.clocks_follow => {
+                let count = self.surface_get(request + 0x10) as usize;
+                for slot in 0..count.min(4) {
+                    let at = request + 0x14 + slot as u32 * 0x0c;
+                    let domain = self.surface_get(at);
+                    let khz = self.surface_get(at + 4);
+                    let clock = match domain {
+                        0x1000 => 0,
+                        0x4000 => 1,
+                        0x2000 => 2,
+                        0x8000 => 3,
+                        _ => continue,
+                    };
+                    if self.stuck_clock != Some(clock) {
+                        self.survey_clocks_khz[clock] = khz;
+                    }
                 }
             }
             _ => {}
@@ -536,6 +582,34 @@ impl Card {
     pub fn assert_restored(&self) {
         assert!(!self.protected() && !self.pmu_live);
         self.assert_registers_restored();
+    }
+}
+
+/// The fixed length of a clock or voltage request, or `None` for a variable-length one.
+fn fixed_request_bytes(unit: u8, function: u8) -> Option<usize> {
+    match (unit, function) {
+        (0x0e, 0x02) | (0x0e, 0x05) => Some(0xd8),
+        (0x0e, 0x04) => Some(0x18),
+        (0x0e, 0x03) => Some(0x10),
+        (0x0d, 0x09) => Some(0x94),
+        (0x0d, 0x0a) => Some(0x20),
+        (0x0d, 0x0b) => Some(0xd8),
+        _ => None,
+    }
+}
+
+impl Card {
+    /// CRC-32 of the bytes from `+0x10` of a request to its end, as the recorded messages use.
+    fn request_checksum(&self, request: u32, len: usize) -> u32 {
+        let byte = |offset: usize| -> u8 {
+            let word = self.surface_get(request + (offset & !3) as u32);
+            (word >> (8 * (offset & 3))) as u8
+        };
+        !(0x10..len).map(byte).fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+            })
+        })
     }
 }
 

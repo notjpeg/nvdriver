@@ -14,7 +14,9 @@
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
 //! - [`move_reversible`] wraps the move with a boot snapshot: a validation check and the rail
 //!   direction run before any message, and any failure after the first message is answered with
-//!   one restore move to the snapshot in the reverse order, read back and measured.
+//!   one restore move to the snapshot in the reverse order, read back and measured. The guarded
+//!   [`Firmware`] over a running signed session is `gp100_clock_move::PostStartFirmware`, and
+//!   `gp100_clock_move::move_card` reads the boot snapshot and verifies the whole point.
 //! - Droop acceptance (#3648) is not in this tree: the clock must reach its target within the
 //!   tolerance of `Point::reached`, and a reading below it is a refusal. Wiring the bounded NAFLL
 //!   droop window remains.
@@ -138,6 +140,12 @@ pub enum Error {
     },
     /// The GPC clock did not get to its new value.
     NotReached,
+    /// A clock of the point is not the one it should be (`index` in [`CLOCKS`] order).
+    Clock {
+        index: u8,
+        expected_khz: u32,
+        read_khz: u32,
+    },
     /// The target refused by the caller's validation check before any message was sent.
     Target(TargetRefusal),
 }
@@ -232,7 +240,16 @@ impl Point {
     }
 
     fn reached(&self, measured_khz: u32) -> bool {
-        let wanted = self.clocks_khz[0];
+        self.clock_reached(0, measured_khz)
+    }
+
+    /// Whether a measured clock of the point is within the move's tolerance of the value asked for:
+    /// up to 0.2 % above it, and below it only where the FLLs run open-loop, at or below
+    /// [`OPEN_LOOP_KHZ`].
+    pub fn clock_reached(&self, index: usize, measured_khz: u32) -> bool {
+        let Some(&wanted) = self.clocks_khz.get(index) else {
+            return false;
+        };
         // [O] The counter reads up to 0.1 % above the clock that was asked for.
         let near = wanted / 500;
         let low_enough = measured_khz != 0 && measured_khz <= wanted + near;
@@ -319,12 +336,9 @@ pub fn move_reversible<F: Firmware>(
             restore_error: None,
         },
         Err(stopped) => {
-            let mut run = Run {
-                firmware,
-                message,
-                changed: false,
-            };
-            let restore_error = run.restore(falls, boot).err();
+            let restore_error = restore_boot(firmware, message, falls, boot)
+                .err()
+                .map(|stopped| stopped.error);
             Outcome {
                 moved: false,
                 changed: stopped.changed,
@@ -334,6 +348,26 @@ pub fn move_reversible<F: Firmware>(
             }
         }
     }
+}
+
+/// Restores the card to `boot` after a failed forward move: in the reverse of the forward
+/// direction `forward_falls` (a forward fall rises with voltage first, a forward rise falls with
+/// clocks first). The current rails are not read back first: the restore asks for the snapshot
+/// values and verifies them. No message is sent after a refusal.
+pub fn restore_boot<F: Firmware>(
+    firmware: &mut F,
+    message: &mut [u8; MESSAGE_BYTES],
+    forward_falls: bool,
+    boot: &Point,
+) -> Result<(), Stopped> {
+    let mut run = Run {
+        firmware,
+        message,
+        changed: false,
+    };
+    let result = run.restore(forward_falls, boot);
+    let changed = run.changed;
+    result.map_err(|error| Stopped { error, changed })
 }
 
 struct Run<'a, F> {
