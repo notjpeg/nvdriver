@@ -12,9 +12,16 @@
 //!   asked for after the GPC clock was measured at its new value. A rail that has to rise while
 //!   the other one has to fall is refused.
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
+//! - [`move_reversible`] wraps the move with a boot snapshot: a validation check and the rail
+//!   direction run before any message, and any failure after the first message is answered with
+//!   one restore move to the snapshot in the reverse order, read back and measured.
+//! - Droop acceptance (#3648) is not in this tree: the clock must reach its target within the
+//!   tolerance of `Point::reached`, and a reading below it is a refusal. Wiring the bounded NAFLL
+//!   droop window remains.
 //!
 //! Whether the voltages are enough for the clocks can't be seen here. They have to come from the
-//! voltage curve that the firmware calculates for the card it runs on.
+//! voltage curve that the firmware calculates for the card it runs on; [`super::gp100_rail_target`]
+//! checks the target rails against the VBIOS limits before a move.
 //!
 //! [O] The messages are those of NVIDIA's 580 driver, recorded on two P100s
 //! (`gp100_operating_point` in #2277). The tests compare them with checksums of the recorded ones.
@@ -28,6 +35,7 @@
 
 use super::{
     gp100_clock_plan::{ClockPlan, CLOCKS},
+    gp100_rail_target::Refusal as TargetRefusal,
     gp100_voltage::{VoltageDevice, VoltageTables, DEVICE_PSV, DOMAIN_LOGIC, DOMAIN_SRAM},
     pmu_clk_groups::UNIT_CLK,
     pmu_volt::{
@@ -130,6 +138,8 @@ pub enum Error {
     },
     /// The GPC clock did not get to its new value.
     NotReached,
+    /// The target refused by the caller's validation check before any message was sent.
+    Target(TargetRefusal),
 }
 
 /// Why a move ended early.
@@ -163,6 +173,12 @@ impl Rails {
         let device = &self.devices[rail];
         (device.min_uv..=device.max_uv.min(self.highest_uv[rail])).contains(&uv)
             && nearest(device, uv) == Some(i64::from(uv))
+    }
+
+    /// The highest voltage the rail can be set to: its device maximum, capped by the
+    /// caller's limit.
+    pub fn limit_uv(&self, rail: usize) -> Option<u32> {
+        Some(self.devices.get(rail)?.max_uv.min(self.highest_uv[rail]))
     }
 }
 
@@ -205,6 +221,16 @@ impl Point {
         })
     }
 
+    /// The clocks of the point, in the order of [`CLOCKS`].
+    pub fn clocks_khz(&self) -> [u32; CLOCKS.len()] {
+        self.clocks_khz
+    }
+
+    /// The LOGIC and SRAM rail voltages of the point.
+    pub fn rails_uv(&self) -> [u32; RAILS] {
+        self.rails_uv
+    }
+
     fn reached(&self, measured_khz: u32) -> bool {
         let wanted = self.clocks_khz[0];
         // [O] The counter reads up to 0.1 % above the clock that was asked for.
@@ -230,6 +256,84 @@ pub fn move_to<F: Firmware>(
     let result = run.steps(now_uv, to);
     let changed = run.changed;
     result.map_err(|error| Stopped { error, changed })
+}
+
+/// The result of a reversible move transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The target point was reached and verified.
+    pub moved: bool,
+    /// A voltage or clock set message was sent during the move.
+    pub changed: bool,
+    /// The boot snapshot was restored and verified after a failed move.
+    pub restored: bool,
+    /// Why the move did not finish.
+    pub error: Option<Error>,
+    /// Why the restore did not finish, if it was needed and failed.
+    pub restore_error: Option<Error>,
+}
+
+impl Outcome {
+    fn refused(error: Error) -> Self {
+        Self {
+            moved: false,
+            changed: false,
+            restored: false,
+            error: Some(error),
+            restore_error: None,
+        }
+    }
+}
+
+/// Moves the card to `to` and returns it to the boot snapshot if the move fails.
+///
+/// `boot` is the snapshot point (its clocks and rails) and `now_uv` the voltages at which the rails
+/// were last read back. `validate` runs before any message and refuses a target without sending
+/// anything; the rail direction is checked before any message too. A mixed rail direction sends
+/// nothing. After any failure once the move has started, one restore move to `boot` is attempted
+/// in the reverse order and verified; if a restore message is refused, no further message is sent.
+/// `message` is only used during the transaction.
+pub fn move_reversible<F: Firmware>(
+    firmware: &mut F,
+    message: &mut [u8; MESSAGE_BYTES],
+    boot: &Point,
+    now_uv: [u32; RAILS],
+    to: &Point,
+    validate: impl FnOnce(&Point) -> Result<(), TargetRefusal>,
+) -> Outcome {
+    let pairs = || now_uv.iter().zip(&to.rails_uv);
+    let rises = pairs().any(|(now, wanted)| wanted > now);
+    let falls = pairs().any(|(now, wanted)| wanted < now);
+    if rises && falls {
+        return Outcome::refused(Error::Mixed);
+    }
+    if let Err(refusal) = validate(to) {
+        return Outcome::refused(Error::Target(refusal));
+    }
+    match move_to(firmware, message, now_uv, to) {
+        Ok(()) => Outcome {
+            moved: true,
+            changed: true,
+            restored: false,
+            error: None,
+            restore_error: None,
+        },
+        Err(stopped) => {
+            let mut run = Run {
+                firmware,
+                message,
+                changed: false,
+            };
+            let restore_error = run.restore(falls, boot).err();
+            Outcome {
+                moved: false,
+                changed: stopped.changed,
+                restored: restore_error.is_none(),
+                error: Some(stopped.error),
+                restore_error,
+            }
+        }
+    }
 }
 
 struct Run<'a, F> {
@@ -260,6 +364,25 @@ impl<F: Firmware> Run<'_, F> {
             self.read_back(to.rails_uv)?;
             self.clocks(to, false)?;
             self.measure(to)
+        }
+    }
+
+    /// Returns the card to `boot` after a failed move. A forward fall is reversed with voltage
+    /// first and a forward rise with clocks first. The current rails are not read back first: the
+    /// restore asks for the snapshot values and verifies them.
+    fn restore(&mut self, forward_falls: bool, boot: &Point) -> Result<(), Error> {
+        self.stop_controllers()?;
+        self.voltage(FUNC_VOLT_SANITY_CHECK, boot)?;
+        if forward_falls {
+            self.set_voltage(boot)?;
+            self.read_back(boot.rails_uv)?;
+            self.clocks(boot, false)?;
+            self.measure(boot)
+        } else {
+            self.clocks(boot, true)?;
+            self.measure(boot)?;
+            self.set_voltage(boot)?;
+            self.read_back(boot.rails_uv)
         }
     }
 
@@ -378,7 +501,9 @@ mod tests {
 
     use super::super::{
         gp100_clock_plan::tests::p100_plan,
+        gp100_rail_target,
         gp100_vbios_tables::{fixture::Image, Gp100Rom},
+        gp100_vfe::tests::{fixture_image, with_tables},
         gp100_voltage::tests::install,
     };
     use super::*;
@@ -437,8 +562,12 @@ mod tests {
         sent: Vec<((u8, u8), u32)>,
         /// The message (counted from 0) that is refused.
         refused: usize,
+        /// The first message (counted from 0) that is refused, and every message after it.
+        refuse_from: usize,
         /// A rail that does not change.
         stuck: usize,
+        /// The first message (counted from 0) at which `stuck` applies.
+        stuck_from: usize,
         /// Where the firmware's controllers bring the card before they stop.
         until_stopped: Option<(u32, [u32; RAILS])>,
     }
@@ -453,7 +582,9 @@ mod tests {
                 left: 0,
                 sent: Vec::new(),
                 refused: usize::MAX,
+                refuse_from: usize::MAX,
                 stuck: usize::MAX,
+                stuck_from: 0,
                 until_stopped: None,
             }
         }
@@ -461,6 +592,16 @@ mod tests {
         fn go(&mut self, to: &Point) -> Result<(), Stopped> {
             let now_uv = self.rails_uv;
             move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to)
+        }
+
+        fn go_reversible(
+            &mut self,
+            boot: &Point,
+            to: &Point,
+            validate: impl FnOnce(&Point) -> Result<(), gp100_rail_target::Refusal>,
+        ) -> Outcome {
+            let now_uv = self.rails_uv;
+            move_reversible(self, &mut [0x55; MESSAGE_BYTES], boot, now_uv, to, validate)
         }
 
         /// The messages without repetitions.
@@ -474,6 +615,10 @@ mod tests {
             let sent = self.sent.iter().find(|sent| sent.0 == message)?;
             Some(sent.1)
         }
+
+        fn restored_ok(&self) -> bool {
+            self.sent.last().is_some_and(|sent| sent.0 == READ_RAIL)
+        }
     }
 
     impl Firmware for Pmu {
@@ -481,7 +626,7 @@ mod tests {
             let kind = (message[1], message[2]);
             let index = self.sent.len();
             self.sent.push((kind, checksum(message)));
-            if index == self.refused {
+            if index == self.refused || index >= self.refuse_from {
                 return false;
             }
             match kind {
@@ -493,7 +638,9 @@ mod tests {
                 }
                 CHECK => {}
                 SET_VOLTAGE => {
-                    for rail in (0..RAILS).filter(|rail| *rail != self.stuck) {
+                    for rail in
+                        (0..RAILS).filter(|rail| *rail != self.stuck || index < self.stuck_from)
+                    {
                         self.rails_uv[rail] = idx::u32(message, 0x1c + 0x18 * rail);
                     }
                 }
@@ -762,5 +909,305 @@ mod tests {
                 assert_eq!(refused, expected, "{step} {uv}");
             }
         }
+    }
+
+    #[test]
+    fn gp100_transaction_sends_recorded_messages() {
+        // Rising: voltage before clocks, with the recorded checksums of both points.
+        let boot = point(810_000, LOW_UV);
+        let target = point(1_037_000, [681_250; 2]);
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(
+            outcome,
+            Outcome {
+                moved: true,
+                changed: true,
+                restored: false,
+                error: None,
+                restore_error: None,
+            }
+        );
+        assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (1_037_000, [681_250; 2]));
+        assert_eq!(pmu.checksum_of(STOP_CONTROLLERS), Some(0x4a11_68f0));
+        assert_eq!(pmu.checksum_of(SET_VOLTAGE), Some(0x8174_857b));
+        assert_eq!(pmu.checksum_of(SET_CLOCKS), Some(0xb1ee_efb8));
+        assert_eq!(
+            pmu.order(),
+            [
+                STOP_CONTROLLERS,
+                CHECK,
+                READ_RAIL,
+                SET_VOLTAGE,
+                READ_RAIL,
+                SET_CLOCKS,
+                MEASURE,
+            ]
+        );
+
+        // Falling: clocks before voltage, with the recorded checksum of the down clocks.
+        let boot = point(1_037_000, [687_500, 693_750]);
+        let target = point(810_000, [681_250, 687_500]);
+        let mut pmu = Pmu::at(1_037_000, [687_500, 693_750]);
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert!(outcome.moved && outcome.changed && !outcome.restored);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.restore_error, None);
+        assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, [681_250, 687_500]));
+        assert_eq!(pmu.checksum_of(SET_CLOCKS), Some(0x4482_10d9));
+        assert_eq!(pmu.checksum_of(SET_VOLTAGE), pmu.checksum_of(CHECK));
+        assert_eq!(
+            pmu.order(),
+            [
+                STOP_CONTROLLERS,
+                CHECK,
+                READ_RAIL,
+                SET_CLOCKS,
+                MEASURE,
+                SET_VOLTAGE,
+                READ_RAIL,
+            ]
+        );
+    }
+
+    #[test]
+    fn gp100_transaction_restores_every_forward_failure() {
+        // (boot point, target point, restore order after the failure, recorded
+        // voltage CRC of the boot point, and its recorded clock CRC when the
+        // restore clock order is the recorded upward one).
+        let cases = [
+            (
+                point(810_000, LOW_UV),
+                point(1_037_000, [681_250; 2]),
+                [
+                    STOP_CONTROLLERS,
+                    CHECK,
+                    SET_CLOCKS,
+                    MEASURE,
+                    SET_VOLTAGE,
+                    READ_RAIL,
+                ],
+                0x0375_ef53,
+                None,
+            ),
+            (
+                point(1_037_000, [681_250; 2]),
+                point(810_000, LOW_UV),
+                [
+                    STOP_CONTROLLERS,
+                    CHECK,
+                    SET_VOLTAGE,
+                    READ_RAIL,
+                    SET_CLOCKS,
+                    MEASURE,
+                ],
+                0x8174_857b,
+                Some(0xb1ee_efb8),
+            ),
+        ];
+        for (boot, target, restore_order, boot_voltage, recorded_boot_clocks) in cases {
+            // A direct reverse move builds the same boot rail and clock messages.
+            let mut direct = Pmu::at(target.clocks_khz()[0], target.rails_uv());
+            assert_eq!(direct.go(&boot), Ok(()));
+            assert_eq!(direct.checksum_of(SET_VOLTAGE), Some(boot_voltage));
+            let boot_clocks = direct.checksum_of(SET_CLOCKS).unwrap();
+            if let Some(recorded) = recorded_boot_clocks {
+                assert_eq!(boot_clocks, recorded);
+            }
+
+            let mut probe = Pmu::at(boot.clocks_khz()[0], boot.rails_uv());
+            assert!(probe.go_reversible(&boot, &target, |_| Ok(())).moved);
+            let forward = probe.sent.clone();
+            let first_change = forward
+                .iter()
+                .position(|sent| matches!(sent.0, SET_VOLTAGE | SET_CLOCKS))
+                .unwrap();
+            assert!(!forward.is_empty());
+
+            for index in 0..forward.len() {
+                let mut pmu = Pmu::at(boot.clocks_khz()[0], boot.rails_uv());
+                pmu.refused = index;
+                let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+                let function = forward[index].0 .1;
+                assert!(!outcome.moved, "{index}");
+                assert_eq!(outcome.error, Some(Error::Reply(function)), "{index}");
+                assert_eq!(outcome.changed, index >= first_change, "{index}");
+                assert!(outcome.restored, "{index}");
+                assert_eq!(outcome.restore_error, None, "{index}");
+                assert_eq!(pmu.gpc2_khz, boot.clocks_khz()[0], "{index}");
+                assert_eq!(pmu.rails_uv, boot.rails_uv(), "{index}");
+                assert_eq!(
+                    pmu.sent[..=index]
+                        .iter()
+                        .map(|sent| sent.0)
+                        .collect::<Vec<_>>(),
+                    forward[..=index]
+                        .iter()
+                        .map(|sent| sent.0)
+                        .collect::<Vec<_>>(),
+                    "{index}"
+                );
+                assert!(index + 1 < pmu.sent.len(), "{index}");
+                assert_eq!(pmu.sent[index + 1].0, STOP_CONTROLLERS, "{index}");
+
+                let tail: Vec<_> = pmu.sent[index + 1..].iter().map(|sent| sent.0).collect();
+                let mut tail_order = tail.clone();
+                tail_order.dedup();
+                assert_eq!(tail_order, restore_order, "{index}");
+                let tail_checksum = |kind: (u8, u8)| {
+                    pmu.sent[index + 1..]
+                        .iter()
+                        .find(|sent| sent.0 == kind)
+                        .map(|sent| sent.1)
+                };
+                assert_eq!(tail_checksum(SET_VOLTAGE), Some(boot_voltage), "{index}");
+                assert_eq!(tail_checksum(SET_CLOCKS), Some(boot_clocks), "{index}");
+            }
+        }
+    }
+
+    #[test]
+    fn gp100_transaction_restores_after_timeout_and_readback_failure() {
+        let boot = point(810_000, LOW_UV);
+        let target = point(1_037_000, [681_250; 2]);
+
+        // The clock never reaches the target.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.delay = u32::MAX;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::NotReached));
+        assert!(outcome.changed);
+        assert!(outcome.restored);
+        assert_eq!(outcome.restore_error, None);
+        assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, LOW_UV));
+
+        // One rail does not reach the target voltage.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.stuck = 0;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(
+            outcome.error,
+            Some(Error::ReadBack {
+                rail: 0,
+                expected_uv: 681_250,
+                read_uv: 675_000,
+            })
+        );
+        assert!(outcome.changed);
+        assert!(outcome.restored);
+        assert_eq!(outcome.restore_error, None);
+        assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, LOW_UV));
+    }
+
+    #[test]
+    fn gp100_transaction_restore_failure_stops_without_more_rpc() {
+        let boot = point(810_000, LOW_UV);
+        let target = point(1_037_000, [681_250; 2]);
+
+        // The forward voltage message is refused and every restore message after it.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.refused = 4;
+        pmu.refuse_from = 5;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Reply(SET_VOLTAGE.1)));
+        assert!(outcome.changed);
+        assert!(!outcome.restored);
+        assert_eq!(
+            outcome.restore_error,
+            Some(Error::Reply(STOP_CONTROLLERS.1))
+        );
+        assert_eq!(pmu.sent.len(), 6);
+
+        // Restore starts, then the clock message is refused.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.refused = 4;
+        pmu.refuse_from = 7;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Reply(SET_VOLTAGE.1)));
+        assert!(!outcome.restored);
+        assert_eq!(outcome.restore_error, Some(Error::Reply(SET_CLOCKS.1)));
+        assert_eq!(pmu.sent.len(), 8);
+
+        // Restore sets the boot rails but a stuck rail fails the restore readback.
+        let mut probe = Pmu::at(810_000, LOW_UV);
+        probe.refused = 8;
+        let _ = probe.go_reversible(&boot, &target, |_| Ok(()));
+        assert!(probe.restored_ok());
+        let restore_voltage = probe
+            .sent
+            .iter()
+            .enumerate()
+            .filter(|(_, sent)| sent.0 == SET_VOLTAGE)
+            .map(|(index, _)| index)
+            .nth(1)
+            .unwrap();
+
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.refused = 8;
+        pmu.stuck = 0;
+        pmu.stuck_from = restore_voltage;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Reply(MEASURE.1)));
+        assert!(!outcome.restored);
+        assert_eq!(
+            outcome.restore_error,
+            Some(Error::ReadBack {
+                rail: 0,
+                expected_uv: 675_000,
+                read_uv: 681_250,
+            })
+        );
+        assert_eq!(pmu.sent.len(), restore_voltage + 2);
+    }
+
+    #[test]
+    fn gp100_transaction_refuses_mixed_and_out_of_vfe_without_rpc() {
+        // One rail up, the other down: refused before any message.
+        let boot = point(810_000, LOW_UV);
+        let mixed = point(1_037_000, [681_250, 675_000]);
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        let outcome = pmu.go_reversible(&boot, &mixed, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Mixed));
+        assert!(!outcome.moved && !outcome.changed && !outcome.restored);
+        assert_eq!(outcome.restore_error, None);
+        assert!(pmu.sent.is_empty());
+
+        // A target above the VFE reliability limit is refused by the validation check.
+        use gp100_rail_target::{FusePolicy, Limit, Target, Temperature};
+        let image = fixture_image();
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let plan = p100_plan();
+            let boot = Point::new(&plan, 810_000, &rails, LOW_UV).unwrap();
+            let target = Point::new(&plan, 1_037_000, &rails, [1_075_000; RAILS]).unwrap();
+            let mut pmu = Pmu::at(810_000, LOW_UV);
+            let outcome = pmu.go_reversible(&boot, &target, |point| {
+                gp100_rail_target::validate(
+                    &plan,
+                    vfe,
+                    voltage,
+                    &rails,
+                    Temperature::from_celsius(25).unwrap(),
+                    FusePolicy::Defaults,
+                    Target {
+                        gpc2_khz: point.clocks_khz()[0],
+                        rails_uv: point.rails_uv(),
+                    },
+                )
+                .map(|_| ())
+            });
+            assert_eq!(
+                outcome.error,
+                Some(Error::Target(gp100_rail_target::Refusal::AboveLimit {
+                    rail: 0,
+                    uv: 1_075_000,
+                    limit: Limit::Reliability,
+                    limit_uv: 1_068_750,
+                }))
+            );
+            assert!(!outcome.moved && !outcome.changed && !outcome.restored);
+            assert_eq!(outcome.restore_error, None);
+            assert!(pmu.sent.is_empty());
+        });
     }
 }
