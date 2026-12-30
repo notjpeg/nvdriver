@@ -64,6 +64,8 @@ pub const VOLTAGE_AT_REST: Voltage = [
     0xa0, 0x50, 0xa0, 0x3b, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000, 0x2000, 0x3000,
 ];
 pub const BOOT_VECTOR: u32 = 0x100;
+/// The rail voltages a P100 reads back at rest: both rails at 668.75 mV.
+pub const RAILS_AT_REST: [u32; 2] = [668_750, 668_750];
 
 /// What the PMU's firmware does wrong.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -176,6 +178,8 @@ pub struct Card {
     /// Unit, function and the first parameter of every request to the PMU's firmware, and its reset
     /// flag.
     pub requests: Vec<(u8, u8, u32, u8)>,
+    /// What `VOLT_RAIL_GET_VOLTAGE` answers for each rail, in microvolts.
+    pub rails_uv: [u32; 2],
     messages: u32,
     firmware_started_at: u64,
 }
@@ -241,6 +245,7 @@ impl Card {
             blip: None,
             back_at: None,
             requests: Vec::new(),
+            rails_uv: RAILS_AT_REST,
             messages: 0,
             firmware_started_at: 0,
         }
@@ -410,6 +415,10 @@ impl Card {
         let index = self.requests.len();
         let call = ((word >> 8) as u8, (word >> 16) as u8, parameter, flag);
         self.requests.push(call);
+        if call.0 == 0x0e && call.1 == 0x04 {
+            let uv = self.rails_uv.get(usize::from(flag)).copied().unwrap_or(0);
+            self.surface_put(request + 0x10, &uv.to_le_bytes());
+        }
         let number = index as u16 + 1;
         let flags = if self.wrong == Wrong::Short(index) {
             2

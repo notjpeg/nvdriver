@@ -214,6 +214,9 @@ pub enum Error {
     Unreadable,
     /// A stop was requested while the start was between steps (shutdown or AER).
     Stopped,
+    /// A post-start rail readback was outside its allowed window, or did not match the verified
+    /// baseline or target of [`VoltageGuard`]. The PMU was reset then, see [`Session::pmu_runs`].
+    VoltageWindow,
 }
 
 impl From<NvStatus> for Error {
@@ -268,7 +271,8 @@ impl Error {
             | Self::Refused
             | Self::Acr(_)
             | Self::Voltage
-            | Self::Unreadable => -5,
+            | Self::Unreadable
+            | Self::VoltageWindow => -5,
         }
     }
 }
@@ -369,7 +373,8 @@ impl Session {
     }
 
     /// A handle for read-only requests after [`start_keeping_transport`]. It refuses a marked or
-    /// not running session, and a transport that is not ready.
+    /// not running session, and a transport that is not ready. The strict baseline of the board's
+    /// voltage registers and the I2C-only allowlist remain the default.
     pub fn post_start<'t>(
         &mut self,
         transport: &'t mut Transport,
@@ -379,6 +384,28 @@ impl Session {
         Ok(PostStart {
             session: self,
             transport,
+            guard: None,
+        })
+    }
+
+    /// A handle for the explicit write session after [`start_keeping_transport`]. It refuses a
+    /// marked or not running session, and a transport that is not ready. Requests are limited to
+    /// the clock, voltage and table group operations of [`firmware::check_write_request`], and
+    /// each `VOLT_RAIL_GET_VOLTAGE` reply must match `guard`: its baseline is re-baselined only
+    /// after the declared `VOLT_SET_VOLTAGE` target was read back exactly. The caller restores the
+    /// boot rail voltages through this handle and verifies them before shutting the transport down
+    /// and calling [`stop`].
+    pub fn post_start_write<'a, 't>(
+        &'a mut self,
+        transport: &'t mut Transport,
+        guard: &'a mut VoltageGuard,
+    ) -> Result<PostStart<'a, 't>, Error> {
+        self.require_post_start()?;
+        firmware::check_transport(transport)?;
+        Ok(PostStart {
+            session: self,
+            transport,
+            guard: Some(guard),
         })
     }
 
@@ -406,6 +433,7 @@ impl Session {
                 self.voltage_changed = true;
             }
             Error::Unreadable => self.unreadable = true,
+            Error::VoltageWindow => self.distrusted = true,
             _ => self.mark_failed(host),
         }
         let stopped = stopped.unwrap_or_else(|| pmu::stop_firmware(host));
@@ -414,12 +442,115 @@ impl Session {
     }
 }
 
-/// A started PMU firmware whose transport stayed ready for read-only requests
-/// ([`start_keeping_transport`]). The caller shuts the transport down before [`stop`] on every
-/// path, and sends no request after an error.
+/// The PMU's two rails, in the order of `VOLT_RAIL_GET_VOLTAGE`.
+pub const RAIL_COUNT: usize = 2;
+
+/// The allowed voltage window of the two rails in a write session, and the value last verified.
+///
+/// The caller supplies the baseline rail voltages and the per-rail allowed window from the card's
+/// own evidence; there are no per-card constants here. A `VOLT_SET_VOLTAGE` target is recorded as
+/// pending only after the request answered cleanly, and becomes the new baseline only after a
+/// `VOLT_RAIL_GET_VOLTAGE` reply equals it. Any readback outside the window, or different from
+/// the baseline or pending target, is refused and marks the session distrusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoltageGuard {
+    baseline_uv: [u32; RAIL_COUNT],
+    min_uv: [u32; RAIL_COUNT],
+    max_uv: [u32; RAIL_COUNT],
+    pending_uv: [Option<u32>; RAIL_COUNT],
+}
+
+impl VoltageGuard {
+    /// A guard whose baseline lies inside `min_uv..=max_uv` for each rail. `None` when a window is
+    /// empty, inverted, or does not contain the baseline: a malformed guard is refused.
+    pub fn new(
+        baseline_uv: [u32; RAIL_COUNT],
+        min_uv: [u32; RAIL_COUNT],
+        max_uv: [u32; RAIL_COUNT],
+    ) -> Option<Self> {
+        let valid = (0..RAIL_COUNT).all(|rail| {
+            min_uv[rail] != 0
+                && min_uv[rail] <= baseline_uv[rail]
+                && baseline_uv[rail] <= max_uv[rail]
+        });
+        valid.then_some(Self {
+            baseline_uv,
+            min_uv,
+            max_uv,
+            pending_uv: [None; RAIL_COUNT],
+        })
+    }
+
+    /// The rail voltages last verified by a readback.
+    pub fn baseline_uv(&self) -> [u32; RAIL_COUNT] {
+        self.baseline_uv
+    }
+
+    /// The target recorded for each rail that has not been read back yet.
+    pub fn pending_uv(&self) -> [Option<u32>; RAIL_COUNT] {
+        self.pending_uv
+    }
+
+    fn allows(&self, rail: usize, uv: u32) -> bool {
+        self.min_uv[rail] <= uv && uv <= self.max_uv[rail]
+    }
+
+    /// Checks a parsed write request before anything reaches the transport: a `VOLT_SET_VOLTAGE`
+    /// or `VOLT_SANITY_CHECK` target and floor must lie in the rail's allowed window.
+    fn validate(&self, follow: &firmware::Follow) -> Result<(), Error> {
+        let targets = match follow {
+            firmware::Follow::Sanity(targets) | firmware::Follow::SetVoltage(targets) => targets,
+            firmware::Follow::None | firmware::Follow::ReadRail(_) => return Ok(()),
+        };
+        for (rail, record) in targets.iter().enumerate() {
+            if let Some((target, floor)) = record
+                && (!self.allows(rail, *target) || *floor < self.min_uv[rail] || *floor > *target)
+            {
+                return Err(Error::VoltageWindow);
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the targets of a cleanly answered `VOLT_SET_VOLTAGE`; they are not verified until
+    /// the matching readbacks arrive.
+    fn applied(&mut self, targets: &[Option<(u32, u32)>; RAIL_COUNT]) {
+        for (rail, record) in targets.iter().enumerate() {
+            if let Some((target, _)) = record {
+                self.pending_uv[rail] = Some(*target);
+            }
+        }
+    }
+
+    /// Checks one `VOLT_RAIL_GET_VOLTAGE` reply and re-baselines that rail only when it equals the
+    /// pending target exactly.
+    fn observe(&mut self, rail: u8, uv: u32) -> Result<(), Error> {
+        let index = usize::from(rail);
+        if index >= RAIL_COUNT || !self.allows(index, uv) {
+            return Err(Error::VoltageWindow);
+        }
+        let expected = self.pending_uv[index].unwrap_or(self.baseline_uv[index]);
+        if uv != expected {
+            return Err(Error::VoltageWindow);
+        }
+        if let Some(target) = self.pending_uv[index] {
+            self.baseline_uv[index] = target;
+            self.pending_uv[index] = None;
+        }
+        Ok(())
+    }
+}
+
+/// A started PMU firmware whose transport stayed ready for post-start requests
+/// ([`start_keeping_transport`]). By default it accepts only the read-only I2C receive request;
+/// [`Session::post_start_write`] adds the explicit clock, voltage and table group operations under
+/// a [`VoltageGuard`]. The caller restores the boot rail voltages and verifies them before
+/// shutting the transport down and calling [`stop`] on every path, and sends no request after an
+/// error.
 pub struct PostStart<'a, 't> {
     session: &'a mut Session,
     transport: &'t mut Transport,
+    guard: Option<&'a mut VoltageGuard>,
 }
 
 impl PostStart<'_, '_> {
@@ -433,8 +564,24 @@ impl PostStart<'_, '_> {
         self.session.baseline_voltage()
     }
 
-    /// Sends one read-only request and requires a full, clean reply. A failure sets the session
-    /// marks and stops the PMU firmware; no further request is accepted.
+    /// Writes the session's failed state, shuts the retained transport down and stops the PMU
+    /// firmware. No request is accepted afterwards.
+    fn fail_with<H: Host>(
+        session: &mut Session,
+        transport: &mut Transport,
+        host: &mut H,
+        error: Error,
+        stopped: Option<Result<(), Error>>,
+    ) -> Error {
+        transport.shut_down();
+        session.post_start_failed(host, error, stopped);
+        error
+    }
+
+    /// Sends one request and requires a full, clean reply. In a read-only handle only the I2C
+    /// receive request is accepted; in a write handle [`firmware::check_write_request`] limits the
+    /// request and `guard` checks its rail targets and readbacks. A failure shuts the transport
+    /// down, sets the session marks and stops the PMU firmware; no further request is accepted.
     #[inline(never)]
     pub fn call<H: Host>(
         &mut self,
@@ -442,24 +589,49 @@ impl PostStart<'_, '_> {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<(), Error> {
-        let (surface, before) = self.session.require_post_start()?;
-        firmware::check_transport(self.transport)?;
+        let (session, transport, guard) =
+            (&mut *self.session, &mut *self.transport, &mut self.guard);
+        let (surface, before) = session.require_post_start()?;
+        firmware::check_transport(transport)?;
         firmware::check_request(request, scratch_bytes)?;
-        firmware::check_read_only(request)?;
+        let Some(guard) = guard.as_deref_mut() else {
+            firmware::check_read_only(request)?;
+            let (result, stopped) = {
+                let mut io = firmware::PmuIo::new(host, surface, &before);
+                let result = io.call(transport, request, scratch_bytes);
+                (result, io.voltage_stop())
+            };
+            if let Err(error) = result {
+                return Err(Self::fail_with(session, transport, host, error, stopped));
+            }
+            return Ok(());
+        };
+        let follow = firmware::check_write_request(request)?;
+        guard.validate(&follow)?;
         let (result, stopped) = {
-            let mut io = firmware::PmuIo::new(host, surface, &before);
-            let result = io.call(self.transport, request, scratch_bytes);
+            let mut io = firmware::PmuIo::new_window(host, surface);
+            let result = io.call(transport, request, scratch_bytes);
             (result, io.voltage_stop())
         };
         if let Err(error) = result {
-            self.session.post_start_failed(host, error, stopped);
-            return Err(error);
+            return Err(Self::fail_with(session, transport, host, error, stopped));
+        }
+        match follow {
+            firmware::Follow::SetVoltage(targets) => guard.applied(&targets),
+            firmware::Follow::ReadRail(rail) => {
+                let uv = crate::le::u32(request, 0x10);
+                if let Err(error) = guard.observe(rail, uv) {
+                    return Err(Self::fail_with(session, transport, host, error, None));
+                }
+            }
+            firmware::Follow::None | firmware::Follow::Sanity(_) => {}
         }
         Ok(())
     }
 
-    /// Reads the PMU surface at `offset`. Bounds and word alignment are checked first; a voltage
-    /// that changed since the last request also fails this read and sets the session marks.
+    /// Reads the PMU surface at `offset`. Bounds and word alignment are checked first. In a
+    /// read-only handle a voltage that changed since the last request also fails this read and
+    /// sets the session marks.
     #[inline(never)]
     pub fn read<H: Host>(
         &mut self,
@@ -467,19 +639,52 @@ impl PostStart<'_, '_> {
         offset: u32,
         out: &mut [u8],
     ) -> Result<(), Error> {
-        let (surface, before) = self.session.require_post_start()?;
-        firmware::check_transport(self.transport)?;
+        let (session, transport, guard) =
+            (&mut *self.session, &mut *self.transport, &mut self.guard);
+        let (surface, before) = session.require_post_start()?;
+        firmware::check_transport(transport)?;
         let _ = firmware::surface_address(surface, offset, out.len())?;
         let (result, stopped) = {
-            let mut io = firmware::PmuIo::new(host, surface, &before);
+            let mut io = match guard {
+                Some(_) => firmware::PmuIo::new_window(host, surface),
+                None => firmware::PmuIo::new(host, surface, &before),
+            };
             let result = io
                 .check_voltage()
                 .and_then(|()| io.read_surface(offset, out));
             (result, io.voltage_stop())
         };
         if let Err(error) = result {
-            self.session.post_start_failed(host, error, stopped);
-            return Err(error);
+            return Err(Self::fail_with(session, transport, host, error, stopped));
+        }
+        Ok(())
+    }
+
+    /// Writes pre-encoded table bytes to the PMU surface at `offset` in a write session only.
+    /// Bounds and word alignment are checked first; the bytes are never fabricated here. Refused
+    /// in a read-only handle without touching the transport.
+    #[inline(never)]
+    pub fn write_surface<H: Host>(
+        &mut self,
+        host: &mut H,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let (session, transport, guard) =
+            (&mut *self.session, &mut *self.transport, &mut self.guard);
+        let (surface, _) = session.require_post_start()?;
+        firmware::check_transport(transport)?;
+        if guard.is_none() || bytes.is_empty() {
+            return Err(Error::PmuFirmware);
+        }
+        let _ = firmware::surface_address(surface, offset, bytes.len())?;
+        let (result, stopped) = {
+            let mut io = firmware::PmuIo::new_window(host, surface);
+            let result = io.write_surface(offset, bytes);
+            (result, io.voltage_stop())
+        };
+        if let Err(error) = result {
+            return Err(Self::fail_with(session, transport, host, error, stopped));
         }
         Ok(())
     }

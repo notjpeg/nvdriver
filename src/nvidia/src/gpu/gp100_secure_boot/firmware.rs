@@ -6,9 +6,12 @@
 //! asked to. This module starts it, takes its first message, and sends it exactly the requests of
 //! [`REQUESTS`]. The default start sends no further request and shuts the transport down. A caller
 //! that needs read-only requests afterwards uses [`request_graphics_keeping_transport`] and
-//! [`PmuIo`], and shuts the transport down before [`stop`](super::stop). It writes no clock,
-//! voltage, power or fan register (stock divergence SD-262). The firmware could change the voltage
-//! by itself, so every step compares it first.
+//! [`PmuIo`], and shuts the transport down before [`stop`](super::stop). The read-only default
+//! keeps the strict voltage baseline and accepts only the I2C receive request. A write session
+//! adds the explicit clock, voltage and `BOARDOBJ_GRP_CMD` table requests of
+//! [`check_write_request`] under a [`VoltageGuard`](super::VoltageGuard); it still writes no
+//! power or fan register and has no live caller (stock divergence SD-262). The firmware could
+//! change the voltage by itself, so every strict step compares it first.
 use super::{
     answer,
     memory::{fetch, store_image, store_zeros, Layout, SURFACE_BYTES, SURFACE_VA},
@@ -16,7 +19,7 @@ use super::{
     pmu::{bind, instance_word, write_transfers, HALTED, INSTANCE_VALID, TRANSFERS},
     read,
     voltage::{self, Voltage},
-    Error, Host, Session, ANSWER_NS,
+    Error, Host, Session, ANSWER_NS, RAIL_COUNT,
 };
 use crate::{
     gpu::{
@@ -27,6 +30,7 @@ use crate::{
             start_falcon, FECS_FALCON_BASE, GPCCS_FALCON_BASE, PMU_FALCON_BASE,
         },
         ofa_nvjpg::FALCON_SCTL_OFF as FALCON_SCTL,
+        pmu_clk_groups::UNIT_CLK,
         pmu_events::Handler,
         pmu_fbq::{
             self, bootstrap_request, region_request, Transport, COMMAND_ELEMENT, FALCON_FECS,
@@ -40,6 +44,11 @@ use crate::{
             DMEMD, DMEM_BOUNDARY, HWCFG, INSTANCE, IRQSCLR, MAILBOX0, TRANSFER_INDEX,
         },
         pmu_surface_size::GV100_SUPER_SURFACE_BYTES,
+        pmu_volt::{
+            FUNC_BOARDOBJ_GRP_CMD, FUNC_VOLT_LOAD, FUNC_VOLT_RAIL_GET_VOLTAGE,
+            FUNC_VOLT_SANITY_CHECK, FUNC_VOLT_SET_VOLTAGE, RPC_SIZE_VOLT_LOAD,
+            RPC_SIZE_VOLT_RAIL_GET_VOLTAGE, RPC_SIZE_VOLT_SET_VOLTAGE, UNIT_THERM, UNIT_VOLT,
+        },
         registers::RegisterIo,
     },
     le::{get, idx},
@@ -424,6 +433,144 @@ pub(super) fn check_read_only(request: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// `RM_PMU_UNIT_PERF` and `RM_PMU_UNIT_PMGR` board-object units of the table groups.
+const UNIT_PERF: u8 = 0x13;
+const UNIT_PMGR: u8 = 0x18;
+/// `RM_PMU_UNIT_CLK` clock requests, as in `gp100_operating_point`.
+const FUNC_CLK_MEASURE: u8 = 0x09;
+const FUNC_CLK_LOAD: u8 = 0x0a;
+const FUNC_CLK_SET: u8 = 0x0b;
+const CLK_MEASURE_BYTES: usize = 0x94;
+const CLK_LOAD_BYTES: usize = 0x20;
+const CLK_SET_BYTES: usize = 0xd8;
+
+/// The `BOARDOBJ_GRP_CMD` envelope of a table SET or copy-out request. Byte 4 stays zero for the
+/// transport's status preset (`pmu_fbq::STATUS_PRESET`).
+pub const GROUP_RPC_BYTES: usize = 0x14;
+/// `VOLT_SET_VOLTAGE` and `VOLT_SANITY_CHECK` rail records: count at 0x14, then 0x18-byte records
+/// with the rail, target and floor.
+const VOLT_RAIL_COUNT_OFFSET: usize = 0x14;
+const VOLT_RAIL_RECORDS_OFFSET: usize = 0x18;
+const VOLT_RAIL_RECORD_BYTES: usize = 0x18;
+
+/// What a clean request obliges the voltage guard to record or verify after its reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Follow {
+    None,
+    /// `VOLT_SANITY_CHECK`: the rail targets must be in the allowed window, but nothing changed.
+    Sanity([Option<(u32, u32)>; RAIL_COUNT]),
+    /// `VOLT_SET_VOLTAGE`: the targets become pending until their readbacks match.
+    SetVoltage([Option<(u32, u32)>; RAIL_COUNT]),
+    /// `VOLT_RAIL_GET_VOLTAGE`: the reply at +0x10 must match the baseline or pending target.
+    ReadRail(u8),
+}
+
+fn group_allowed(unit: u8, class: u8) -> bool {
+    match unit {
+        UNIT_VOLT => matches!(class, 0x12..=0x14),
+        UNIT_THERM => matches!(class, 0x22..=0x25),
+        UNIT_CLK => matches!(class, 0x01..=0x06),
+        UNIT_PERF => matches!(class, 0x19..=0x1c),
+        UNIT_PMGR => matches!(class, 0x26..=0x2a),
+        _ => false,
+    }
+}
+
+/// Builds a `BOARDOBJ_GRP_CMD` table SET or copy-out envelope for an allowlisted unit and class.
+/// `Err(Error::PmuFirmware)` for anything else. The payload and table bytes come from the caller;
+/// nothing is fabricated here, and byte 4 is left zero for the transport's status preset.
+pub fn boardobj_group_request(
+    unit: u8,
+    class: u8,
+    copy_out: bool,
+) -> Result<[u8; GROUP_RPC_BYTES], Error> {
+    if !group_allowed(unit, class) {
+        return Err(Error::PmuFirmware);
+    }
+    let mut rpc = [0u8; GROUP_RPC_BYTES];
+    rpc[1] = unit;
+    rpc[2] = FUNC_BOARDOBJ_GRP_CMD;
+    rpc[0x10] = class;
+    rpc[0x11] = u8::from(copy_out);
+    Ok(rpc)
+}
+
+fn parse_volt_rails(request: &[u8]) -> Result<[Option<(u32, u32)>; RAIL_COUNT], Error> {
+    if request.len() != RPC_SIZE_VOLT_SET_VOLTAGE {
+        return Err(Error::PmuFirmware);
+    }
+    let count = usize::from(request[VOLT_RAIL_COUNT_OFFSET]);
+    if count == 0 || count > RAIL_COUNT {
+        return Err(Error::PmuFirmware);
+    }
+    let mut targets = [None; RAIL_COUNT];
+    for slot in 0..count {
+        let record = VOLT_RAIL_RECORDS_OFFSET + slot * VOLT_RAIL_RECORD_BYTES;
+        let rail = usize::from(request[record]);
+        if rail >= RAIL_COUNT || targets[rail].is_some() {
+            return Err(Error::PmuFirmware);
+        }
+        let target = idx::u32(request, record + 4);
+        let floor = idx::u32(request, record + 8);
+        if target == 0 || floor == 0 || floor > target {
+            return Err(Error::PmuFirmware);
+        }
+        targets[rail] = Some((target, floor));
+    }
+    Ok(targets)
+}
+
+fn check_boardobj_group(request: &[u8]) -> Result<(), Error> {
+    let envelope =
+        request.len() >= GROUP_RPC_BYTES && request.len() <= pmu_fbq::REQUEST_BYTES_LIMIT;
+    let header = request[0] == 0 && request[2] == FUNC_BOARDOBJ_GRP_CMD && request[3] == 0;
+    // Byte 4 is the transport's status preset and must stay zero here.
+    let copy_out = request[4] == 0 && request[0x11] <= 1;
+    if envelope && header && copy_out && group_allowed(request[1], request[0x10]) {
+        Ok(())
+    } else {
+        Err(Error::PmuFirmware)
+    }
+}
+
+/// The write allowlist of the post-start session: exact clock and voltage RPCs, `BOARDOBJ_GRP_CMD`
+/// table SET/copy-out requests for the known group units and classes, and the existing I2C receive
+/// request. Any other unit, function, length or envelope is refused before the transport.
+pub(super) fn check_write_request(request: &[u8]) -> Result<Follow, Error> {
+    if request.len() < 3 || request[0] != 0 {
+        return Err(Error::PmuFirmware);
+    }
+    match (request[1], request[2]) {
+        (UNIT_I2C, FUNC_I2C_RX_QUEUE) => Ok(Follow::None),
+        (UNIT_VOLT, FUNC_VOLT_SET_VOLTAGE) if request.len() == RPC_SIZE_VOLT_SET_VOLTAGE => {
+            Ok(Follow::SetVoltage(parse_volt_rails(request)?))
+        }
+        (UNIT_VOLT, FUNC_VOLT_SANITY_CHECK) if request.len() == RPC_SIZE_VOLT_SET_VOLTAGE => {
+            Ok(Follow::Sanity(parse_volt_rails(request)?))
+        }
+        (UNIT_VOLT, FUNC_VOLT_LOAD) if request.len() == RPC_SIZE_VOLT_LOAD => Ok(Follow::None),
+        (UNIT_VOLT, FUNC_VOLT_RAIL_GET_VOLTAGE)
+            if request.len() == RPC_SIZE_VOLT_RAIL_GET_VOLTAGE =>
+        {
+            let rail = request[0x14];
+            if usize::from(rail) >= RAIL_COUNT {
+                return Err(Error::PmuFirmware);
+            }
+            Ok(Follow::ReadRail(rail))
+        }
+        (UNIT_CLK, FUNC_CLK_MEASURE) if request.len() == CLK_MEASURE_BYTES => Ok(Follow::None),
+        (UNIT_CLK, FUNC_CLK_LOAD) if request.len() == CLK_LOAD_BYTES => Ok(Follow::None),
+        (UNIT_CLK, FUNC_CLK_SET) if request.len() == CLK_SET_BYTES => Ok(Follow::None),
+        (unit, FUNC_BOARDOBJ_GRP_CMD)
+            if [UNIT_VOLT, UNIT_THERM, UNIT_CLK, UNIT_PERF, UNIT_PMGR].contains(&unit) =>
+        {
+            check_boardobj_group(request)?;
+            Ok(Follow::None)
+        }
+        _ => Err(Error::PmuFirmware),
+    }
+}
+
 /// A ready transport with no failed or irregular message state.
 pub(super) fn check_transport(transport: &Transport) -> Result<(), Error> {
     let ready = transport.is_ready()
@@ -438,12 +585,14 @@ pub(super) fn check_transport(transport: &Transport) -> Result<(), Error> {
     }
 }
 
-/// The queues of the surface, also used for read-only post-start requests. An event message is
-/// refused: none is expected.
+/// The queues of the surface, also used for post-start requests. An event message is refused:
+/// none is expected. The strict baseline of the board's voltage words applies to the default start
+/// and read-only session; a write session has none here and verifies its rail readbacks through
+/// [`VoltageGuard`](super::VoltageGuard).
 pub(super) struct PmuIo<'a, H: Host> {
     host: &'a mut H,
     surface: u64,
-    voltage: &'a Voltage,
+    voltage: Option<&'a Voltage>,
     /// The first error of `host`, which an `NvStatus` cannot name.
     error: Option<Error>,
     /// The result of the stop that a failed voltage comparison tried.
@@ -455,7 +604,19 @@ impl<'a, H: Host> PmuIo<'a, H> {
         Self {
             host,
             surface,
-            voltage,
+            voltage: Some(voltage),
+            error: None,
+            voltage_stop: None,
+        }
+    }
+
+    /// Queues for a write session, where [`VoltageGuard`](super::VoltageGuard) checks the rail
+    /// readbacks instead of the host's strict voltage baseline.
+    pub(super) fn new_window(host: &'a mut H, surface: u64) -> Self {
+        Self {
+            host,
+            surface,
+            voltage: None,
             error: None,
             voltage_stop: None,
         }
@@ -473,8 +634,12 @@ impl<'a, H: Host> PmuIo<'a, H> {
     }
 
     /// Compares the voltage words. A failure records the error and how the stop of the PMU went.
+    /// A write session has no strict baseline to compare here.
     pub(super) fn check_voltage(&mut self) -> Result<(), Error> {
-        match voltage::compare(self.host, self.voltage) {
+        let Some(voltage) = self.voltage else {
+            return Ok(());
+        };
+        match voltage::compare(self.host, voltage) {
             Ok(()) => Ok(()),
             Err((error, stopped)) => {
                 self.voltage_stop = Some(stopped);
@@ -538,6 +703,22 @@ impl<'a, H: Host> PmuIo<'a, H> {
     pub(super) fn read_surface(&mut self, offset: u32, out: &mut [u8]) -> Result<(), Error> {
         let address = surface_address(self.surface, offset, out.len())?;
         match fetch(self.host, address, out) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.error.get_or_insert(error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Writes pre-encoded surface bytes in a write session. Bounds, word alignment and a non-empty
+    /// whole number of words are checked first.
+    pub(super) fn write_surface(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Err(Error::PmuFirmware);
+        }
+        let address = surface_address(self.surface, offset, bytes.len())?;
+        match store_image(self.host, address, bytes) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.error.get_or_insert(error);
