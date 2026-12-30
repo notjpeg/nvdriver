@@ -4790,16 +4790,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
                             1 => {
-                                // GM107: reset PGRAPH and start its Falcons again from the netlist of
-                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
-                                let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
-                                    Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
-                                        boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
-                                    }),
-                                    None => Err(-95),
-                                };
-                                nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
-                                crate::rmapi_engine::notify_gr_reset_complete(pci);
+                                match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                                    Some(netlist) => {
+                                        // GM107: reset PGRAPH and start its Falcons again from the netlist of
+                                        // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                        let rc = lease.lock_register_io().and_then(|mut guard| {
+                                            boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                        });
+                                        nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
+                                        crate::rmapi_engine::notify_gr_reset_complete(pci);
+                                    }
+                                    // GP100: a running signed session resets GR through its
+                                    // retained PMU transport.
+                                    None => {
+                                        let _ = legacy_gr_reset_step(lease, pci, &mut signed);
+                                    }
+                                }
                             }
                             2 => {
                                 if gp100_pmu_power.is_some() {
@@ -5386,6 +5392,31 @@ fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<()
         }
     });
     retire_signed_gr(lease, signed_gr)
+}
+
+/// One runtime GR reset request of the legacy park loop: a running signed session resets GR
+/// through its retained PMU transport, anything else answers `-95` as before. The register guard
+/// is dropped before completion is signalled; `nv_rs_runtime_park_wait` released the RM API lock
+/// while parked. Returns the completion code for tests.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn legacy_gr_reset_step(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    signed: &mut Option<SignedSlot>,
+) -> i32 {
+    let rc = match signed.as_mut().and_then(|slot| slot.get().running_mut()) {
+        Some(signed_gr) => match unsafe { lease.lock_register_io() } {
+            Ok(mut guard) => signed_gr.reset_gr(&mut guard, pci),
+            Err(error) => error,
+        },
+        None => -95,
+    };
+    // SAFETY: `pci` is the live token of `lease`; the runtime thread owns BAR0 and no RM API
+    // lock is held while parked.
+    unsafe { nv_rs_runtime_gr_reset_complete(pci, rc) };
+    crate::rmapi_engine::notify_gr_reset_complete(pci);
+    rc
 }
 
 /// Releases what `gp100_signed_gr::start` holds.
@@ -10134,5 +10165,46 @@ mod pm_verify_tests {
             super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
             super::Gddr5xReserve::TableFull
         );
+    }
+
+    /// A parked GR reset request (event 1) runs the signed reset when a signed session is
+    /// running and answers `-95` otherwise; either way the completion receives that code before
+    /// the deferred worker is woken.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_parked_gr_reset_request_runs_the_signed_reset_or_falls_back_to_minus_95() {
+        use crate::gp100_signed_gr::tests::{take_stop, Files, Restore};
+        unsafe extern "C" {
+            fn fixture_runtime_gr_reset_complete_mock(on: bool);
+            fn fixture_runtime_gr_reset_complete_last(rc: *mut i32, calls: *mut u32);
+        }
+        let _restore = Restore(|| {
+            // SAFETY: restores the completion fixture default even when the test fails.
+            unsafe { fixture_runtime_gr_reset_complete_mock(false) };
+        });
+        // SAFETY: single-threaded host fixture.
+        unsafe { fixture_runtime_gr_reset_complete_mock(true) };
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let lease = gpu.lease();
+        let completion = || {
+            let (mut rc, mut calls) = (0, 0);
+            // SAFETY: live locals on the single-threaded fixture.
+            unsafe { fixture_runtime_gr_reset_complete_last(&mut rc, &mut calls) };
+            (rc, calls)
+        };
+        let mut none = None;
+        assert_eq!(super::legacy_gr_reset_step(&lease, gpu.pci, &mut none), -95);
+        assert_eq!(completion(), (-95, 1));
+
+        // SAFETY: clears a stop an earlier test may have left for this token.
+        let _ = take_stop(gpu.pci);
+        Files::good().with_running(|gr| {
+            let mut slot = Some(super::new_signed_slot(super::SignedState::Running(gr)).unwrap());
+            let before = gpu.writes();
+            assert_eq!(super::legacy_gr_reset_step(&lease, gpu.pci, &mut slot), -71);
+            assert_eq!(gpu.writes(), before, "a refused reset writes no register");
+            assert_eq!(completion(), (-71, 2));
+            assert_eq!(super::retire_signed_slot(&lease, slot), Ok(()));
+        });
     }
 }

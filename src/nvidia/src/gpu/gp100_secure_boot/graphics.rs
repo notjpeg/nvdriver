@@ -144,6 +144,27 @@ fn kept<H: Host>(
     }
 }
 
+/// Waits for an FB flush (`NV_UFLUSH_FB_FLUSH` `0x70000 = 1`) to finish, comparing the voltage
+/// while it stays busy.
+#[inline(never)]
+pub fn flush_bus<H: Host>(host: &mut H, before: &Voltage) -> Result<(), Error> {
+    const BUS_FLUSH: u32 = crate::gpu::ga10x_gsp::UFLUSH_FB_FLUSH;
+    const BUS_FLUSH_BUSY: u32 = 3;
+    host.write32(BUS_FLUSH, 1)?;
+    let start = host.monotonic_ns();
+    loop {
+        let value = read(host, BUS_FLUSH)?;
+        if value & BUS_FLUSH_BUSY == 0 {
+            return Ok(());
+        }
+        voltage::check(host, before)?;
+        if host.monotonic_ns().wrapping_sub(start) >= super::ANSWER_NS {
+            return Err(Error::Timeout);
+        }
+        host.tick();
+    }
+}
+
 /// Bytes of FECS's context images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextSizes {

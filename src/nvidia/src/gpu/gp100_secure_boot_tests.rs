@@ -2,9 +2,9 @@
 extern crate std;
 use super::{
     card::{
-        with_images, with_start, with_start_after, with_start_in, Card, Wrong, BOOT_VECTOR,
-        FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ, FB_MMU_WRITE, FECS, GPCCS, MMU_COPY, PMC,
-        PMC_BITS, PMU, VRAM,
+        with_images, with_start, with_start_after, with_start_in, with_start_keeping_in, Card,
+        Wrong, BOOT_VECTOR, FB_MMU_BUFFER_SIZE, FB_MMU_CTRL, FB_MMU_READ, FB_MMU_WRITE, FECS,
+        GPCCS, MMU_COPY, PMC, PMC_BITS, PMU, VOLTAGE_AT_REST, VRAM,
     },
     *,
 };
@@ -690,7 +690,7 @@ fn without_an_unload_image_the_falcons_still_stop() {
         assert!(started.is_ok());
         assert_eq!(stop(card, session, None), Err(Error::Firmware));
         assert!(!card.pmu_live);
-        assert!(card.protected() && session.still_protected());
+        assert!(card.protected() && session.needs_stop());
         // Only the load ran.
         assert_eq!(card.note_values(note::ACR_MAILBOX), [0]);
         let bits = 1 << 2 | 1 << 3;
@@ -762,4 +762,311 @@ fn the_debug_fuse_needs_a_running_pmu() {
     let mut card = Card::new();
     card.set(PMC_ENABLE, PMC & !NV_PMC_ENABLE_PMU_BIT);
     assert_eq!(pmu::debug_mode(&mut card), Err(Error::Absent));
+}
+
+/// PES masks of a Tesla P100, as in `gp100_gr_init_tests`.
+const P100_A: [[u8; 2]; 6] = [
+    [0x05, 0x0a],
+    [0x0d, 0x02],
+    [0x15, 0x0a],
+    [0x15, 0x0a],
+    [0x15, 0x0a],
+    [0x15, 0x0a],
+];
+
+fn program_gp100_topology(card: &mut Card) {
+    card.set(0x40_9604, 0x0008_0000 | P100_A.len() as u32);
+    card.set(0x12_006c, 0x10);
+    for (gpc, ppcs) in P100_A.iter().enumerate() {
+        let base = 0x50_0000 + gpc as u32 * 0x8000;
+        card.set(base + 0x2608, (ppcs[0] | ppcs[1]).count_ones());
+        card.set(base + 0xc30, u32::from(ppcs[0]));
+        card.set(base + 0xc34, u32::from(ppcs[1]));
+    }
+}
+
+fn nonctx(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+#[test]
+fn a_gr_reset_rebootstraps_fecs_and_gpccs_over_the_retained_transport() {
+    let mut card = Card::new();
+    let list = nonctx(&[0x40_80a0, 7]);
+    with_start_keeping_in(
+        &mut card,
+        &mut Session::default(),
+        |card| {
+            program_gp100_topology(card);
+            Ok(())
+        },
+        |card, session, unload, transport, started| {
+            let sizes = started.unwrap();
+            let seen_requests = card.requests.len();
+            let seen_sctl = card.note_values(note::GRAPHICS_SCTL).len();
+            card.writes.clear();
+            card.set(0x40_9b00, 0x8000_1234);
+            card.set(0x10_0e60, 0x8000_0002);
+            let mut reasserted = false;
+            assert_eq!(
+                reset_graphics(card, session, &list, sizes, transport, || reasserted = true),
+                Ok(())
+            );
+            assert!(
+                reasserted,
+                "events are re-asserted after the falcons restart"
+            );
+            assert!(
+                transport.is_ready(),
+                "the retained transport is left for teardown"
+            );
+            assert_eq!(
+                card.note_values(note::GRAPHICS_SCTL).len(),
+                seen_sctl + 2,
+                "FECS and GPCCS SCTL are read after the re-bootstrap"
+            );
+            assert_eq!(
+                &card.requests[seen_requests..],
+                [(10, 2, 2, 1), (10, 2, 3, 1)],
+                "FECS then GPCCS"
+            );
+            assert!(card.pmu_live && card.protected());
+            assert!(session.pmu_runs() && !session.distrusted() && !session.unreadable());
+
+            // Only the GR bit of NV_PMC_ENABLE cycles; PFIFO and PMU stay untouched.
+            let pmc: Vec<u32> = card
+                .writes
+                .iter()
+                .filter(|write| write.0 == PMC_ENABLE)
+                .map(|write| write.1)
+                .collect();
+            assert_eq!(pmc.len(), 2, "{pmc:x?}");
+            for value in &pmc {
+                assert_eq!(value & (1 << 8), 1 << 8, "PFIFO stays enabled");
+                assert_eq!(value & NV_PMC_ENABLE_PMU_BIT, NV_PMC_ENABLE_PMU_BIT);
+            }
+            assert_eq!(pmc[0] & (1 << 12), 0);
+            assert_eq!(pmc[1] & (1 << 12), 1 << 12);
+            assert!(card.writes.contains(&(0x40_80a0, 7)), "sw_nonctx replayed");
+            assert!(card.writes.contains(&(0x40_0500, 0x0001_0001)));
+            assert!(card.writes.contains(&(0x40_0124, 2)));
+            assert!(card.writes.contains(&(0x10_0e60, 0x8000_0000)));
+            assert!(card.writes.contains(&(0x2a30, 0)));
+            assert!(card.writes.contains(&(0x262c, 1)));
+            assert_eq!(card.get(0x40_9b00), 0x1234);
+            assert!(card.writes.contains(&(0x7_0000, 1)));
+
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!card.protected() && !session.still_protected());
+        },
+    );
+}
+
+#[test]
+fn a_gr_reset_refuses_a_bad_read_before_any_register_write() {
+    let mut card = Card::new();
+    let list = nonctx(&[0x40_80a0, 7]);
+    with_start_keeping_in(
+        &mut card,
+        &mut Session::default(),
+        |card| {
+            program_gp100_topology(card);
+            Ok(())
+        },
+        |card, session, unload, transport, started| {
+            let sizes = started.unwrap();
+            card.writes.clear();
+            // A PRI fault word on the first NV_PMC_ENABLE read.
+            card.bad_reads = Some((PMC_ENABLE, 0xbadf_1100, 1));
+            assert_eq!(
+                reset_graphics(card, session, &list, sizes, transport, || {}),
+                Err(Error::Timeout)
+            );
+            assert!(card.writes.is_empty(), "{:x?}", card.writes);
+            assert!(!session.distrusted() && session.pmu_runs());
+            assert!(transport.is_ready());
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        },
+    );
+}
+
+#[test]
+fn a_gr_reset_refuses_scrub_and_flush_failures_without_marking_the_session() {
+    let list = nonctx(&[0x40_80a0, 7]);
+    for register in [FECS + 0x10c, 0x7_0000] {
+        let mut card = Card::new();
+        with_start_keeping_in(
+            &mut card,
+            &mut Session::default(),
+            |card| {
+                program_gp100_topology(card);
+                Ok(())
+            },
+            |card, session, unload, transport, started| {
+                let sizes = started.unwrap();
+                let seen_requests = card.requests.len();
+                card.writes.clear();
+                card.bad_reads = Some((register, 0xbadf_1100, usize::MAX));
+                assert_eq!(
+                    reset_graphics(card, session, &list, sizes, transport, || {}),
+                    Err(Error::Timeout),
+                    "{register:#x}"
+                );
+                assert!(!session.distrusted() && session.pmu_runs());
+                assert!(transport.is_ready());
+                assert_eq!(
+                    card.requests.len(),
+                    seen_requests,
+                    "no rebootstrap request is sent after a failed reset"
+                );
+                card.bad_reads = None;
+                transport.shut_down();
+                assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            },
+        );
+    }
+}
+
+#[test]
+fn a_failed_rebootstrap_distrusts_the_session_and_teardown_still_releases_the_region() {
+    let mut card = Card::new();
+    let list = nonctx(&[0x40_80a0, 7]);
+    with_start_keeping_in(
+        &mut card,
+        &mut Session::default(),
+        |card| {
+            program_gp100_topology(card);
+            Ok(())
+        },
+        |card, session, unload, transport, started| {
+            let sizes = started.unwrap();
+            let seen_requests = card.requests.len();
+            card.wrong = Wrong::NoReply(seen_requests);
+            assert_eq!(
+                reset_graphics(card, session, &list, sizes, transport, || {}),
+                Err(Error::Timeout)
+            );
+            assert!(session.distrusted() && !session.pmu_runs());
+            assert!(card.protected() && session.needs_stop());
+            assert_eq!(
+                &card.requests[seen_requests..],
+                [(10, 2, 2, 1)],
+                "the first request has no reply"
+            );
+            // The transport is left for teardown, which still stops the falcons and releases
+            // the region.
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!card.protected() && !session.still_protected());
+            card.assert_restored();
+        },
+    );
+}
+
+#[test]
+fn a_context_size_mismatch_after_reset_is_refused_and_teardown_releases() {
+    let mut card = Card::new();
+    let list = nonctx(&[0x40_80a0, 7]);
+    with_start_keeping_in(
+        &mut card,
+        &mut Session::default(),
+        |card| {
+            program_gp100_topology(card);
+            Ok(())
+        },
+        |card, session, unload, transport, started| {
+            let sizes = started.unwrap();
+            let seen_requests = card.requests.len();
+            card.main_image = 0x15_c601;
+            assert_eq!(
+                reset_graphics(card, session, &list, sizes, transport, || {}),
+                Err(Error::Fault)
+            );
+            assert!(session.distrusted() && !session.pmu_runs());
+            assert!(card.protected());
+            assert_eq!(
+                &card.requests[seen_requests..],
+                [(10, 2, 2, 1), (10, 2, 3, 1)]
+            );
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!card.protected());
+        },
+    );
+}
+
+#[test]
+fn a_voltage_change_during_the_rebootstrap_distrusts_and_stops_the_pmu() {
+    let mut card = Card::new();
+    let list = nonctx(&[0x40_80a0, 7]);
+    with_start_keeping_in(
+        &mut card,
+        &mut Session::default(),
+        |card| {
+            program_gp100_topology(card);
+            Ok(())
+        },
+        |card, session, unload, transport, started| {
+            let sizes = started.unwrap();
+            let seen_requests = card.requests.len();
+            card.wrong = Wrong::VoltageAt(seen_requests);
+            assert_eq!(
+                reset_graphics(card, session, &list, sizes, transport, || {}),
+                Err(Error::Voltage)
+            );
+            assert!(session.distrusted() && session.voltage_changed());
+            assert!(!session.pmu_runs());
+            assert!(card.protected());
+            // Put the benchmark voltage back for the teardown check.
+            card.set(voltage::REGISTERS[3].0, VOLTAGE_AT_REST[3]);
+            card.wrong = Wrong::Nothing;
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            assert!(!card.protected());
+        },
+    );
+}
+
+#[test]
+fn a_gr_reset_refuses_a_session_that_is_not_running_or_valid() {
+    let list = nonctx(&[0x40_80a0, 7]);
+    let expected = ContextSizes {
+        main: 0x15_c600,
+        zcull: 0xf_0c00,
+        pm: 0x5400,
+    };
+    for mark in 0..5 {
+        let mut card = Card::new();
+        let mut session = Session::default();
+        let mut transport = Transport::for_pascal();
+        match mark {
+            0 => {}
+            1 => session.pmu_runs = true,
+            2 => {
+                session.pmu_runs = true;
+                session.distrusted = true;
+            }
+            3 => {
+                session.pmu_runs = true;
+                session.unreadable = true;
+            }
+            _ => {
+                session.pmu_runs = true;
+                session.protected = true;
+            }
+        }
+        card.writes.clear();
+        let refused = reset_graphics(
+            &mut card,
+            &mut session,
+            &list,
+            expected,
+            &mut transport,
+            || {},
+        );
+        assert!(refused.is_err(), "{mark}");
+        assert!(card.writes.is_empty(), "{mark}: {:x?}", card.writes);
+    }
 }
