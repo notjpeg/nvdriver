@@ -1627,8 +1627,9 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
                     return None;
                 }
             }
-            // Class nibble 0 is an empty row; any other channel class is refused.
-            ty if ty & 0x0f == 0 => {}
+            // Type 0 is an empty row; any other channel type, including nonzero
+            // mode bits, has no established encoding and is refused.
+            0x00 => {}
             _ => return None,
         }
         i += 1;
@@ -1896,11 +1897,6 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u32(sub + 8, d.smask)
 }
 
-/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, rated_mw, max_mw)` from the
-/// VBIOS Power Policy Table 3.x (BIT `'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
-/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW). Returns `None` if
-/// the table is absent, unsupported, `tgpPolicyIdx` is unset/out-of-range, or limits
-/// fail sanity bounds.
 /// The Power Policy 3.x header shared by the policy encoder and the TGP reader: major
 /// version, minimum header and entry sizes, at most 32 rows, and the extent inside the
 /// image. Returns `(header, entry, rows)`.
@@ -1919,6 +1915,11 @@ fn pwr_policy_header(
     Some((hs, es, n))
 }
 
+/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, rated_mw, max_mw)` from the
+/// VBIOS Power Policy Table 3.x (BIT `'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
+/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW). Returns `None` if
+/// the table is absent, unsupported, `tgpPolicyIdx` is unset/out-of-range, or limits
+/// fail sanity bounds.
 pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
     let t = vb.table(PWR_POLICY_TABLE)?;
     let (hs, es, n) = pwr_policy_header(vb, t, 0x0b, 14)?;
