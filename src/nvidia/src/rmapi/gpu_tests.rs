@@ -2001,18 +2001,38 @@ fn gp10x_class_lists_match_stock_attach() {
 fn gp100_ecc_counts_come_from_c0e1_with_live_ltc_counts() {
     use super::{channel::NoEngine, ctrl_ext10};
     const REFUSED: u32 = status::NOT_SUPPORTED.0;
-    // ECC, valid DRAM sample, valid LTC sample; mask of `0xc0e10108`; status of `0xc0e10101`;
-    // DRAM SBE/DBE; LTC slice SBE/DBE; status of `0xc0e1010a`.
-    for (ecc, live, ltc_live, mask, status, dram_sbe, dram_dbe, ltc_sbe, ltc_dbe, ltc_status) in [
-        (true, true, true, 3, 0, 7, 1, 5, 2, 0),
-        (true, false, false, 1, REFUSED, 0, 0, 0, 0, REFUSED),
-        (false, false, false, 0, 0, 0, 0, 0, 0, REFUSED),
+    // ECC, valid DRAM sample, valid LTC sample; mask of `0xc0e10108` (stock FB flags: bit 0
+    // from 0x9a050c bit 4, bit 1 hardwired 1); status of `0xc0e10101`; DRAM SBE/DBE; LTC
+    // slice SBE/DBE; status of `0xc0e1010a`; virtual GPU (skips bit 4).
+    for (
+        ecc,
+        live,
+        ltc_live,
+        mask,
+        status,
+        dram_sbe,
+        dram_dbe,
+        ltc_sbe,
+        ltc_dbe,
+        ltc_status,
+        is_virtual,
+    ) in [
+        (true, true, true, 3, 0, 7, 1, 5, 2, 0, false),
+        (true, false, false, 3, REFUSED, 0, 0, 0, 0, REFUSED, false),
+        (false, false, false, 2, 0, 0, 0, 0, 0, REFUSED, false),
+        (true, false, false, 2, REFUSED, 0, 0, 0, 0, REFUSED, true),
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
         gpu.card.pci_info.device_id = 0x15f8;
         let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.props.is_virtual = is_virtual;
         facts.ecc_enabled = ecc;
+        facts.gp100_ecc = Some(if ecc {
+            gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, is_virtual)
+        } else {
+            gp100_ecc_state(0, 0, 0, is_virtual)
+        });
         facts.live_ecc.per_subp_sbe[3][0] = 7;
         facts.live_ecc.per_subp_dbe[3][1] = 1;
         facts.live_ecc.valid = live;
@@ -5547,6 +5567,37 @@ fn ecc_status_reply(boot0: u32, device_id: u16, set: impl FnOnce(&mut GpuFacts))
     assert_eq!(rc, 0);
     (word(&top, 28), params)
 }
+/// Builds the activation GP100 ECC state for tests. `fecs` must have bits 3/7/11 and
+/// `0x8cba && 0x8cbb` set for the decoded units to be exact; otherwise `decoded` is `None`.
+fn gp100_ecc_state(
+    fecs: u32,
+    reg_9a0470: u32,
+    reg_9a050c: u32,
+    virtual_gpu: bool,
+) -> crate::gpu::gp100_ecc_state::Gp100EccState {
+    use crate::gpu::gp100_ecc_state::{
+        gp100_ecc_decode, gp100_zero_overrides_exact, Gp100EccOverrides, Gp100EccState,
+    };
+    let decoded = gp100_ecc_decode(
+        fecs,
+        reg_9a0470,
+        reg_9a050c,
+        false,
+        true,
+        Gp100EccOverrides {
+            virtual_gpu,
+            ..Default::default()
+        },
+    );
+    Gp100EccState {
+        decoded: gp100_zero_overrides_exact(fecs).then_some(decoded),
+        enabled_mask: decoded.mask_0xc0e1_0108,
+    }
+}
+
+/// FECS word with all five GP100 unit records enabled: bits 3/7/11 primary, 0/4/8 secondary,
+/// and bits 15/16/19 (`0x8cba && 0x8cbb`) for units 0/1.
+const GP100_FECS_ALL_UNITS: u32 = 0x0009_8999;
 
 /// `0x2080012f` on a GPU whose VBIOS clears the ECC gate (#371).
 ///
@@ -5600,9 +5651,9 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     for off in units {
         assert_eq!(word(&reply, off), 0x0001_0101, "GV100 unit at {off:#x}");
     }
-    // GP100 board whose VBIOS sets the gate bit: unchanged.
+    // GP100 board whose VBIOS sets the gate bit: the decoded units answer.
     let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
-        f.ecc_enabled = true;
+        f.gp100_ecc = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
         f.vbios_ecc_capable = Some(true);
     });
     assert_eq!(st, 0);
@@ -5730,7 +5781,6 @@ fn gv100_ecc_status_follows_the_unit_states() {
         ..Gp100InfoRom::EMPTY
     };
     const GV100: (u32, u16) = (0x1400_00a1, 0x1db5);
-    const GP100: (u32, u16) = (0x1300_00a1, 0x1db5);
     // `special`: 0 for a virtual GPU, 3 and 4 for a simulated one, 9 for none of them.
     let ask = |special, (boot0, device), state, ir, ecc_enabled| {
         let (st, reply) = ecc_status_reply(boot0, device, |f| {
@@ -5753,24 +5803,85 @@ fn gv100_ecc_status_follows_the_unit_states() {
         assert_eq!(reply, (0, off.to_vec()));
         assert_eq!(ask(9, GV100, Some(true), None, bit0), (0, on.to_vec()));
     }
-    for (chip, state, ir) in [
-        (GV100, Some(false), Some(&Gp100InfoRom::EMPTY)),
-        (GV100, Some(false), None),
-        (GV100, None, Some(&EEN)),
-        (GP100, Some(false), Some(&EEN)),
-        (GP100, Some(true), Some(&EEN)),
+    for (state, ir) in [
+        (Some(false), Some(&Gp100InfoRom::EMPTY)),
+        (Some(false), None),
+        (None, Some(&EEN)),
     ] {
-        assert_eq!(ask(9, chip, state, ir, false), (0x56, Vec::new()));
-        assert_eq!(ask(9, chip, state, ir, true), (0, on.to_vec()));
+        assert_eq!(ask(9, GV100, state, ir, false), (0x56, Vec::new()));
+        assert_eq!(ask(9, GV100, state, ir, true), (0, on.to_vec()));
     }
-    // The one P100 with this InfoROM has no ECC-off reply yet.
-    let p100 = ask(9, (GP100.0, 0x15f8), Some(false), Some(&EEN), false);
-    assert_eq!(p100.0, 0x56);
     // Virtual and simulated GPUs keep the answer of `ecc_enabled`, whatever the unit states.
     for special in [0, 3, 4] {
         for (state, bit0, want) in [(false, true, &on[..]), (true, false, &[])] {
             let reply = ask(special, GV100, Some(state), Some(&EEN), bit0);
             assert_eq!(reply, (0, want.to_vec()), "{special} {state}");
+        }
+    }
+}
+
+/// `0x2080012f` on a physical GP100: units 0/1/3/7/8 follow the activation decode and never
+/// fall back to bit 0 of `0x9a050c`. ECC off (no decode or no enabled record) answers
+/// NOT_SUPPORTED, as observed on a P100 [O].
+#[test]
+fn gp100_ecc_status_follows_decode_and_fails_closed() {
+    let flagged = |reply: &[u8]| {
+        (0..reply.len())
+            .step_by(4)
+            .map(|off| (off, word(reply, off)))
+            .filter(|unit| unit.1 != 0)
+            .collect::<Vec<_>>()
+    };
+    let gp100_units = [0x00, 0x28, 0x78, 0x118, 0x140].map(|off| (off, 0x0001_0101));
+    // All five decoded units enabled.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.gp100_ecc = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
+    });
+    assert_eq!((st, flagged(&reply)), (0, gp100_units.to_vec()));
+    // No decode at all (read fault/not read): bit 0 of 0x9a050c does not answer.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(flagged(&reply).is_empty());
+    // Decode present but FECS primary bits do not cover units (ECC off): unknown, NOT_SUPPORTED.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.gp100_ecc = Some(gp100_ecc_state(0, 0, 0, false));
+        f.ecc_enabled = true;
+        f.vbios_ecc_capable = Some(true);
+    });
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(flagged(&reply).is_empty());
+    // Closed VBIOS gate refuses an otherwise enabled decode.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+        f.gp100_ecc = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
+        f.vbios_ecc_capable = Some(false);
+    });
+    assert_eq!(st, status::NOT_SUPPORTED.0);
+    assert!(flagged(&reply).is_empty());
+    // Other GP100 boards use the same decoded five records.
+    let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f7, |f| {
+        f.gp100_ecc = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
+    });
+    assert_eq!((st, flagged(&reply)), (0, gp100_units.to_vec()));
+    // Virtual and simulated GPUs keep the answer of `ecc_enabled`.
+    let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0].map(|off| (off, 0x0001_0101));
+    for (is_virtual, simulation) in [(true, None), (false, Some(3)), (false, Some(4))] {
+        for bit0 in [false, true] {
+            let (st, reply) = ecc_status_reply(0x1300_00a1, 0x15f8, |f| {
+                f.props.is_virtual = is_virtual;
+                if let Some(idx) = simulation {
+                    f.props.simulation[idx] = true;
+                }
+                f.ecc_enabled = bit0;
+            });
+            let want = if bit0 { prior.to_vec() } else { Vec::new() };
+            assert_eq!(
+                (st, flagged(&reply)),
+                (0, want),
+                "{is_virtual} {simulation:?} {bit0}"
+            );
         }
     }
 }
@@ -5924,7 +6035,6 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
         (st, word(&reply, 0x10))
     };
     const GV100: (u32, u16) = (0x1400_00a1, 0x1db5);
-    const GP100: (u32, u16) = (0x1300_00a1, 0x1db5);
     const GR: [[u32; 3]; 4] = [[0, 0, 0], [1, 0, 0], [3, 0, 0], [4, 0, 0]];
     const FB: [[u32; 3]; 5] = [[8, 0, 0], [9, 0, 0], [9, 0, 1], [9, 15, 0], [9, 15, 1]];
     let (on, off) = (units(false, 0x3_f100), units(false, 0x100));
@@ -5971,8 +6081,9 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             assert_eq!(ask(GV100, at, &set), (0, 3));
         }
     }
-    // Other chips, and virtual or simulated GPUs, keep the answer of `ecc_enabled`.
-    for (chip, special) in [(GP100, 9), (GV100, 0), (GV100, 3), (GV100, 4)] {
+    // Virtual or simulated GV100s keep the answer of `ecc_enabled`; GP100 has its own
+    // place rules below.
+    for (chip, special) in [(GV100, 0), (GV100, 3), (GV100, 4)] {
         for bit0 in [false, true] {
             let reply = ask(chip, [9, 0, 0], &|f| {
                 f.props.is_virtual = special == 0;
@@ -5988,10 +6099,124 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
     }
 }
 
+/// `0x2080b402` on a physical GP100: stock `_nv031951rm` handles units 0/5/6 with GPC/TPC
+/// bounds and `_nv044862rm` gates units 8/9 on the unit 1/0 records; every other unit answers
+/// `NV_ERR_INVALID_ARGUMENT` (`0x1f`). Virtual/simulated GPUs keep the `ecc_enabled` path.
+#[test]
+fn gp100_ecc_detailed_counts_use_gp100_place_rules() {
+    const CMD: u32 = CMD_ECC_GET_DETAILED_ERROR_COUNTS;
+    let gr = gpcs_with_tpcs(&[7, 6, 7]);
+    let on = gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false);
+    let ask = |state: Option<crate::gpu::gp100_ecc_state::Gp100EccState>,
+               gr: Option<GrFloorsweeping>,
+               at: [u32; 3]| {
+        let mut params: Vec<u8> = at.iter().flat_map(|w| w.to_le_bytes()).collect();
+        params.resize(56, 0);
+        let (st, reply) = subdevice_control_with(
+            0x1300_00a1,
+            0x15f8,
+            |f| {
+                f.gp100_ecc = state;
+                f.gr_fs = gr;
+                f.ecc_enabled = state.is_some_and(|s| s.decoded.is_some());
+                f.live_ecc.valid = true;
+            },
+            CMD,
+            params,
+        );
+        (st, word(&reply, 0x10))
+    };
+
+    // Units 0, 5 and 6: GPC/TPC-bounded places, OK with flags 3.
+    for unit in [0, 5, 6] {
+        assert_eq!(ask(Some(on), Some(gr), [unit, 0, 6]), (0, 3), "unit {unit}");
+        assert_eq!(
+            ask(Some(on), Some(gr), [unit, 0, 7]),
+            (0x1f, 0),
+            "unit {unit}"
+        );
+        assert_eq!(ask(Some(on), Some(gr), [unit, 1, 5]), (0, 3), "unit {unit}");
+        assert_eq!(
+            ask(Some(on), Some(gr), [unit, 1, 6]),
+            (0x1f, 0),
+            "unit {unit}"
+        );
+        assert_eq!(
+            ask(Some(on), Some(gr), [unit, 3, 0]),
+            (0x1f, 0),
+            "unit {unit}"
+        );
+        assert_eq!(ask(Some(on), None, [unit, 0, 0]), (0x1f, 0), "unit {unit}");
+    }
+    // Units 1, 2, 3, 4, 7, 0xa and 0xb are not handled on GP100.
+    for unit in [1, 2, 3, 4, 7, 0xa, 0xb] {
+        assert_eq!(
+            ask(Some(on), Some(gr), [unit, 0, 0]),
+            (0x1f, 0),
+            "unit {unit}"
+        );
+    }
+    // Units 8 and 9 answer OK with flags 1 when their unit 1 / unit 0 records are enabled.
+    assert_eq!(ask(Some(on), Some(gr), [8, 0, 0]), (0, 1));
+    assert_eq!(ask(Some(on), Some(gr), [9, 0, 0]), (0, 1));
+    let unit1_off = crate::gpu::gp100_ecc_state::Gp100EccState {
+        decoded: Some(crate::gpu::gp100_ecc_state::Gp100EccDecoded {
+            unit0_enabled: true,
+            unit1_enabled: false,
+            ..Default::default()
+        }),
+        enabled_mask: 3,
+    };
+    let unit0_off = crate::gpu::gp100_ecc_state::Gp100EccState {
+        decoded: Some(crate::gpu::gp100_ecc_state::Gp100EccDecoded {
+            unit0_enabled: false,
+            unit1_enabled: true,
+            ..Default::default()
+        }),
+        enabled_mask: 3,
+    };
+    assert_eq!(ask(Some(unit1_off), Some(gr), [8, 0, 0]), (0x56, 0));
+    assert_eq!(ask(Some(unit1_off), Some(gr), [9, 0, 0]), (0, 1));
+    assert_eq!(ask(Some(unit0_off), Some(gr), [8, 0, 0]), (0, 1));
+    assert_eq!(ask(Some(unit0_off), Some(gr), [9, 0, 0]), (0x56, 0));
+    // ECC off / unknown decode: units 8/9 fail closed, graphics place rules still answer.
+    let off = gp100_ecc_state(0, 0, 0, false);
+    assert_eq!(ask(Some(off), Some(gr), [8, 0, 0]), (0x56, 0));
+    assert_eq!(ask(Some(off), Some(gr), [9, 0, 0]), (0x56, 0));
+    assert_eq!(ask(Some(off), Some(gr), [0, 0, 0]), (0, 0));
+    assert_eq!(ask(None, Some(gr), [8, 0, 0]), (0x56, 0));
+    assert_eq!(ask(None, Some(gr), [9, 0, 0]), (0x56, 0));
+    assert_eq!(ask(None, Some(gr), [0, 0, 0]), (0, 0));
+    // Virtual and simulated GP100s keep the generic path (unit 9 / DRAM as before).
+    for (is_virtual, simulation) in [(true, None), (false, Some(3)), (false, Some(4))] {
+        let mut params = std::vec![0u8; 56];
+        params[0..4].copy_from_slice(&9u32.to_le_bytes());
+        let (st, reply) = subdevice_control_with(
+            0x1300_00a1,
+            0x15f8,
+            |f| {
+                f.props.is_virtual = is_virtual;
+                if let Some(idx) = simulation {
+                    f.props.simulation[idx] = true;
+                }
+                f.ecc_enabled = true;
+                f.live_ecc.valid = true;
+            },
+            CMD,
+            params,
+        );
+        assert_eq!(
+            (st, word(&reply, 0x10)),
+            (0, 1),
+            "{is_virtual} {simulation:?}"
+        );
+    }
+}
+
 /// `0x2080012f` on the Tesla P100 PCIe 16 GB (10de:15f8) with ECC on: stock 580.178.04 flags
 /// the unit records 0, 1, 3, 7 and 8 and nothing else in the 1464-byte reply [O]. With ECC
-/// off nothing is flagged; the 12 GB board (10de:15f7, not observed) and GV100 keep the
-/// six records 0, 1, 3, 4, 5, 6.
+/// off (no exact decode) nothing is flagged. Other GP100 boards use the same decoded records;
+/// GV100 keeps the six records 0, 1, 3, 4, 5, 6.
 #[test]
 fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
     let flagged = |reply: &[u8]| {
@@ -6000,27 +6225,28 @@ fn gp100_pcie_16gb_ecc_status_flags_units_0_1_3_7_8() {
             .filter(|&off| word(reply, off) != 0)
             .collect::<Vec<_>>()
     };
-    let gp100 = |device_id: u16, ecc_enabled: bool| {
+    let gp100 = |device_id: u16, state| {
         ecc_status_reply(0x1300_00a1, device_id, |f| {
-            f.ecc_enabled = ecc_enabled;
+            f.gp100_ecc = state;
             f.vbios_ecc_capable = Some(true);
         })
     };
+    let on = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
 
-    let (st, reply) = gp100(0x15f8, true);
+    let (st, reply) = gp100(0x15f8, on);
     assert_eq!(st, 0);
     assert_eq!(flagged(&reply), [0x00, 0x28, 0x78, 0x118, 0x140]);
     for off in flagged(&reply) {
         assert_eq!(word(&reply, off), 0x0001_0101);
     }
-    let (st, reply) = gp100(0x15f8, false);
+    let (st, reply) = gp100(0x15f8, None);
     assert_eq!(st, status::NOT_SUPPORTED.0);
     assert!(flagged(&reply).is_empty());
 
-    let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
-    let (st, reply) = gp100(0x15f7, true);
+    let (st, reply) = gp100(0x15f7, on);
     assert_eq!(st, 0);
-    assert_eq!(flagged(&reply), prior);
+    assert_eq!(flagged(&reply), [0x00, 0x28, 0x78, 0x118, 0x140]);
+    let prior = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0];
     let (st, reply) = ecc_status_reply(0x1400_00a1, 0x1db5, |f| f.ecc_enabled = true);
     assert_eq!(st, 0);
     assert_eq!(flagged(&reply), prior);
@@ -46706,6 +46932,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         ltc_slice_count: 2,
         ecc_disabled_known: false,
         ltc_valid: false,
+        gp100_enabled_mask: None,
     };
     let mut fs_sbe = [[0u64; 2]; 16];
     fs_sbe[2][0] = 9;
@@ -47024,6 +47251,7 @@ fn pascal_c0e1_ecc_class_and_controls_match_stock_layouts() {
         geometry_valid: true,
         ecc_disabled_known: false,
         ltc_valid: true,
+        gp100_enabled_mask: None,
     };
     let mut gp100_counts = [0xAAu8; 0x410];
     gp100_counts[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -47817,10 +48045,15 @@ fn pascal_ecc_replies_have_no_count_that_nobody_read() {
     ] {
         let (mut node, call, client, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
         let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let gp100 = boot0 == 0x1300_00a1;
         let facts = node.gpus.facts_mut(gpu).unwrap();
         // The class list of the state after attach, before the engine sweep.
         facts.swept = false;
         facts.ecc_enabled = true;
+        if gp100 {
+            // GP100 units 8/9 gate on the decoded unit records (covered separately).
+            facts.gp100_ecc = Some(gp100_ecc_state(GP100_FECS_ALL_UNITS, 1, 0x10, false));
+        }
         facts.live_ecc.valid = true;
         facts.live_ecc.dram_sbe = 5;
         facts.live_ecc.dram_dbe = 1;
@@ -47862,8 +48095,9 @@ fn pascal_ecc_replies_have_no_count_that_nobody_read() {
         assert_eq!(word(&totals, 9 * 40), 1);
         assert_eq!((quad(&totals, 0x170), quad(&totals, 0x180)), (5, 1));
 
-        // For the other units of a GV100 see `gv100_ecc_detailed_counts_exist_where_stock_has_them`.
-        for unit in (0..36).filter(|&unit| pascal || unit == DRAM) {
+        // For the other units of a GV100 see `gv100_ecc_detailed_counts_exist_where_stock_has_them`;
+        // GP100's units 0/5/6 and 8/9 place rules are covered by `gp100_ecc_detailed_counts_use_gp100_place_rules`.
+        for unit in (0..36).filter(|&unit| (pascal && !gp100) || unit == DRAM) {
             let mut place = [0u8; 56];
             place[..4].copy_from_slice(&unit.to_le_bytes());
             let st = ask(subdevice, CMD_ECC_GET_DETAILED_ERROR_COUNTS, &mut place);

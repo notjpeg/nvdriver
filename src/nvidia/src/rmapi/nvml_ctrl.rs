@@ -2185,6 +2185,11 @@ pub struct C0e1EccGeometry {
     pub ecc_disabled_known: bool,
     /// Live GP100 LTC per-slice sample is complete and readable.
     pub ltc_valid: bool,
+    /// GP100 `0xc0e10108` mask from the activation decode: bit 0 `FB+0x1330` (`0x9a050c`
+    /// bit 4 on a physical GPU), bit 1 `FB+0x1332` (hardwired 1 on GP100). `None` on other
+    /// chips or when the GP100 activation read failed/was not performed; the control then
+    /// fails closed rather than using the bit 0 of `0x9a050c` path.
+    pub gp100_enabled_mask: Option<u32>,
 }
 
 #[inline]
@@ -2477,19 +2482,24 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
 
 /// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
 /// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332` on GP100).
-/// Stock sets bit 1 statically from GP100 property init; nvdriver sets it only when GP100 LTC is
-/// enabled and a live LTC sample is valid, so an unavailable counter cannot be advertised (SD-148).
+/// On GP100 the stock mask is independent of FECS and of the live LTC poll: `gp100_enabled_mask`
+/// carries bit 0 from `0x9a050c` bit 4 (physical only) and bit 1 from the hardwired `FB+0x1332`.
+/// If that mask is unknown (failed activation read or `disable_ecc=1`), fail closed with
+/// `NV_ERR_NOT_SUPPORTED` instead of advertising live LTC counters (SD-148). On other chips bit 1
+/// stays clear, matching the GP102/GP104+ `OBJFB+0x1332` init.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let mask = u32::from(geo.dram_ecc_enabled)
-        | if geo.is_gp100 && geo.ltc_ecc_enabled && geo.ltc_valid {
-            2
-        } else {
-            0
+    let mask = if geo.is_gp100 {
+        let Some(mask) = geo.gp100_enabled_mask else {
+            return status::NOT_SUPPORTED;
         };
+        mask & 0x3
+    } else {
+        u32::from(geo.dram_ecc_enabled)
+    };
     put(params, 0, mask);
     status::OK
 }
@@ -21097,6 +21107,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: false,
             ltc_valid: false,
+            gp100_enabled_mask: None,
         };
         let mut v41 = [[0u32; 8]; 16];
         v41[0][4] = 10; // logical 0, subp 0 SBE
@@ -21150,6 +21161,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: true,
             ltc_valid: false,
+            gp100_enabled_mask: None,
         };
         let counts = [[1u64; 2]; 16];
         let zero = [[0u64; 2]; 16];
@@ -21211,6 +21223,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: false,
             ltc_valid: false,
+            gp100_enabled_mask: None,
         };
         let zero = [[0u64; 2]; 16];
         let mut sbe = [[0u64; 2]; 16];
@@ -21640,6 +21653,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: false,
             ltc_valid,
+            gp100_enabled_mask: Some(3),
         }
     }
 
@@ -21851,20 +21865,43 @@ mod tests {
     }
 
     #[test]
-    fn c0e1_enabled_mask_sets_bit1_only_for_live_gp100_ltc() {
+    fn c0e1_enabled_mask_uses_gp100_fb_flags_and_fails_closed() {
         let mut geo = gp100_ecc_geometry(16, true);
-        for (dram, ltc_enabled, is_gp100, ltc_valid, want) in [
-            (true, true, true, true, 3),
-            (true, true, true, false, 1),
-            (true, false, true, true, 1),
-            (false, true, true, true, 2),
-            (true, true, false, true, 1),
-            (false, false, false, false, 0),
+        // GP100: bit 0 `FB+0x1330` (0x9a050c bit 4 physical), bit 1 hardwired `FB+0x1332`,
+        // independent of `ecc_enabled` and the live LTC sample.
+        for (mask, dram, ltc_enabled, ltc_valid) in [
+            (Some(3), true, true, true),
+            (Some(3), true, true, false),
+            (Some(2), false, true, false),
+            (Some(2), false, false, false),
+            (Some(0), false, false, false),
         ] {
+            geo.is_gp100 = true;
+            geo.gp100_enabled_mask = mask;
             geo.dram_ecc_enabled = dram;
             geo.ltc_ecc_enabled = ltc_enabled;
-            geo.is_gp100 = is_gp100;
             geo.ltc_valid = ltc_valid;
+            let mut out = [0xa5u8; 4];
+            assert_eq!(fb_c0e1_get_ecc_enabled_mask(geo, &mut out), status::OK);
+            assert_eq!(get(&out, 0), mask.unwrap());
+        }
+        // Unknown GP100 mask fails closed instead of using the 0x9a050c bit 0 path.
+        geo.is_gp100 = true;
+        geo.gp100_enabled_mask = None;
+        geo.dram_ecc_enabled = true;
+        let mut out = [0xa5u8; 4];
+        assert_eq!(
+            fb_c0e1_get_ecc_enabled_mask(geo, &mut out),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(out, [0xa5u8; 4]);
+        // Non-GP100: bit 0 is `dram_ecc_enabled`, bit 1 stays clear.
+        for (dram, want) in [(true, 1), (false, 0)] {
+            geo.is_gp100 = false;
+            geo.gp100_enabled_mask = None;
+            geo.dram_ecc_enabled = dram;
+            geo.ltc_ecc_enabled = true;
+            geo.ltc_valid = true;
             let mut out = [0xa5u8; 4];
             assert_eq!(fb_c0e1_get_ecc_enabled_mask(geo, &mut out), status::OK);
             assert_eq!(get(&out, 0), want);
