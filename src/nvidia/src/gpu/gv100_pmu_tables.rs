@@ -2168,13 +2168,18 @@ fn i2c_pmu_port(ccb: &RomRows<'_>, slot: u8) -> Option<(u8, u32)> {
     let row = ccb.at(usize::from(slot))?;
     let bus = DcbI2cEntry::decode_v41(le::idx::u32(row, 0));
     let port = bus.pmgr_i2c_port()?;
-    let config = match bus.bus_speed_khz(true, true) {
+    Some((port, i2c_transaction_config(bus.bus_speed_khz(true, true))))
+}
+
+/// The PMGR I2C transaction config for a CCB 4.1 bus speed in kHz. Shared by GV100
+/// and GP100 (`gp100_pmu_tables::Ccb::port_config`).
+pub(super) fn i2c_transaction_config(speed_khz: u16) -> u32 {
+    match speed_khz {
         0..=199 => 0x628,
         200..=299 => 0x828,
         300..=399 => 0xa28,
         _ => 0xc28,
-    };
-    Some((port, config))
+    }
 }
 
 fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
