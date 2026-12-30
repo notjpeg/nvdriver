@@ -581,6 +581,10 @@ fn copy_out_byte_matches_the_recorded_stock_span() {
     assert_eq!(pwr_device_slots(0x8000_0000), 32);
     assert_eq!(pwr_device_slots(0), 0);
     assert_eq!(copy_out_byte(0x83ff, 7, 4), 16);
+    // Mask and count bytes above the low byte come from the full values.
+    assert_eq!(copy_out_byte(0x8000_0001, 0x0102, 11), 0x80);
+    assert_eq!(copy_out_byte(0, 0x0102, 0xc14), 0x02);
+    assert_eq!(copy_out_byte(0, 0x0102, 0xc15), 0x01);
 }
 
 // ------------------------------------------------------------------ VBIOS view
@@ -1251,7 +1255,13 @@ fn version_and_shape_refusals_per_group() {
     bad.rom[EXT] = 0x41;
     assert_none(&bad, 4);
     assert_none(&bad, 6);
-    for (at, value) in [(CCB, 0x40u8), (CCB + 1, 5), (CCB + 3, 5), (CCB + 4, 15)] {
+    for (at, value) in [
+        (CCB, 0x40u8),
+        (CCB + 1, 5),
+        (CCB + 3, 5),
+        (CCB + 4, 15),
+        (CCB + 4, 0x12), // selector past the 15 port entries, not masked to entry 2
+    ] {
         let mut bad = Image::new();
         bad.rom[at] = value;
         assert_none(&bad, 4);
@@ -1313,7 +1323,12 @@ fn version_and_shape_refusals_per_group() {
     }
 
     // Voltage-device 1.x shape used by pwr_equation.
-    for (at, value) in [(VOLT + 1, 5u8), (VOLT + 2, 23), (VOLT + 3, 0)] {
+    for (at, value) in [
+        (VOLT + 1, 5u8),
+        (VOLT + 2, 23),
+        (VOLT + 3, 0),
+        (VOLT + 4 + 15, 1), // reserved byte of the maximum voltage
+    ] {
         let mut bad = Image::new();
         bad.rom[at] = value;
         assert_none(&bad, 5);
@@ -1390,6 +1405,7 @@ fn version_and_shape_refusals_per_group() {
         (POLICY + 2, 41),
         (POLICY + 3, 33),
         (POLICY_REL + 2, 2u8),
+        (POLICY_REL + 1, 0u8), // relationship header shorter than its four dimension bytes
     ] {
         let mut bad = Image::new();
         bad.rom[at] = value;
@@ -1607,6 +1623,9 @@ fn vfe_refuses_invalid_variable_and_equation_references() {
         (equ(4) + 15, VFE_EQU_LEAD as u8), // COMPARE branch disabled
         (equ(4) + 16, 0xff),               // COMPARE branch unset
         (equ(0) + 23, 5),                  // output type past the GP100 range
+        (equ(0) + 2, 5),                   // successor names an omitted FXP entry
+        (equ(3) + 11, 5),                  // MINMAX branch names an omitted FXP entry
+        (equ(4) + 16, 5),                  // COMPARE branch names an omitted FXP entry
     ] {
         let mut bad = Image::new();
         bad.rom[at] = value;
@@ -1794,6 +1813,85 @@ fn pwr_policy_rejects_empty_subgroup_count_above_capacity() {
     let buf = full.emit_ok(8);
     let sub2 = 0xa0 + 32 * 0x1e0 + 0x10 + 32 * 0x30;
     assert_eq!(u16_at(&buf, sub2 + 4), 32);
+}
+
+#[test]
+fn pwr_equation_header_counts_the_slot_span_of_a_sparse_table() {
+    // Row 0 disabled: populated rows 1 and 2 span slots 0..3, so the header says 3.
+    let mut image = Image::new();
+    image.rom[EQUATION + 0x10] = 0;
+    let buf = image.emit_ok(5);
+    assert_eq!(u16_at(&buf, 4), 3);
+    assert_eq!(u32_at(&buf, 8), 0x6);
+}
+
+#[test]
+fn pwr_policy_refuses_populated_rows_past_the_sixteen_slots() {
+    // A 17-row table whose row 16 is empty emits; populating row 16 is refused.
+    let policy = 0x3000usize;
+    let mut image = Image::new();
+    w32(&mut image.rom, PERF + PWR_POLICY_TABLE, policy as u32);
+    image.rom[policy..policy + 4].copy_from_slice(&[0x30, 0x20, 42, 17]);
+    image.rom[policy + 0x0a] = 0xff;
+    let row = |i: usize| policy + 0x20 + 42 * i;
+    assert!(image.emit(8).is_some());
+    image.rom[row(16)] = 0x04;
+    image.rom[row(16) + 1] = 1;
+    assert_none(&image, 8);
+}
+
+#[test]
+fn pwr_policy_checks_channel_and_tgp_selector_against_the_emitted_sets() {
+    let row = |i: usize| POLICY + 0x20 + 42 * i;
+
+    // A policy channel must be in the PWR_DEVICE mask (0x7f here).
+    let mut bad = Image::new();
+    bad.rom[row(0) + 1] = 7;
+    assert_none(&bad, 8);
+
+    // tgpPolicyIdx names an emitted policy: not a missing row, not an empty row.
+    let mut bad = Image::new();
+    bad.rom[POLICY + 0x0a] = 3;
+    assert_none(&bad, 8);
+    let mut empty = Image::new();
+    empty.rom[row(2)] = 0x00;
+    empty.rom[POLICY + 0x0a] = 2;
+    assert_none(&empty, 8);
+
+    // An unset selector is accepted.
+    let mut unset = Image::new();
+    unset.rom[POLICY + 0x0a] = 0xff;
+    assert!(unset.emit(8).is_some());
+}
+
+#[test]
+fn pwr_device_refuses_channel_classes_other_than_empty_physical_and_summation() {
+    // Only class nibble 0 is an empty row; channel classes 0x03 and 0x11 are refused.
+    for ty in [0x03u8, 0x11] {
+        let mut bad = Image::new();
+        bad.rom[TOPOLOGY + 6 + 22 * 7] = ty;
+        assert_none(&bad, 7);
+        assert!(pwr_device_status_shape(&bad.vbios()).is_none());
+    }
+}
+
+#[test]
+fn pwr_device_poll_mask_keeps_channels_past_slot_eight() {
+    // Nine physical channels on INA3221 sensor 0 (device type 0x4e): slot 8 stays polled.
+    let topology = 0x3000usize;
+    let mut image = Image::new();
+    w32(&mut image.rom, PERF + 0x3c, topology as u32);
+    image.rom[topology..topology + 6].copy_from_slice(&[0x20, 6, 22, 9, 6, 0]);
+    for i in 0..9usize {
+        let r = topology + 6 + 22 * i;
+        image.rom[r] = 0x01;
+        image.rom[r + 1] = i as u8;
+        w16(&mut image.rom, r + 6, 0x1234);
+    }
+    let buf = image.emit_ok(7);
+    assert_eq!(u32_at(&buf, 8), 0x1ff);
+    assert_eq!(u32_at(&buf, 0x18), 0x1ff);
+    assert_eq!(u32_at(&buf, 0x1c), 0x1ff);
 }
 
 // ------------------------------------------------------------------ bounded writes on junk input
