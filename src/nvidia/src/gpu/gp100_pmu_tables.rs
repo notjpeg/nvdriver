@@ -418,7 +418,10 @@ impl Ccb<'_> {
         let entry = self.body.get(start..start + self.entry_len)?;
         let entry = DcbI2cEntry::decode_v41(le::get::u32(entry, 0)?);
         let port = entry.pmgr_i2c_port()?;
-        Some((port, i2c_transaction_config(entry.bus_speed_khz(true, true))))
+        Some((
+            port,
+            i2c_transaction_config(entry.bus_speed_khz(true, true)),
+        ))
     }
 }
 
