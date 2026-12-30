@@ -5710,8 +5710,9 @@ impl<A: RmAlloc> Table<A> {
         let mode = if flags & 1 == 0 {
             group.compute_preemption
         } else {
-            // CILP falls back to CTA (RMFailOnNoCILP=0): PR 332 saw FECS wedge in CILP save
-            // on GP102. Only `gp100_cilp` on a GP100 lets CILP through (`gpu::pascal_cilp`).
+            // CILP falls back to CTA (RMFailOnNoCILP=0; stock divergence SD-5145): PR 332 saw
+            // FECS wedge in CILP save on GP102. Only `gp100_cilp` on a GP100 lets CILP through
+            // (`gpu::pascal_cilp`).
             match crate::gpu::pascal_cilp::requested_compute_mode(
                 word(params, 12),
                 engine.gp100_cilp(gpu),
@@ -5804,12 +5805,19 @@ impl<A: RmAlloc> Table<A> {
             mode_unverified = false;
             true
         };
+        // Restore debt left on a member by an earlier call still counts, so the group flag
+        // is recomputed here rather than only ever set.
+        let restore_debt = restore_failed
+            || mode_unverified
+            || self
+                .members(client, group_handle)
+                .any(|ch| ch.compute_preemption_restore_pending);
         if let Some(group) = self.group_mut(client, group_handle) {
             if mode_applied {
                 group.compute_preemption = mode;
             }
             group.compute_preemption_unverified = mode_unverified;
-            group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
+            group.compute_preemption_restore_pending = restore_debt;
             if group.compute_preemption_restore_pending {
                 group.schedule_pending = SchedulePending::Stage;
             }
