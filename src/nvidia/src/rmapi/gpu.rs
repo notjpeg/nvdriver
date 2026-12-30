@@ -3243,6 +3243,10 @@ pub struct GpuFacts {
     /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
     /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
     pub vbios_chip_sku: [u8; 4],
+    /// Tesla P100 PCIe 16 GB (10de:15f8): the opt-in application clock plan state
+    /// (`gp100_plan` / `gp100_pwr_cap`). Default off: every readiness flag is false, the controls
+    /// keep the `NOT_SUPPORTED` refusals and `has_power_governor` stays false.
+    pub gp100_plan: crate::gpu::gp100_plan::State,
     /// Maxwell to GV100: the answer of `0x2080a084` (`nvml_ctrl::read_prom_boost_caps`). `None`
     /// elsewhere or when not read (stock divergence SD-137).
     pub vbios_boost_caps: Option<u32>,
@@ -3714,6 +3718,7 @@ impl GpuFacts {
             vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
+            gp100_plan: crate::gpu::gp100_plan::State::NEW,
             vbios_boost_caps: None,
             vbios_max_clocks: None,
             vbios_gm107_clocks: None,
@@ -4112,8 +4117,15 @@ impl GpuFacts {
     /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
     /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
     /// gets a governor is added here. GPUs with GSP-RM do not come here.
+    ///
+    /// Tesla P100 PCIe 16 GB (`10de:15f8`): only when `gp100_pwr_cap=1`, the opt-in application
+    /// clock plan (`gp100_plan`) is ready over a signed session with the parsed VBIOS tables and
+    /// the guarded move path, the last board-power poll outcome was a fresh reading (not a
+    /// sticky retry or a stopped poll), and neither the session nor a guard is distrusted. Until
+    /// then `0x2080e61e` stays `NOT_SUPPORTED` (stock divergence SD-155).
     pub fn has_power_governor(&self) -> bool {
-        self.is_gv100() && self.gv100_gr_static_info_loaded
+        (self.is_gv100() && self.gv100_gr_static_info_loaded)
+            || (is_gp100_recorded_board(self) && self.gp100_plan.power_governor_ready())
     }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
@@ -19964,7 +19976,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::perf_vpstates_info_gp100(params)
             }
             CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_gp100(params)
+                crate::gpu::gp100_plan::vpstates_control(&gpu.gp100_plan, params)
             }
             CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(params)
@@ -21986,10 +21998,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            // `nvidia-smi -ac`: nothing here applies such a clock (stock divergence SD-158).
-            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() || is_gp100_recorded_board(gpu) => {
-                status::NOT_SUPPORTED
+            // `nvidia-smi -ac` / `-rac` on the recorded Tesla P100 PCIe 16 GB: only when the
+            // opt-in plan, signed session, parsed VBIOS tables and guarded move path hold
+            // (`gp100_plan`); otherwise the SD-158 `NOT_SUPPORTED` refusal stays.
+            ctrl_ext2::CMD_PERF_E0_E0A6 if is_gp100_recorded_board(gpu) => {
+                crate::gpu::gp100_plan::set_app_clock(&mut gpu.gp100_plan, params)
             }
+            ctrl_ext2::CMD_PERF_E0_E086 if is_gp100_recorded_board(gpu) => {
+                crate::gpu::gp100_plan::set_app_clock_enable(&mut gpu.gp100_plan, params)
+            }
+            // `nvidia-smi -ac`: nothing here applies such a clock on GV100 (stock divergence SD-158).
+            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gv100() => status::NOT_SUPPORTED,
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())

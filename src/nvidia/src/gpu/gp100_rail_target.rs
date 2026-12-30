@@ -39,7 +39,7 @@ use super::{
     gp100_clock_plan::ClockPlan,
     gp100_operating_point::{Error as PointError, Point, Rails, RAILS},
     gp100_perf_tables::{Vfe, MAX_VARIABLES},
-    gp100_vfe::{rail_limits, FuseInput, Inputs, Limits, RailLimits, Refusal as VfeRefusal},
+    gp100_vfe::{self, FuseInput, Inputs, Limits, RailLimits, Refusal as VfeRefusal},
     gp100_voltage::{VoltageTables, DOMAIN_LOGIC, DOMAIN_SRAM},
     thermal_power::{die_temperature_celsius, DieSensor},
 };
@@ -169,16 +169,12 @@ impl Validated {
     }
 }
 
-/// Validate `target` at `temperature` with `fuses` against `voltage`, `vfe`, `rails` and `plan`.
-pub fn validate(
+fn checked_point(
     plan: &ClockPlan,
-    vfe: &Vfe<'_>,
     voltage: &VoltageTables,
     rails: &Rails,
-    temperature: Temperature,
-    fuses: FusePolicy,
     target: Target,
-) -> Result<Validated, Refusal> {
+) -> Result<Point, Refusal> {
     let clocks_khz = plan.point_khz(target.gpc2_khz);
     if clocks_khz.contains(&0) {
         return Err(Refusal::Clock);
@@ -207,39 +203,110 @@ pub fn validate(
         }
     }
 
-    let point = match Point::new(plan, target.gpc2_khz, rails, target.rails_uv) {
-        Ok(point) => point,
-        Err(PointError::Voltage(rail)) => {
-            return Err(Refusal::NotOnGrid {
-                rail,
-                uv: target.rails_uv[usize::from(rail)],
-            })
-        }
-        Err(_) => {
-            return Err(Refusal::NotOnGrid {
-                rail: 0,
-                uv: target.rails_uv[0],
-            })
-        }
-    };
+    match Point::new(plan, target.gpc2_khz, rails, target.rails_uv) {
+        Ok(point) => Ok(point),
+        Err(PointError::Voltage(rail)) => Err(Refusal::NotOnGrid {
+            rail,
+            uv: target.rails_uv[usize::from(rail)],
+        }),
+        Err(_) => Err(Refusal::NotOnGrid {
+            rail: 0,
+            uv: target.rails_uv[0],
+        }),
+    }
+}
 
-    let mut inputs = Inputs::new(temperature.celsius(), target.rails_uv[0]);
+fn fill_fuses(inputs: &mut Inputs, vfe: &Vfe<'_>, fuses: &FusePolicy) {
     match fuses {
-        FusePolicy::Defaults => inputs = inputs.with_vbios_defaults(vfe),
+        FusePolicy::Defaults => inputs.fill_vbios_defaults(vfe),
         FusePolicy::Raw(words) => {
             for (index, slot) in inputs.fuses.iter_mut().enumerate() {
                 *slot = words[index].map(FuseInput::Raw);
             }
         }
     }
-    let logic = rail_limits(vfe, voltage, &inputs);
-    let mut sram_inputs = inputs;
-    sram_inputs.volt_uv = target.rails_uv[1];
-    let sram = rail_limits(vfe, voltage, &sram_inputs);
+}
+
+fn check_rail_limits(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rail: usize,
+    inputs: &Inputs,
+    uv: u32,
+) -> Result<(), Refusal> {
+    let limits = gp100_vfe::rail_limit_for(vfe, voltage, rail, inputs);
+    check_limits(rail as u8, uv, &limits)
+}
+
+fn check_delta_limits(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    inputs: &Inputs,
+    rails_uv: [u32; RAILS],
+) -> Result<(), Refusal> {
+    let (delta_min_uv, delta_max_uv) = gp100_vfe::policy_delta_limits(vfe, voltage, inputs);
+    let delta_uv = i64::from(rails_uv[1]) - i64::from(rails_uv[0]);
+    let delta_min_uv = required_delta(Delta::Min, delta_min_uv)?;
+    let delta_max_uv = required_delta(Delta::Max, delta_max_uv)?;
+    if delta_uv < delta_min_uv {
+        return Err(Refusal::DeltaBelow {
+            delta_uv,
+            min_uv: delta_min_uv,
+        });
+    }
+    if delta_uv > delta_max_uv {
+        return Err(Refusal::DeltaAbove {
+            delta_uv,
+            max_uv: delta_max_uv,
+        });
+    }
+    Ok(())
+}
+
+/// Validate `target` at `temperature` with the VBIOS default fuse policy, without storing the
+/// evaluated limit table. Returns the validated grid point.
+pub fn validate_defaults(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    target: Target,
+) -> Result<Point, Refusal> {
+    let point = checked_point(plan, voltage, rails, target)?;
+    let mut logic_inputs = Inputs::new(temperature.celsius(), target.rails_uv[0]);
+    logic_inputs.fill_vbios_defaults(vfe);
+    let mut sram_inputs = Inputs::new(temperature.celsius(), target.rails_uv[1]);
+    sram_inputs.fill_vbios_defaults(vfe);
+    check_rail_limits(vfe, voltage, 0, &logic_inputs, target.rails_uv[0])?;
+    check_rail_limits(vfe, voltage, 1, &sram_inputs, target.rails_uv[1])?;
+    check_delta_limits(vfe, voltage, &logic_inputs, target.rails_uv)?;
+    Ok(point)
+}
+
+/// Validate `target` at `temperature` with `fuses` against `voltage`, `vfe`, `rails` and `plan`.
+pub fn validate(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    target: Target,
+) -> Result<Validated, Refusal> {
+    let point = checked_point(plan, voltage, rails, target)?;
+
+    let mut logic_inputs = Inputs::new(temperature.celsius(), target.rails_uv[0]);
+    fill_fuses(&mut logic_inputs, vfe, &fuses);
+    let mut sram_inputs = Inputs::new(temperature.celsius(), target.rails_uv[1]);
+    fill_fuses(&mut sram_inputs, vfe, &fuses);
+    let logic = gp100_vfe::rail_limit_for(vfe, voltage, 0, &logic_inputs);
+    let sram = gp100_vfe::rail_limit_for(vfe, voltage, 1, &sram_inputs);
+    let (delta_min_uv, delta_max_uv) = gp100_vfe::policy_delta_limits(vfe, voltage, &logic_inputs);
     let limits = Limits {
-        rails: [logic.rails[0], sram.rails[1]],
-        delta_min_uv: logic.delta_min_uv,
-        delta_max_uv: logic.delta_max_uv,
+        rails: [logic, sram],
+        delta_min_uv,
+        delta_max_uv,
     };
 
     for (rail, uv) in target.rails_uv.iter().enumerate() {

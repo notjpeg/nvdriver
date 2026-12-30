@@ -121,8 +121,8 @@ impl Inputs {
     }
 
     /// Select [`FuseInput::Default`] for every `VAR_SENSED_FUSE` variable in
-    /// the table.
-    pub fn with_vbios_defaults(mut self, vfe: &Vfe<'_>) -> Self {
+    /// the table, in place.
+    pub fn fill_vbios_defaults(&mut self, vfe: &Vfe<'_>) {
         for (index, slot) in self.fuses.iter_mut().enumerate() {
             if vfe
                 .variable(index as u8)
@@ -131,6 +131,12 @@ impl Inputs {
                 *slot = Some(FuseInput::Default);
             }
         }
+    }
+
+    /// Select [`FuseInput::Default`] for every `VAR_SENSED_FUSE` variable in
+    /// the table.
+    pub fn with_vbios_defaults(mut self, vfe: &Vfe<'_>) -> Self {
+        self.fill_vbios_defaults(vfe);
         self
     }
 }
@@ -155,33 +161,52 @@ pub struct Limits {
     pub delta_max_uv: Option<Result<i64, Refusal>>,
 }
 
+/// Evaluate the rail limits that one rail of `voltage` names.
+pub fn rail_limit_for(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rail: usize,
+    inputs: &Inputs,
+) -> RailLimits {
+    let limit = |index: u8| (index != NO_EQUATION).then(|| evaluate_uv(vfe, index, inputs));
+    let equations = voltage
+        .rails()
+        .get(rail)
+        .map_or([NO_EQUATION; 6], |rail| rail.vfe_equations);
+    RailLimits {
+        reliability_uv: limit(equations[0]),
+        alternate_reliability_uv: limit(equations[1]),
+        over_voltage_uv: limit(equations[2]),
+        boot_uv: limit(equations[3]),
+        vmin_uv: limit(equations[4]),
+        margin_uv: limit(equations[5]),
+    }
+}
+
+/// Evaluate the policy delta minimum and maximum equations.
+pub fn policy_delta_limits(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    inputs: &Inputs,
+) -> (Option<Result<i64, Refusal>>, Option<Result<i64, Refusal>>) {
+    let limit = |index: u8| (index != NO_EQUATION).then(|| evaluate_uv(vfe, index, inputs));
+    let policy = voltage.policy;
+    (
+        limit(policy.delta_min_equation),
+        limit(policy.delta_max_equation),
+    )
+}
+
 /// Evaluate every rail limit and policy delta that the voltage tables name.
 pub fn rail_limits(vfe: &Vfe<'_>, voltage: &VoltageTables, inputs: &Inputs) -> Limits {
-    let limit = |index: u8| (index != NO_EQUATION).then(|| evaluate_uv(vfe, index, inputs));
-    let mut rails = [RailLimits {
-        reliability_uv: None,
-        alternate_reliability_uv: None,
-        over_voltage_uv: None,
-        boot_uv: None,
-        vmin_uv: None,
-        margin_uv: None,
-    }; 2];
-    for (index, rail) in voltage.rails().iter().enumerate() {
-        let equations = rail.vfe_equations;
-        rails[index] = RailLimits {
-            reliability_uv: limit(equations[0]),
-            alternate_reliability_uv: limit(equations[1]),
-            over_voltage_uv: limit(equations[2]),
-            boot_uv: limit(equations[3]),
-            vmin_uv: limit(equations[4]),
-            margin_uv: limit(equations[5]),
-        };
-    }
-    let policy = voltage.policy;
+    let (delta_min_uv, delta_max_uv) = policy_delta_limits(vfe, voltage, inputs);
     Limits {
-        rails,
-        delta_min_uv: limit(policy.delta_min_equation),
-        delta_max_uv: limit(policy.delta_max_equation),
+        rails: [
+            rail_limit_for(vfe, voltage, 0, inputs),
+            rail_limit_for(vfe, voltage, 1, inputs),
+        ],
+        delta_min_uv,
+        delta_max_uv,
     }
 }
 

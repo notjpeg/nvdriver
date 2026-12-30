@@ -3858,6 +3858,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // (`gp100_pmu_survey`); off, no request is sent.
                 #[cfg(not(nv_rs_edu_guest))]
                 start_gp100_pmu_survey(lease, pci, &mut signed);
+                // Opt-in P100 application clock plan and host power cap (`gp100_plan` /
+                // `gp100_pwr_cap`); off or not ready, nothing is moved and the controls stay
+                // NOT_SUPPORTED. Starts after the signed session and its read-only probes.
+                let initial_pmu_fresh = matches!(gp100_pmu_init, Some(Some(_)));
+                #[cfg(not(nv_rs_edu_guest))]
+                let gp100_plan_started =
+                    start_gp100_plan(lease, pci, pci_device, &mut signed, initial_pmu_fresh);
+                #[cfg(nv_rs_edu_guest)]
+                let gp100_plan_started = false;
+                let mut gp100_plan_next_ns = crate::clock::LinuxClock.monotonic_ns()
+                    .saturating_add(GP100_PMU_POWER_INTERVAL_NS);
                 let init_power_mw = match gp100_pmu_init {
                     Some(mw) => mw,
                     None => match legacy_ina3221 {
@@ -3989,16 +4000,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 let _ = legacy_gr_reset_step(lease, pci, &mut signed);
                             }
                             2 => {
-                                let telemetry_power = if gp100_pmu_power.is_some() {
+                                let telemetry_power = if gp100_pmu_power.is_some() || gp100_plan_started {
                                     // P100 board power through the retained PMU I2C session
                                     // once per second; `check_in_use` below runs after this
                                     // tick, so no poll overlaps the signed voltage check.
                                     let now_ns = crate::clock::LinuxClock.monotonic_ns();
-                                    gp100_pmu_power_tick(
+                                    gp100_runtime_tick(
                                         lease,
                                         pci,
                                         &mut signed,
                                         &mut gp100_pmu_power,
+                                        gp100_plan_started,
+                                        &mut gp100_plan_next_ns,
                                         now_ns,
                                     )
                                 } else if let Some(session) = pmu_i2c.as_mut() {
@@ -4306,6 +4319,74 @@ fn start_gp100_pmu_survey(
     }
 }
 
+/// Starts the opt-in P100 clock plan when `gp100_plan` is on, the board is the recorded Tesla
+/// P100 PCIe 16 GB (`10de:15f8`), a signed session runs, the card's VBIOS tables parse and the
+/// guarded move path is ready (`TableSetup::None` direct RPC path). Always publishes the runtime
+/// status to `GpuFacts` (off or refused: `ready` false, so the controls and `has_power_governor`
+/// stay refused). A refusal is recorded as note `4c470029` and does not fail the open; no write
+/// is sent and no register or PMU state changes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_gp100_plan(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    pci_device: u16,
+    signed: &mut Option<SignedSlot>,
+    reading_fresh: bool,
+) -> bool {
+    let enabled = crate::gp100_signed_gr::plan_enabled();
+    let pwr_cap = crate::gp100_signed_gr::power_cap_enabled();
+    let refused = |code: u32| {
+        // SAFETY: the lease keeps `pci` live for the call; the value is a number.
+        unsafe { nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_START, code) };
+        let what = c"gp100_plan: not ready, see bringup note 4c470029";
+        // SAFETY: `pci` is live and `what` is NUL-terminated.
+        unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), -95) };
+        // SAFETY: the lease keeps `pci` live; the status is plain values.
+        unsafe {
+            crate::rmapi_node::update_gp100_plan_status(
+                pci,
+                crate::gp100_signed_gr::inactive_plan_status(enabled, pwr_cap),
+            )
+        };
+        false
+    };
+    if !enabled || pci_device != 0x15f8 {
+        // Parameter off or another board: no plan and no request; only the off status is
+        // published.
+        // SAFETY: the lease keeps `pci` live; the status is plain values.
+        unsafe {
+            crate::rmapi_node::update_gp100_plan_status(
+                pci,
+                crate::gp100_signed_gr::inactive_plan_status(false, pwr_cap),
+            )
+        };
+        return false;
+    }
+    let Some(gr) = signed.as_mut().and_then(|slot| slot.get().running_mut()) else {
+        return refused(crate::gp100_plan::PLAN_REFUSAL_NO_SESSION);
+    };
+    // SAFETY: process context and the caller holds no register guard.
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return refused(0x0503);
+    };
+    // SAFETY: the RM API lock and the register lock are held; the PROM window is read-only.
+    let Some(rom) = (unsafe { crate::gp100_plan::copy_prom(pci) }) else {
+        return refused(crate::gp100_plan::PlanRefusal::Prom.code());
+    };
+    let temperature = crate::gp100_plan::read_temperature(&mut guard);
+    match gr.enable_plan(rom, &mut guard, temperature, reading_fresh) {
+        Ok(status) => {
+            // SAFETY: the lease keeps `pci` live for the call.
+            unsafe { nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_START, 0) };
+            // SAFETY: the lease keeps `pci` live; the status is plain values.
+            unsafe { crate::rmapi_node::update_gp100_plan_status(pci, status) };
+            true
+        }
+        Err(code) => refused(code),
+    }
+}
+
 /// Enables P100 board power on a running signed session when `gp100_pmu_i2c` is on and the
 /// card's VBIOS names the recorded layout, and takes the first read-only sample. `None` leaves
 /// the existing board power path untouched: the option was off, no signed session runs, the
@@ -4363,48 +4444,108 @@ fn start_gp100_pmu_board_power(
     ))
 }
 
-/// One parked tick of P100 board power: polls once per second under the non-blocking RM API
-/// guard the PRAMIN window moves need, never under the node lock, and returns the value to
-/// publish. `None` means this tick skips the update (session inactive or the RM API busy).
+/// One parked tick of P100 board power and the opt-in clock plan: polls board power once per
+/// second under the non-blocking RM API guard and the register lock the PRAMIN window moves
+/// need, feeds the plan (governor only on its poll tick, with `Some(mw)` for a fresh reading and
+/// `None` for a retry or a stopped poll; `None` on a tick without a board-power poll) and runs at
+/// most one checked move. While board-power polling is active, a plan tick rides its poll tick so
+/// the governor sees each reading (the two timers cannot stay offset). The caller holds no node
+/// lock while parked; the plan status is published after the register lock is dropped, still
+/// under the RM API guard. `None` means this tick skips the update (session inactive, no board
+/// power poll or the RM API busy).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn gp100_pmu_power_tick(
+fn gp100_runtime_tick(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     signed: &mut Option<SignedSlot>,
     power_slot: &mut Option<Gp100PmuPower>,
+    plan_started: bool,
+    plan_next_ns: &mut u64,
     now_ns: u64,
 ) -> Option<Option<u32>> {
-    let poll = {
-        let power = power_slot.as_mut()?;
-        if !power.active || now_ns < power.next_poll_ns {
-            return None;
-        }
-        power.next_poll_ns = now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS);
-        poll_parked_pmu_power_with(
-            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
-            || unsafe { ApiGuard::try_acquire() },
-            || {
-                // SAFETY: process context and the caller holds no register guard.
-                let mut guard = unsafe { lease.lock_register_io() }.ok()?;
-                let gr = signed.as_mut().and_then(|slot| slot.get().running_mut())?;
-                Some(gr.poll_board_power(&mut guard))
-            },
-        )??
-    };
-    if let nv_rs_core::gpu::pmu_i2c::P100Poll::Stopped(reason) = poll {
-        // SAFETY: the lease keeps `pci` live for the call.
-        unsafe { nv_rs_bringup_note(pci, NOTE_GP100_PMU_POWER, 0x200 | u32::from(reason)) };
+    let power_active = power_slot.as_ref().is_some_and(|power| power.active);
+    let power_due = power_active
+        && power_slot
+            .as_ref()
+            .is_some_and(|power| now_ns >= power.next_poll_ns);
+    let plan_due = plan_started && (now_ns >= *plan_next_ns || power_due);
+    if !power_due && !plan_due {
+        return None;
     }
-    let (publish, active) = {
-        let power = power_slot.as_mut()?;
-        let (publish, active) = gp100_pmu_power_telemetry(poll, &mut power.last_mw);
-        (publish, active)
-    };
-    if !active {
+    // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
+    let _api = unsafe { ApiGuard::try_acquire() }?;
+    if power_due {
         if let Some(power) = power_slot.as_mut() {
-            power.active = false;
+            power.next_poll_ns = now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS);
         }
+    }
+    if plan_due {
+        *plan_next_ns = now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS);
+    }
+    let view = if plan_due {
+        // SAFETY: `_api` holds the RM API lock, which is the lock order before the node lock.
+        unsafe { crate::rmapi_node::gp100_plan_view(pci) }.map_or_else(
+            crate::gp100_plan::PlanView::default,
+            |view| crate::gp100_plan::PlanView {
+                app_clock: view.app_clock,
+                cap_mw: view.cap_mw,
+            },
+        )
+    } else {
+        crate::gp100_plan::PlanView::default()
+    };
+    let mut publish = None;
+    let plan_status = {
+        // SAFETY: process context and the caller holds no register guard.
+        let mut guard = (unsafe { lease.lock_register_io() }).ok()?;
+        let gr = signed.as_mut().and_then(|slot| slot.get().running_mut())?;
+        let mut poll_tick = None;
+        if power_due {
+            let poll = gr.poll_board_power(&mut guard);
+            if let nv_rs_core::gpu::pmu_i2c::P100Poll::Stopped(reason) = poll {
+                // SAFETY: the lease keeps `pci` live for the call.
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GP100_PMU_POWER, 0x200 | u32::from(reason))
+                };
+            }
+            let fresh = match poll {
+                nv_rs_core::gpu::pmu_i2c::P100Poll::Reading(mw) => Some(mw),
+                _ => None,
+            };
+            let (value, active) = {
+                let power = power_slot.as_mut()?;
+                let (value, active) = gp100_pmu_power_telemetry(poll, &mut power.last_mw);
+                (value, active)
+            };
+            if !active {
+                if let Some(power) = power_slot.as_mut() {
+                    power.active = false;
+                }
+            }
+            publish = value;
+            poll_tick = Some(fresh);
+        } else if plan_due && !power_active {
+            // No board-power poll is running: the governor gets no live reading this second.
+            poll_tick = Some(None);
+        }
+        if plan_started && plan_due {
+            let temperature = crate::gp100_plan::read_temperature(&mut guard);
+            Some(gr.plan_tick(
+                &mut guard,
+                pci,
+                view,
+                poll_tick,
+                now_ns,
+                temperature,
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(status) = plan_status {
+        // SAFETY: `_api` holds the RM API lock; the node lock comes after it.
+        unsafe { crate::rmapi_node::update_gp100_plan_status(pci, status) };
     }
     publish
 }
@@ -7017,6 +7158,36 @@ mod pm_verify_tests {
         unsafe { gpu::nv_rs_gpu_mark_removed(gpu.raw) };
         assert_eq!(retire(), (Err(-19), [true; 3], 4));
         assert_eq!(super::retire_signed_gr(&lease, None), Ok(()));
+    }
+
+    /// Retiring a held plan restores it before the retained transport is shut down: a plan that
+    /// never moved is `NotNeeded`, and a moved plan whose session cannot restore is reported as
+    /// not restored without a stop refusal while the PMU does not run.
+    #[test]
+    fn retiring_a_plan_restores_before_the_transport_shutdown() {
+        use crate::gp100_signed_gr::tests::{log_lines, take_stop, Files};
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
+        let lease = gpu.lease();
+        for (moved, outcome, restored) in [(false, 2u32, false), (true, 4, true)] {
+            let _ = crate::rmapi_engine::take_test_notes();
+            log_lines();
+            let result = Files::good().with_running(|mut gr| {
+                gr.test_attach_plan(
+                    crate::gp100_plan::tests::plan_for_retire(moved),
+                    crate::devinit_bringup::HeapBuf::alloc(4).unwrap(),
+                );
+                super::retire_signed_gr(&lease, Some(gr))
+            });
+            let log = log_lines();
+            assert_eq!(result, Ok(()), "{moved}");
+            assert_eq!(
+                crate::rmapi_engine::take_test_notes(),
+                [(crate::gp100_plan::NOTE_GP100_PLAN_MOVE, (2u32 << 24) | outcome)]
+            );
+            assert_eq!(log.contains("NOT RESTORED"), restored);
+            assert!(!log.contains("PMU was NOT STOPPED"), "{log}");
+            assert_eq!(take_stop(gpu.pci), 0);
+        }
     }
 
     /// A GP100 whose PMU firmware must not run again is refused before its first register write,

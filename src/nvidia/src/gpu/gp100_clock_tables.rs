@@ -71,7 +71,29 @@ pub struct ClockDomains {
 }
 
 impl ClockDomains {
+    const fn empty() -> Self {
+        Self {
+            domains: [ClockDomain {
+                index: 0,
+                usage: 0,
+                programs: None,
+                master: None,
+                fixed_mhz: None,
+                ordering: 0,
+            }; DOMAIN_COUNT],
+            hal: 0,
+            sampling_period_ms: 0,
+        }
+    }
+
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom)?;
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>) -> Result<()> {
         let table = Table::ClockDomains;
         let data = rom.clock_table(table, 0x08)?;
         let (header, body, _) = table_v10(table, data, 7, &[DOMAIN_BYTES as u8], 32)?;
@@ -82,19 +104,11 @@ impl ClockDomains {
             body.get(usize::from(index) * DOMAIN_BYTES)
                 .map(|b| b & 0x1f)
         };
-        let mut domains = [ClockDomain {
-            index: 0,
-            usage: 0,
-            programs: None,
-            master: None,
-            fixed_mhz: None,
-            ordering: 0,
-        }; DOMAIN_COUNT];
         for (index, (record, out)) in body
             .as_chunks::<DOMAIN_BYTES>()
             .0
             .iter()
-            .zip(&mut domains)
+            .zip(&mut self.domains)
             .enumerate()
         {
             let bad = Error::Record(table, index as u8);
@@ -141,11 +155,9 @@ impl ClockDomains {
                 _ => return Err(bad),
             }
         }
-        Ok(Self {
-            domains,
-            hal: header[4],
-            sampling_period_ms: u16_at(header, 5),
-        })
+        self.hal = header[4];
+        self.sampling_period_ms = u16_at(header, 5);
+        Ok(())
     }
 
     pub fn domains(&self) -> &[ClockDomain; DOMAIN_COUNT] {
@@ -209,9 +221,44 @@ pub struct ClockPrograms {
     count: u8,
 }
 
+const EMPTY_PROGRAM: ClockProgram = ClockProgram {
+    index: 0,
+    kind: 0,
+    source: 0,
+    ovoc: false,
+    max_mhz: 0,
+    param0: 0,
+    param1: 0,
+    reserved: [0; 8],
+    slaves: [SlaveEntry {
+        domain: 0,
+        param: 0,
+    }; 4],
+    vf: [VfEntry {
+        vfe_equation: 0,
+        gain_equation: 0,
+    }; 2],
+};
+
 impl ClockPrograms {
+    const fn empty() -> Self {
+        Self {
+            programs: [EMPTY_PROGRAM; MAX_PROGRAMS],
+            count: 0,
+        }
+    }
+
     /// Parse the programs and check them against the domains that own them.
     pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom, domains)?;
+        Ok(out)
+    }
+
+    /// Parse into zeroed storage: writes the `count` parsed entries and sets `count`; the
+    /// remaining entries are left zero (`programs()` only exposes the parsed ones).
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<()> {
         let table = Table::ClockPrograms;
         let data = rom.clock_table(table, 0x0c)?;
         let &[0x10, 8, 13, count, 3, 4, 2, 2, ..] = data else {
@@ -222,32 +269,7 @@ impl ClockPrograms {
         }
         let body =
             super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?;
-        let empty = ClockProgram {
-            index: 0,
-            kind: 0,
-            source: 0,
-            ovoc: false,
-            max_mhz: 0,
-            param0: 0,
-            param1: 0,
-            reserved: [0; 8],
-            slaves: [SlaveEntry {
-                domain: 0,
-                param: 0,
-            }; 4],
-            vf: [VfEntry {
-                vfe_equation: 0,
-                gain_equation: 0,
-            }; 2],
-        };
-        let mut programs = [empty; MAX_PROGRAMS];
-        for (index, (record, out)) in body
-            .as_chunks::<PROGRAM_BYTES>()
-            .0
-            .iter()
-            .zip(&mut programs)
-            .enumerate()
-        {
+        for (index, record) in body.as_chunks::<PROGRAM_BYTES>().0.iter().enumerate() {
             let index = index as u8;
             let bad = Error::Record(table, index);
             let slave = |n: usize| SlaveEntry {
@@ -258,7 +280,7 @@ impl ClockPrograms {
                 vfe_equation: record[25 + 2 * n],
                 gain_equation: record[26 + 2 * n],
             };
-            *out = ClockProgram {
+            let program = ClockProgram {
                 index,
                 kind: record[0] & 0x0f,
                 source: (record[0] >> 4) & 7,
@@ -270,6 +292,7 @@ impl ClockPrograms {
                 slaves: [slave(0), slave(1), slave(2), slave(3)],
                 vf: [vf(0), vf(1)],
             };
+            self.programs[usize::from(index)] = program;
             let Some(owner) = domains.owner(index) else {
                 // Programs no domain owns are blank.
                 if !crate::le::idx::eq(record, &BLANK_PROGRAM) {
@@ -277,7 +300,6 @@ impl ClockPrograms {
                 }
                 continue;
             };
-            let program = *out;
             let is_slave_domain = owner.usage == SLAVE;
             if (program.kind == PROGRAM_SLAVE) != is_slave_domain
                 || program.kind > PROGRAM_SLAVE
@@ -328,7 +350,8 @@ impl ClockPrograms {
                 }
             }
         }
-        Ok(Self { programs, count })
+        self.count = count;
+        Ok(())
     }
 
     pub fn programs(&self) -> &[ClockProgram] {
@@ -385,6 +408,14 @@ pub struct FllTable {
 }
 
 impl FllTable {
+    const fn empty() -> Self {
+        Self {
+            flls: [None; MAX_FLLS],
+            count: 0,
+            max_min_freq_mhz: 0,
+        }
+    }
+
     pub fn from_rom(
         rom: &Gp100Rom<'_>,
         domains: &ClockDomains,
@@ -392,10 +423,23 @@ impl FllTable {
         vins: &VinTable,
         controllers: &FreqControllers,
     ) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom, domains, programs, vins, controllers)?;
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub fn parse_into(
+        &mut self,
+        rom: &Gp100Rom<'_>,
+        domains: &ClockDomains,
+        programs: &ClockPrograms,
+        vins: &VinTable,
+        controllers: &FreqControllers,
+    ) -> Result<()> {
         let table = Table::Fll;
         let data = rom.clock_table(table, 0x10)?;
         let (header, body, stride) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
-        let mut flls = [None; MAX_FLLS];
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let index = index as u8;
@@ -453,17 +497,15 @@ impl FllTable {
             {
                 return Err(reference);
             }
-            flls[usize::from(index)] = Some(fll);
+            self.flls[usize::from(index)] = Some(fll);
         }
-        let count = flls.iter().flatten().count() as u8;
+        let count = self.flls.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            flls,
-            count,
-            max_min_freq_mhz: u16_at(header, 4),
-        })
+        self.count = count;
+        self.max_min_freq_mhz = u16_at(header, 4);
+        Ok(())
     }
 
     pub fn flls(&self) -> impl Iterator<Item = &Fll> {
@@ -502,7 +544,23 @@ pub struct VinTable {
 }
 
 impl VinTable {
+    const fn empty() -> Self {
+        Self {
+            vins: [None; MAX_VINS],
+            count: 0,
+            flags0: 0,
+            vin_cal: 0,
+        }
+    }
+
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom)?;
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>) -> Result<()> {
         let table = Table::Vin;
         let data = rom.clock_table(table, 0x14)?;
         let (header, body, stride) = table_v10(table, data, 9, &[3], MAX_VINS as u8)?;
@@ -510,7 +568,6 @@ impl VinTable {
         if header[4] >> 4 != 0 {
             return Err(Error::Header(table));
         }
-        let mut vins = [None; MAX_VINS];
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -525,22 +582,20 @@ impl VinTable {
                 return Err(bad);
             }
             ids |= id;
-            vins[index] = Some(Vin {
+            self.vins[index] = Some(Vin {
                 index: index as u8,
                 volt_domain: record[1],
                 device_id: record[2],
             });
         }
-        let count = vins.iter().flatten().count() as u8;
+        let count = self.vins.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            vins,
-            count,
-            flags0: header[4],
-            vin_cal: u32_at(header, 5),
-        })
+        self.count = count;
+        self.flags0 = header[4];
+        self.vin_cal = u32_at(header, 5);
+        Ok(())
     }
 
     pub fn is_active(&self, index: u8) -> bool {
@@ -591,11 +646,26 @@ pub struct FreqControllers {
 }
 
 impl FreqControllers {
+    const fn empty() -> Self {
+        Self {
+            controllers: [None; MAX_CONTROLLERS],
+            count: 0,
+            stride: 0,
+            sampling_period_ms: 0,
+        }
+    }
+
     pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+        let mut out = Self::empty();
+        out.parse_into(rom, domains)?;
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<()> {
         let table = Table::FreqControllers;
         let data = rom.clock_table(table, 0x18)?;
         let (header, body, stride) = table_v10(table, data, 6, &[34, 42], MAX_CONTROLLERS as u8)?;
-        let mut controllers = [None; MAX_CONTROLLERS];
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -618,7 +688,7 @@ impl FreqControllers {
             if stride == 42 {
                 crate::le::idx::copy(&mut extra, &record[34..42]);
             }
-            controllers[index] = Some(FreqController {
+            self.controllers[index] = Some(FreqController {
                 index: index as u8,
                 domain: record[1],
                 id,
@@ -629,16 +699,14 @@ impl FreqControllers {
                 extra,
             });
         }
-        let count = controllers.iter().flatten().count() as u8;
+        let count = self.controllers.iter().flatten().count() as u8;
         if count == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            controllers,
-            count,
-            stride: stride as u8,
-            sampling_period_ms: u16_at(header, 4),
-        })
+        self.count = count;
+        self.stride = stride as u8;
+        self.sampling_period_ms = u16_at(header, 4);
+        Ok(())
     }
 
     pub fn get(&self, index: u8) -> Option<&FreqController> {
@@ -664,19 +732,39 @@ pub struct ClockTables {
 }
 
 impl ClockTables {
+    const fn empty() -> Self {
+        Self {
+            domains: ClockDomains::empty(),
+            programs: ClockPrograms::empty(),
+            flls: FllTable::empty(),
+            vins: VinTable::empty(),
+            controllers: FreqControllers::empty(),
+        }
+    }
+
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
-        let domains = ClockDomains::from_rom(rom)?;
-        let programs = ClockPrograms::from_rom(rom, &domains)?;
-        let vins = VinTable::from_rom(rom)?;
-        let controllers = FreqControllers::from_rom(rom, &domains)?;
-        let flls = FllTable::from_rom(rom, &domains, &programs, &vins, &controllers)?;
-        Ok(Self {
+        let mut out = Self::empty();
+        out.parse_into(rom)?;
+        Ok(out)
+    }
+
+    /// Parse all five clock tables into zeroed storage, keeping each table's checks. The
+    /// caller may heap-allocate `self` so none of the tables is held on the kernel stack.
+    #[inline(never)]
+    pub fn parse_into(&mut self, rom: &Gp100Rom<'_>) -> Result<()> {
+        let Self {
             domains,
             programs,
             flls,
             vins,
             controllers,
-        })
+        } = self;
+        domains.parse_into(rom)?;
+        programs.parse_into(rom, domains)?;
+        vins.parse_into(rom)?;
+        controllers.parse_into(rom, domains)?;
+        flls.parse_into(rom, domains, programs, vins, controllers)?;
+        Ok(())
     }
 
     pub fn vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {

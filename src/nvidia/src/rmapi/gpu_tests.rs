@@ -20042,6 +20042,149 @@ fn p100_clock_steps_match_stock() {
     assert_eq!(p100.control(0x2080_e0a6, &mut std::vec![0u8; 34720]), 0x56);
 }
 
+/// The opt-in Tesla P100 clock plan: the application clock controls (`0x2080e0a6` set,
+/// `0x2080e086` enable, `0x2080a0a6` echo) return OK only while the plan holds, and `0x2080e61e`
+/// only while the plan also has the power cap and a fresh board-power reading: a held plan with
+/// no limit or with a lost reading keeps the `NOT_SUPPORTED` refusals.
+#[test]
+fn gp100_plan_controls_require_the_held_plan_and_a_fresh_power_reading() {
+    use crate::gpu::gp100_app_clock::{APP_CLOCK_OFFSET, CONTROL_BYTES, DEFAULT_MHZ2};
+    use crate::gpu::gp100_plan::State;
+    const SET: u32 = 0x2080_e0a6;
+    const ENABLE: u32 = 0x2080_e086;
+    const CONTROL: u32 = 0x2080_a0a6;
+    const PWR_LIMIT: u32 = 0x2080_e61e;
+    let plan = |pwr_cap: bool, reading_fresh: bool| {
+        let mut state = State::NEW;
+        state.enabled = true;
+        state.ready = true;
+        state.pwr_cap = pwr_cap;
+        state.reading_fresh = reading_fresh;
+        state.held_rung = 0;
+        state.target_rung = 0;
+        state
+    };
+    let limit_request = |client: u8, mw: u32| {
+        let mut request = std::vec![1, client, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        request[4..8].copy_from_slice(&mw.to_le_bytes());
+        request
+    };
+    let mut sub = Gp100Subdevice::new();
+    let mut set = std::vec![0u8; CONTROL_BYTES];
+    set[4] = 1;
+    set[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2].copy_from_slice(&2227u16.to_le_bytes());
+    let sent_set = set.clone();
+    let mut enable = std::vec![1, 1, 0];
+    let sent_enable = enable.clone();
+    // Default off: the controls keep NOT_SUPPORTED and the request is untouched.
+    assert_eq!(sub.control(SET, &mut set), status::NOT_SUPPORTED.0);
+    assert_eq!(set, sent_set);
+    assert_eq!(sub.control(ENABLE, &mut enable), status::NOT_SUPPORTED.0);
+    assert_eq!(enable, sent_enable);
+    let mut control = std::vec![0u8; CONTROL_BYTES];
+    assert_eq!(sub.control(CONTROL, &mut control), 0);
+    assert_eq!(
+        u16::from_le_bytes(
+            control[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2]
+                .try_into()
+                .unwrap()
+        ),
+        DEFAULT_MHZ2
+    );
+    assert!(!sub.facts().has_power_governor());
+
+    // With the plan held the set, enable and echo answer, and only success mutates the state.
+    sub.facts().gp100_plan = plan(false, false);
+    let mut bad = set.clone();
+    bad[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2].copy_from_slice(&2226u16.to_le_bytes());
+    let sent_bad = bad.clone();
+    assert_eq!(sub.control(SET, &mut bad), status::INVALID_ARGUMENT.0);
+    assert_eq!(bad, sent_bad);
+    assert_eq!(
+        sub.facts().gp100_plan.app_clock.requested_mhz2,
+        DEFAULT_MHZ2
+    );
+    let mut no_zero = set.clone();
+    no_zero[4] = 0x7e;
+    assert_eq!(sub.control(SET, &mut no_zero), status::INVALID_ARGUMENT.0);
+    assert_eq!(
+        sub.facts().gp100_plan.app_clock.requested_mhz2,
+        DEFAULT_MHZ2
+    );
+    assert_eq!(sub.control(SET, &mut set), 0);
+    assert_eq!(set, sent_set, "the set answer echoes the input");
+    assert_eq!(sub.facts().gp100_plan.app_clock.requested_mhz2, 2227);
+    assert_eq!(sub.control(ENABLE, &mut enable), 0);
+    assert_eq!(enable, sent_enable, "the enable answer echoes the input");
+    assert!(sub.facts().gp100_plan.app_clock.enabled);
+    let mut control = std::vec![0u8; CONTROL_BYTES];
+    assert_eq!(sub.control(CONTROL, &mut control), 0);
+    assert_eq!(
+        u16::from_le_bytes(
+            control[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2]
+                .try_into()
+                .unwrap()
+        ),
+        2227
+    );
+    // A short enable is refused at RM dispatch before the handler and changes nothing.
+    let mut short = std::vec![0u8; 2];
+    assert_eq!(sub.control(ENABLE, &mut short), status::INVALID_ARGUMENT.0);
+    assert!(sub.facts().gp100_plan.app_clock.enabled);
+
+    // The power cap needs the opt-in and a fresh board-power poll outcome.
+    assert_eq!(
+        sub.control(PWR_LIMIT, &mut limit_request(0xfe, 200_000)),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().gp100_plan = plan(true, false);
+    assert!(!sub.facts().has_power_governor());
+    assert_eq!(
+        sub.control(PWR_LIMIT, &mut limit_request(0xfe, 200_000)),
+        status::NOT_SUPPORTED.0
+    );
+    sub.facts().gp100_plan = plan(true, true);
+    assert!(sub.facts().has_power_governor());
+    assert_eq!(sub.control(PWR_LIMIT, &mut limit_request(0xfe, 200_000)), 0);
+    assert_eq!(sub.facts().power_limit_mw, 200_000);
+    assert_eq!(sub.facts().power_limit_request_mw, 200_000);
+    assert_eq!(
+        sub.control(PWR_LIMIT, &mut limit_request(0xfe, 100_000)),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(sub.facts().power_limit_mw, 200_000);
+    // A lost reading refuses the reset as well and leaves the limit in force.
+    sub.facts().gp100_plan.reading_fresh = false;
+    assert!(!sub.facts().has_power_governor());
+    assert_eq!(
+        sub.control(PWR_LIMIT, &mut limit_request(0xfd, u32::MAX)),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(sub.facts().power_limit_mw, 200_000);
+    sub.facts().gp100_plan = plan(true, true);
+    assert_eq!(
+        sub.control(PWR_LIMIT, &mut limit_request(0xfd, u32::MAX)),
+        0
+    );
+    assert_eq!(
+        (
+            sub.facts().power_limit_mw,
+            sub.facts().power_limit_request_mw
+        ),
+        (250_000, 0)
+    );
+
+    // Another GP100 board keeps the old refusals even with a ready-looking plan state.
+    let mut other = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f7_10de);
+    other.facts().gp100_plan = plan(true, true);
+    assert!(!other.facts().has_power_governor());
+    assert_eq!(
+        other.control(PWR_LIMIT, &mut limit_request(0xfe, 200_000)),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(other.control(SET, &mut std::vec![0u8; CONTROL_BYTES]), 0x40);
+}
+
 /// CUDA reads its memory clock rate from `0x2080a026`. Stock 580.178.04 gave 877000 kHz on a
 /// Tesla V100 (`reports/stock-uvm-parity-suite-b3.json`) and 715000 kHz on a Tesla P100 (#631),
 /// while the HBM PLL of these boards runs half a MHz higher.

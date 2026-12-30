@@ -115,6 +115,22 @@ const STEADY: u32 = 14;
 /// [O] A clock was reached after about two seconds. This gives up after eight.
 const MEASUREMENTS: u32 = 80;
 
+/// The bounded arrival watch of one move: at most this many measurements, one every
+/// [`MEASURE_GAP_MS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrival(pub u32);
+
+impl Arrival {
+    /// The full watch: 80 measurements, 8 s.
+    pub const FULL: Self = Self(MEASUREMENTS);
+    /// The opt-in kernel plan tick's watch: 45 measurements, 4.5 s at [`MEASURE_GAP_MS`]. The
+    /// recorded firmware reached a clock after about two seconds and needs 14 steady readings
+    /// (1.4 s more), so a normal arrival still fits; a move and its one restore hold the RM API
+    /// lock and register mutex for at most about 9 s instead of 16 s. The guarded session checks
+    /// the rail window on every request and readback meanwhile.
+    pub const PLAN: Self = Self(45);
+}
+
 /// What the move needs from the driver.
 pub trait Firmware {
     /// Sends a message to the PMU and puts the reply in its place. True if the PMU answered with
@@ -258,17 +274,19 @@ impl Point {
 }
 
 /// Moves the card to `to`. `now_uv` are the voltages at which the rails were last read back.
-/// `message` is only used during the move.
+/// `arrival` bounds the clock arrival watch. `message` is only used during the move.
 pub fn move_to<F: Firmware>(
     firmware: &mut F,
     message: &mut [u8; MESSAGE_BYTES],
     now_uv: [u32; RAILS],
     to: &Point,
+    arrival: Arrival,
 ) -> Result<(), Stopped> {
     let mut run = Run {
         firmware,
         message,
         changed: false,
+        arrival,
     };
     let result = run.steps(now_uv, to);
     let changed = run.changed;
@@ -317,6 +335,7 @@ pub fn move_reversible<F: Firmware>(
     now_uv: [u32; RAILS],
     to: &Point,
     validate: impl FnOnce(&Point) -> Result<(), TargetRefusal>,
+    arrival: Arrival,
 ) -> Outcome {
     let pairs = || now_uv.iter().zip(&to.rails_uv);
     let rises = pairs().any(|(now, wanted)| wanted > now);
@@ -327,7 +346,7 @@ pub fn move_reversible<F: Firmware>(
     if let Err(refusal) = validate(to) {
         return Outcome::refused(Error::Target(refusal));
     }
-    match move_to(firmware, message, now_uv, to) {
+    match move_to(firmware, message, now_uv, to, arrival) {
         Ok(()) => Outcome {
             moved: true,
             changed: true,
@@ -336,7 +355,7 @@ pub fn move_reversible<F: Firmware>(
             restore_error: None,
         },
         Err(stopped) => {
-            let restore_error = restore_boot(firmware, message, falls, boot)
+            let restore_error = restore_boot(firmware, message, falls, boot, arrival)
                 .err()
                 .map(|stopped| stopped.error);
             Outcome {
@@ -359,11 +378,13 @@ pub fn restore_boot<F: Firmware>(
     message: &mut [u8; MESSAGE_BYTES],
     forward_falls: bool,
     boot: &Point,
+    arrival: Arrival,
 ) -> Result<(), Stopped> {
     let mut run = Run {
         firmware,
         message,
         changed: false,
+        arrival,
     };
     let result = run.restore(forward_falls, boot);
     let changed = run.changed;
@@ -374,6 +395,7 @@ struct Run<'a, F> {
     firmware: &'a mut F,
     message: &'a mut [u8; MESSAGE_BYTES],
     changed: bool,
+    arrival: Arrival,
 }
 
 impl<F: Firmware> Run<'_, F> {
@@ -505,11 +527,11 @@ impl<F: Firmware> Run<'_, F> {
         self.call(MESSAGE_BYTES)
     }
 
-    /// Measures the GPC clock until it stays at the value of `to`.
+    /// Measures the GPC clock until it stays at the value of `to`, within the bounded watch.
     fn measure(&mut self, to: &Point) -> Result<(), Error> {
         let domain = CLOCKS[0];
         let mut steady = 0;
-        for _ in 0..MEASUREMENTS {
+        for _ in 0..self.arrival.0 {
             self.firmware.wait();
             self.start(UNIT_CLK, FUNC_CLK_MEASURE);
             idx::put_u32(self.message, 0x10, domain);
@@ -625,7 +647,7 @@ mod tests {
 
         fn go(&mut self, to: &Point) -> Result<(), Stopped> {
             let now_uv = self.rails_uv;
-            move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to)
+            move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to, Arrival::FULL)
         }
 
         fn go_reversible(
@@ -635,7 +657,15 @@ mod tests {
             validate: impl FnOnce(&Point) -> Result<(), gp100_rail_target::Refusal>,
         ) -> Outcome {
             let now_uv = self.rails_uv;
-            move_reversible(self, &mut [0x55; MESSAGE_BYTES], boot, now_uv, to, validate)
+            move_reversible(
+                self,
+                &mut [0x55; MESSAGE_BYTES],
+                boot,
+                now_uv,
+                to,
+                validate,
+                Arrival::FULL,
+            )
         }
 
         /// The messages without repetitions.
@@ -816,7 +846,7 @@ mod tests {
                 let mut pmu = Pmu::at(2_657_000, HIGH_UV);
                 let mut now_uv = HIGH_UV;
                 now_uv[rail] = uv;
-                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to);
+                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to, Arrival::FULL);
                 assert_eq!(moved, stopped(rail, uv, HIGH_UV[rail], false));
                 assert_eq!(pmu.sent.len(), 3 + rail);
             }
