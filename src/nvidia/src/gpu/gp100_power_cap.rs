@@ -214,6 +214,10 @@ impl Governor {
             self.restart();
             self.held = NONE;
             self.waited = false;
+            // Below the floor the card has left its floor stay: the next stay warns again.
+            if input.held < input.floor {
+                self.floor_warned = false;
+            }
             return Decision::None;
         }
         let held = compact(input.held);
