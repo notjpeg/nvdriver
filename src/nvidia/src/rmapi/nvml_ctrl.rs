@@ -21337,6 +21337,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: false,
             ltc_valid: true,
+            gp100_enabled_mask: None,
         };
         // Sparse floorswept mask 0xf3: logical 1 -> physical 2.
         let active_subp_mask = 0xf3;
@@ -21518,6 +21519,7 @@ mod tests {
             geometry_valid: true,
             ecc_disabled_known: false,
             ltc_valid: true,
+            gp100_enabled_mask: None,
         }
     }
 

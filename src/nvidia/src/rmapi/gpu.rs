@@ -19659,67 +19659,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 status::NOT_SUPPORTED
             }
-            CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                // On a physical GV100/GP100 the places are stock's (`gv100_ecc_place` /
-                // `gp100_ecc_place`), and L2 and DRAM follow units 1 and 0 of `0x2080012f`.
-                // Other chips keep the stored bit (stock divergence SD-113).
-                let gv100 = gpu.gv100_fb_ecc_on();
-                let gp100 = gpu.is_physical_gp100();
-                let topology = if gv100.is_some() || gp100 {
-                    fb_topology_for_gpu(gpu, gpu.fb_geo)
-                } else {
-                    None
-                };
-                let partitions = match topology {
-                    Some(fb) => fb.partition_mask,
-                    None => gpu.fb_geo.map_or_else(
-                        || {
-                            gpu.ecc_active_subp_mask
-                                .filter(|&m| m != 0)
-                                .map_or(0xffff, |m| u32::from(GpuFacts::subp_mask_to_fbpa_mask(m)))
-                        },
-                        |geo| geo.partition_mask,
-                    ),
-                };
-                let place = if let Some(fb_on) = gv100 {
-                    gpu.gv100_ecc_place(fb_on, get(params, 0), get(params, 4), get(params, 8))
-                } else if gp100 {
-                    gpu.gp100_ecc_place(partitions, get(params, 0), get(params, 4), get(params, 8))
-                } else {
-                    status::OK
-                };
-                let ecc_counts_on = gpu.ecc_enabled
-                    || gv100.is_some()
-                    || (gp100 && gpu.gp100_ecc_units_on() == Some(true));
-                let st = if gp100 {
-                    crate::rmapi::nvml_ctrl::gp100_ecc_detailed_error_counts(
-                        place,
-                        ecc_counts_on,
-                        gpu.live_ecc.valid,
-                        gpu.live_ecc.ltc.valid,
-                        partitions,
-                        &gpu.live_ecc.per_fbpa_sbe,
-                        &gpu.live_ecc.per_fbpa_dbe,
-                        &gpu.live_ecc.ltc.sbe,
-                        &gpu.live_ecc.ltc.dbe,
-                        params,
-                    )
-                } else {
-                    crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                        place == status::OK && ecc_counts_on,
-                        gpu.live_ecc.valid,
-                        partitions,
-                        &gpu.live_ecc.per_fbpa_sbe,
-                        &gpu.live_ecc.per_fbpa_dbe,
-                        params,
-                    )
-                };
-                if place == status::OK {
-                    st
-                } else {
-                    place
-                }
-            }
+            CMD_ECC_GET_DETAILED_ERROR_COUNTS => ecc_detailed_error_counts_control(gpu, params),
             // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
             // 83/85 C; stock 580.178.04 shows N/A for both on a Tesla P100 [O]) and only the two
             // GPU thermal channels, no memory channel.
@@ -22466,6 +22406,68 @@ fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
     }
     crate::le::idx::put_u64(params, 0, value);
     status::OK
+}
+
+#[inline(never)]
+fn ecc_detailed_error_counts_control(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    // On a physical GV100/GP100 the places are stock's (`gv100_ecc_place` /
+    // `gp100_ecc_place`), and L2 and DRAM follow units 1 and 0 of `0x2080012f`.
+    // Other chips keep the stored bit (stock divergence SD-113).
+    let gv100 = gpu.gv100_fb_ecc_on();
+    let gp100 = gpu.is_physical_gp100();
+    let topology = if gv100.is_some() || gp100 {
+        fb_topology_for_gpu(gpu, gpu.fb_geo)
+    } else {
+        None
+    };
+    let partitions = match topology {
+        Some(fb) => fb.partition_mask,
+        None => gpu.fb_geo.map_or_else(
+            || {
+                gpu.ecc_active_subp_mask
+                    .filter(|&m| m != 0)
+                    .map_or(0xffff, |m| u32::from(GpuFacts::subp_mask_to_fbpa_mask(m)))
+            },
+            |geo| geo.partition_mask,
+        ),
+    };
+    let place = if let Some(fb_on) = gv100 {
+        gpu.gv100_ecc_place(fb_on, get(params, 0), get(params, 4), get(params, 8))
+    } else if gp100 {
+        gpu.gp100_ecc_place(partitions, get(params, 0), get(params, 4), get(params, 8))
+    } else {
+        status::OK
+    };
+    let ecc_counts_on =
+        gpu.ecc_enabled || gv100.is_some() || (gp100 && gpu.gp100_ecc_units_on() == Some(true));
+    let st = if gp100 {
+        crate::rmapi::nvml_ctrl::gp100_ecc_detailed_error_counts(
+            place,
+            ecc_counts_on,
+            gpu.live_ecc.valid,
+            gpu.live_ecc.ltc.valid,
+            partitions,
+            &gpu.live_ecc.per_fbpa_sbe,
+            &gpu.live_ecc.per_fbpa_dbe,
+            &gpu.live_ecc.ltc.sbe,
+            &gpu.live_ecc.ltc.dbe,
+            params,
+        )
+    } else {
+        crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
+            place == status::OK && ecc_counts_on,
+            gpu.live_ecc.valid,
+            partitions,
+            &gpu.live_ecc.per_fbpa_sbe,
+            &gpu.live_ecc.per_fbpa_dbe,
+            params,
+        )
+    };
+    if place == status::OK {
+        st
+    } else {
+        place
+    }
 }
 
 #[inline(never)]

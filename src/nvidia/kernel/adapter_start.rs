@@ -3120,14 +3120,20 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     partition_mask: u16,
     poll_ltc: bool,
 ) {
-    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
-    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
-        let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
-        // SAFETY: `pci` is an active registered PCI token for this runtime.
-        unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+    // The full snapshot is larger than the kernel stack budget for one function; keep it on
+    // the heap and fill it in place.
+    // SAFETY: all-zero is a valid `FbpaEccSnapshot`.
+    let Some(mut storage) = (unsafe { crate::ga10x_gsp::Heap::<nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot>::zeroed() }) else {
         return;
     };
-    let mut ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
+    let ecc = storage.get();
+    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        // SAFETY: `pci` is an active registered PCI token for this runtime.
+        unsafe { crate::rmapi_node::update_live_ecc(pci, ecc) };
+        return;
+    };
+    nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions_into(&mut regs, partition_mask, ecc);
     if poll_ltc {
         // GP100 LTC has two slices per active partition; other Pascal/GV100 never poll LTC.
         ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(
@@ -3138,7 +3144,7 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     }
     drop(regs);
     // SAFETY: `pci` is an active registered PCI token for this runtime.
-    unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
+    unsafe { crate::rmapi_node::update_live_ecc(pci, ecc) };
 }
 
 /// Polls the GP100 FBPA ECC fault-address registers and publishes the sample into the
@@ -7398,6 +7404,7 @@ mod pm_verify_tests {
         rom[0x4c..0x52].copy_from_slice(&[b'P', 2, 0x40, 0, PERF as u8, (PERF >> 8) as u8]);
         rom[0x36..0x38].copy_from_slice(&(DCB as u16).to_le_bytes());
         rom[DCB] = 0x41;
+        rom[DCB + 1] = 35;
         rom[DCB + 6..DCB + 10].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e]);
         rom[DCB + 4..DCB + 6].copy_from_slice(&(CCB as u16).to_le_bytes());
         rom[DCB + 18..DCB + 20].copy_from_slice(&(EXT as u16).to_le_bytes());
@@ -7414,6 +7421,7 @@ mod pm_verify_tests {
             let e = SENSORS + 8 + 21 * i;
             rom[e] = 1;
             rom[e + 1] = extdev;
+            rom[e + 2] = 1;
             for (c, s) in shunts.iter().enumerate() {
                 rom[e + 5 + 2 * c..e + 7 + 2 * c].copy_from_slice(&s.to_le_bytes());
             }
@@ -7422,8 +7430,10 @@ mod pm_verify_tests {
         let channel = |i: usize| TOPOLOGY + 6 + 22 * i;
         rom[channel(0)] = 2;
         rom[channel(0) + 10..channel(0) + 12].copy_from_slice(&400u16.to_le_bytes());
-        rom[channel(3)] = 1;
-        rom[channel(4)] = 1;
+        for i in [3usize, 4] {
+            rom[channel(i)] = 1;
+            rom[channel(i) + 6..channel(i) + 10].copy_from_slice(&0x1000u32.to_le_bytes());
+        }
         rom[channel(4) + 15] = 2;
         rom
     }

@@ -2317,7 +2317,7 @@ fn gp100_c0e1_controls_fail_closed_on_mask_bit0_disagreement() {
                 );
                 let mut addr = [0u8; 76];
                 assert_eq!(
-                    fb_c0e1_get_ecc_addresses(geo, 0, true, &per_subp, &mut addr),
+                    fb_c0e1_get_ecc_addresses(geo, 0, true, &per_subp, None, true, &mut addr),
                     status::NOT_SUPPORTED
                 );
             }

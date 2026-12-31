@@ -913,6 +913,32 @@ impl FbpaEccSnapshot {
         }
     }
 
+    /// Resets every field in place, so a heap-owned snapshot can be reused without a stack copy.
+    pub fn clear_in_place(&mut self) {
+        self.total_sbe = 0;
+        self.total_dbe = 0;
+        for i in 0..FBPA_COUNT {
+            self.per_fbpa_sbe[i] = core::hint::black_box(0u64);
+            self.per_fbpa_dbe[i] = core::hint::black_box(0u64);
+            for s in 0..FBPA_ECC_SUBPARTITIONS as usize {
+                self.per_subp_sbe[i][s] = core::hint::black_box(0u64);
+                self.per_subp_dbe[i][s] = core::hint::black_box(0u64);
+            }
+        }
+        self.valid_partitions = 0;
+        self.valid_subp_mask = 0;
+        self.ltc.valid = false;
+        self.ltc.valid_slice_mask = 0;
+        for i in 0..crate::gpu::gp100_ltc_ecc::LTC_MAX_PARTITIONS {
+            for s in 0..crate::gpu::gp100_ltc_ecc::LTC_MAX_SLICES {
+                self.ltc.sbe[i][s] = core::hint::black_box(0u8);
+                self.ltc.dbe[i][s] = core::hint::black_box(0u8);
+            }
+        }
+        self.ltc.sbe_event_mask = 0;
+        self.ltc.dbe_event_mask = 0;
+    }
+
     /// The subpartitions (bits as in `valid_subp_mask`) whose double-bit count is above `known`, which then takes this
     /// poll's counts, except for a subpartition that was not read. No address is known (stock divergence SD-112).
     pub fn take_risen_dbe(&self, known: &mut SubpDbe) -> u32 {
@@ -969,14 +995,36 @@ fn fbpa_ecc_count(word: u32, status: u32, overflow: u32) -> u64 {
 /// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
 /// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
 /// Floorswept or `0xbadf` partitions are skipped safely and excluded from `valid_subp_mask`.
+#[inline(never)]
 pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
     poll_fbpa_ecc_partitions(io, 0xffff)
 }
 
+/// As [`poll_gv100_fbpa_ecc`], writing into a caller-owned snapshot to keep large snapshots off
+/// the kernel stack.
+#[inline(never)]
+pub fn poll_gv100_fbpa_ecc_into(io: &mut impl RegisterIo, snap: &mut FbpaEccSnapshot) {
+    poll_fbpa_ecc_partitions_into(io, 0xffff, snap);
+}
+
 /// Polls the FBPA ECC partitions selected by `partition_mask` (bit `i` = partition `i`)
 /// across both subpartitions (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+#[inline(never)]
 pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -> FbpaEccSnapshot {
     let mut snap = FbpaEccSnapshot::zero();
+    poll_fbpa_ecc_partitions_into(io, partition_mask, &mut snap);
+    snap
+}
+
+/// As [`poll_fbpa_ecc_partitions`], writing into a caller-owned snapshot so a kernel caller can
+/// keep the large snapshot on the heap instead of its stack.
+#[inline(never)]
+pub fn poll_fbpa_ecc_partitions_into(
+    io: &mut impl RegisterIo,
+    partition_mask: u16,
+    snap: &mut FbpaEccSnapshot,
+) {
+    snap.clear_in_place();
     for i in 0..FBPA_COUNT {
         if (partition_mask & (1u16 << i)) == 0 {
             continue;
@@ -1019,7 +1067,6 @@ pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -
             snap.valid_partitions += 1;
         }
     }
-    snap
 }
 
 /// Lifecycle state of an [`HbmSession`]. Any state other than [`HbmSessionState::Ready`]
