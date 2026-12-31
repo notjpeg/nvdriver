@@ -270,8 +270,9 @@ pub enum MoveOutcome {
 /// The hardware move path the hold loop drives. The kernel implements it over
 /// `gp100_clock_move::move_card` / `restore_card_boot`; tests drive a fake.
 pub trait MovePath {
-    /// Moves to `gpc2_khz` (the rung's GPC2CLK) while holding `rails_uv` (the measured boot rail
-    /// voltages). The implementation validates the target before any write and restores on
+    /// Moves to `gpc2_khz` (the rung's GPC2CLK) while targeting `rails_uv` (the measured boot
+    /// rail voltages; a derived-rail implementation may instead use proven per-rung rails for
+    /// `gpc2_khz`). The implementation validates the target before any write and restores on
     /// failure.
     fn move_to(&mut self, rung: usize, gpc2_khz: u32, rails_uv: [u32; 2]) -> MoveOutcome;
 
@@ -340,6 +341,7 @@ pub struct Hold {
     blocked: Option<Blocked>,
     guard_trip: bool,
     moved: bool,
+    rail_raise: bool,
 }
 
 impl Hold {
@@ -357,6 +359,7 @@ impl Hold {
             blocked: None,
             guard_trip: false,
             moved: false,
+            rail_raise: false,
         })
     }
 
@@ -384,6 +387,13 @@ impl Hold {
         self.moved
     }
 
+    /// Allow targets above the measured boot rung, for the opt-in derived-rail path
+    /// (`gp100_plan_rails`) whose move path derives and proves the target rails. Off keeps the
+    /// measured boot-rung clamp.
+    pub fn allow_above_boot(&mut self, allow: bool) {
+        self.rail_raise = allow;
+    }
+
     /// Marks the hold stopped after a session or guard failure found outside a move (for example
     /// `check_in_use`). No further move is sent.
     pub fn trip(&mut self) {
@@ -392,8 +402,9 @@ impl Hold {
 
     /// One hold tick: feed the governor on a poll tick, select the rung (`target_rung` over the
     /// plan's rungs, never below the floor except when the boot rung itself is lower), and run at
-    /// most one checked move when the target differs from the rung held. No target is above the
-    /// measured boot rung: the ceiling is clamped to it there because no rail-raise path exists.
+    /// most one checked move when the target differs from the rung held. Without the opt-in
+    /// rail raise, no target is above the measured boot rung: the ceiling is clamped to it
+    /// because only the measured boot rails are held.
     pub fn tick(
         &mut self,
         rungs: &[Rung],
@@ -415,11 +426,12 @@ impl Hold {
         self.up_failures.follow(limit);
         self.up_failures.expire(input.now_ms);
         // Without an enabled application clock limit the plan holds its boot rung; the governor
-        // may lower it below that (never below the floor) and releases it back to it. No rung
-        // above the boot rung is targeted: the boot rails are the only rails held, with no
-        // rail-raise path, so a higher limit or a step-up stays at the boot rung.
+        // may lower it below that (never below the floor) and releases it back to it. Without
+        // the opt-in rail raise no rung above the boot rung is targeted: only the boot rails
+        // are held, so a higher limit or a step-up stays at the boot rung.
+        let clamp = if self.rail_raise { top } else { boot };
         let base_ceiling = if limit.is_some() {
-            self.up_failures.ceiling(top).max(floor).min(boot)
+            self.up_failures.ceiling(top).max(floor).min(clamp)
         } else {
             boot
         };

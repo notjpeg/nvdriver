@@ -10,8 +10,9 @@
 //! voltage that reaches a requested GPC2CLK on each rail, searches the small
 //! LOGIC/SRAM grid pairs for one that passes [`gp100_rail_target::validate`],
 //! and returns the chosen target. It reads no register, sends no PMU message,
-//! writes no voltage and has no live caller; the `gp100_plan` hold loop keeps
-//! its measured boot-rung clamp.
+//! writes no voltage. The opt-in `gp100_plan_rails` kernel plan path calls the
+//! proof helpers and `target_rails_raw`; the default `gp100_plan` path keeps
+//! its measured boot rails and boot-rung clamp.
 //!
 //! Caller-supplied and refused rather than guessed:
 //! - The VF-entry-to-rail mapping: the two P100 VF entries are not proven to be

@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_pmu_survey() -> bool;
     fn nv_rs_gp100_plan() -> bool;
+    fn nv_rs_gp100_plan_rails() -> bool;
     fn nv_rs_gp100_pwr_cap() -> bool;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
@@ -374,6 +375,14 @@ pub(super) fn plan_enabled() -> bool {
 pub(super) fn power_cap_enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_pwr_cap() }
+}
+
+/// Whether the module parameter `gp100_plan_rails` is on. Only an enabled plan derives and
+/// proves per-rung target rails; without `gp100_plan` the option changes nothing and moves keep
+/// the measured boot rails and boot-rung clamp.
+pub(super) fn plan_rails_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_plan_rails() }
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -858,6 +867,7 @@ impl SignedGr {
             return Err(0x0500);
         }
         let pwr_cap = power_cap_enabled();
+        let rails_plan = plan_rails_enabled();
         let Some(temperature) = temperature else {
             return Err(crate::gp100_plan::PlanRefusal::Temperature.code());
         };
@@ -873,6 +883,7 @@ impl SignedGr {
                 temperature,
                 pwr_cap,
                 reading_fresh,
+                rails_plan,
             )
             .map_err(crate::gp100_plan::PlanRefusal::code)?
         };

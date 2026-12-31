@@ -20,7 +20,7 @@
 
 use super::{
     gp100_clock_domains::{GPC2CLK, LTC2CLK, SYS2CLK, XBAR2CLK},
-    gp100_clock_tables::{ClockTables, Fll, MASTER_RATIO},
+    gp100_clock_tables::{ClockProgram, ClockTables, Fll, MASTER_RATIO},
     gp100_perf_tables::Pstates,
 };
 
@@ -100,6 +100,7 @@ struct Clock {
 pub struct ClockPlan {
     steps: Steps,
     clocks: [Clock; CLOCKS.len()],
+    program: ClockProgram,
 }
 
 impl ClockPlan {
@@ -170,7 +171,16 @@ impl ClockPlan {
                 return Err(bad);
             }
         }
-        Ok(Self { steps, clocks })
+        Ok(Self {
+            steps,
+            clocks,
+            program: *program,
+        })
+    }
+
+    /// The card's GPC master clock program the plan's points were built from.
+    pub const fn gpc_program(&self) -> &ClockProgram {
+        &self.program
     }
 
     /// The point for a wanted GPC2CLK, in kHz and in the order of `CLOCKS`. The GPC clock is never above
