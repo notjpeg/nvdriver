@@ -6585,7 +6585,8 @@ fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHisto
             unsafe { crate::rmapi_node::ensure_live_ecc_expected_mask_for_pci(pci, mask) };
         }
     }
-    let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    let mut ecc = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc_into(regs, &mut ecc);
     // SAFETY: `pci` stays valid until teardown completes after the PMU polling path quiesces.
     unsafe {
         crate::rmapi_node::update_live_ecc(pci, &ecc);
