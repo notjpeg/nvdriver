@@ -57,12 +57,12 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// A synthetic P100-shaped image: valid BIT 'P' v2, DCB 4.1/external devices 4.0 and
 /// the nine encoder tables in the shapes described in the module documentation. All
 /// bytes are hand-made, none come from a real card.
-struct Image {
+pub(crate) struct Image {
     rom: Vec<u8>,
 }
 
 impl Image {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut image = Self {
             rom: vec![0u8; 0x4000],
         };
@@ -475,7 +475,7 @@ impl Image {
         self.put(EQUATION, &table);
     }
 
-    fn vbios(&self) -> Vbios<'_> {
+    pub(crate) fn vbios(&self) -> Vbios<'_> {
         Vbios::new(&self.rom, BIT as u32, self.rom.len() as u32, 0).expect("BIT 'P' v2 found")
     }
 
