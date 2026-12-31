@@ -294,7 +294,7 @@ MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power
 bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 static unsigned int gp100_idle_s;
 module_param(gp100_idle_s, uint, 0400);
-MODULE_PARM_DESC(gp100_idle_s, "Opt in to Tesla P100 (10de:15f8) idle clocks under the application clock plan (needs gp100_plan=1, gp100_signed_gr=1 and the guarded move path): seconds without work (GR/PFIFO engine status, RM activity/allocations and a rising board-power reading) before the plan moves the card to the lowest VBIOS plan rung (405 MHz, rung 0) through the plan's existing checked move at the measured boot rail voltages, and back to the plan's rung as soon as work is seen; never above the measured boot rung; 0 = off; above 3600 = off; no new clock or voltage path (default: 0)");
+MODULE_PARM_DESC(gp100_idle_s, "Opt in to Tesla P100 (10de:15f8) idle clocks under the application clock plan (needs gp100_plan=1, gp100_signed_gr=1 and the guarded move path): seconds without work (GR/PFIFO engine status, RM activity/allocations and a rising board-power reading) before the plan moves the card to the lowest VBIOS plan rung (405 MHz, rung 0) through the plan's existing checked move at the measured boot rail voltages and never above the measured boot rung while gp100_plan_rails=0, and on the derived rails proven for the target rung with gp100_plan_rails=1, and back to the plan's rung as soon as work is seen; 0 = off; above 3600 = off; no new clock or voltage path (default: 0)");
 unsigned int nv_rs_gp100_idle_s(void) { return gp100_idle_s; }
 static unsigned int gp100_cilp;
 module_param(gp100_cilp, uint, 0400);

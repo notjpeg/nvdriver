@@ -773,6 +773,59 @@ fn a_target_above_the_boot_rung_is_refused() {
 }
 
 #[test]
+fn a_rail_raise_allows_a_target_above_the_boot_rung() {
+    let rungs = rungs();
+    let boot = rungs.len() - 1;
+    let expected = gp100_app_clock::target_rung(&rungs, boot, Some(app_limit(2227)), false);
+    assert!(expected > 0 && expected < boot);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[0]), BOOT_UV).unwrap();
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let request = HoldInput {
+        app_clock: AppClock {
+            requested_mhz2: 2227,
+            enabled: true,
+        },
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        allow_move: true,
+        temperature_c: Some(25),
+        work: false,
+        now_ms: 1_000,
+    };
+    // The default (`gp100_plan_rails=0`) holds the boot rung: no target above boot.
+    let decision = hold.tick(&rungs, request, &mut path);
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 0);
+    assert!(path.moves.is_empty());
+
+    // With the rail raise the same request may target a rung above the boot rung.
+    hold.allow_above_boot(true);
+    let decision = hold.tick(&rungs, request, &mut path);
+    assert_eq!(decision.target as usize, expected);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to as usize, expected);
+    assert_eq!(path.moves[0], (expected, rungs[expected][0], BOOT_UV));
+    assert_eq!(usize::from(hold.held()), expected);
+
+    // With the rail raise off again the boot-rung clamp returns and the hold moves back down.
+    hold.allow_above_boot(false);
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 2_000,
+            ..request
+        },
+        &mut path,
+    );
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to, 0);
+    assert_eq!(path.moves[1], (0, rungs[0][0], BOOT_UV));
+    assert_eq!(usize::from(hold.held()), 0);
+}
+
+#[test]
 fn a_refused_down_move_is_blocked_until_the_cooldown_expires() {
     let rungs = rungs();
     let boot = rungs.len() - 1;
