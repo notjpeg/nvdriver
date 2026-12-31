@@ -39,8 +39,9 @@
 //! the floor rung with a 5 C / 30 s release hysteresis; an invalid/PRI read refuses the move and
 //! holds the ceiling) and, with the default-off `gp100_idle_s` option, the idle drop to rung 0
 //! (405 MHz) when the GR/PFIFO engine look, the RM activity epoch and the board-power reading
-//! show no work, waking on the next activity. Idle and wake use the same checked move at the
-//! measured boot rails and never target above the measured boot rung.
+//! show no work, waking on the next activity. Idle and wake use the same checked move (the
+//! measured boot rails, or the derived rails of `gp100_plan_rails=1`), and a wake never targets
+//! above the measured boot rung with `gp100_plan_rails=0`.
 //!
 //! The plan tick runs one checked move under the RM API lock and the register mutex (serialized
 //! with the board-power poll and GR reset). Its moves and restores use the bounded arrival watch

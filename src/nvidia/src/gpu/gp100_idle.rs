@@ -4,8 +4,8 @@
 //! of the doubled GPC clock). With `gp100_idle_s` seconds without work, the plan's hold tick
 //! lowers the target to the lowest plan rung through the same checked move, and raises it again
 //! as soon as work is seen. No per-card ladder or voltage is stored here: the rungs come from
-//! the card's own VBIOS clock plan (`gp100_clock_plan::ClockPlan`), and a wake never goes above
-//! the measured boot rung while there is no rail-raise path.
+//! the card's own VBIOS clock plan (`gp100_clock_plan::ClockPlan`), and a wake stops at the
+//! measured boot rung unless `gp100_plan_rails=1` proves the derived rails for a higher rung.
 //!
 //! The work signals are read only:
 //! - `NV_PTOP_DEVICE_INFO` (0x22700, 64 words): the engines' FIFO engine ids, as Linux's
