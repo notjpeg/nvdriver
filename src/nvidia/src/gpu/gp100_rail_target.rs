@@ -216,7 +216,7 @@ fn checked_point(
     }
 }
 
-fn fill_fuses(inputs: &mut Inputs, vfe: &Vfe<'_>, fuses: &FusePolicy) {
+pub(crate) fn fill_fuses(inputs: &mut Inputs, vfe: &Vfe<'_>, fuses: &FusePolicy) {
     match fuses {
         FusePolicy::Defaults => inputs.fill_vbios_defaults(vfe),
         FusePolicy::Raw(words) => {
