@@ -111,6 +111,7 @@ pub mod gp100_ecc_state;
 pub mod gp100_fbpa_ecc;
 pub mod gp100_gr_init;
 pub mod gp100_gr_reset;
+pub mod gp100_idle;
 pub mod gp100_inforom;
 pub mod gp100_ltc_ecc;
 pub mod gp100_nonstall;
@@ -130,6 +131,7 @@ pub mod gp100_rail_target;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_secure_boot;
+pub mod gp100_thermal;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]
 mod gp100_vbios_rom_tests;

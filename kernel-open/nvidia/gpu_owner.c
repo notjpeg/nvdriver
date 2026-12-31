@@ -292,6 +292,10 @@ static bool gp100_pwr_cap;
 module_param(gp100_pwr_cap, bool, 0400);
 MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power cap governor (needs gp100_plan=1, gp100_signed_gr=1, a live board-power poll reading and the guarded move path; enforces -pl as a clock-rung ceiling never below the floor rung, never writes a power-limit or voltage register; default: 0)");
 bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
+static unsigned int gp100_idle_s;
+module_param(gp100_idle_s, uint, 0400);
+MODULE_PARM_DESC(gp100_idle_s, "Opt in to Tesla P100 (10de:15f8) idle clocks under the application clock plan (needs gp100_plan=1, gp100_signed_gr=1 and the guarded move path): seconds without work (GR/PFIFO engine status, RM activity/allocations and a rising board-power reading) before the plan moves the card to the lowest VBIOS plan rung (405 MHz, rung 0) through the plan's existing checked move at the measured boot rail voltages, and back to the plan's rung as soon as work is seen; never above the measured boot rung; 0 = off; above 3600 = off; no new clock or voltage path (default: 0)");
+unsigned int nv_rs_gp100_idle_s(void) { return gp100_idle_s; }
 static unsigned int gp100_cilp;
 module_param(gp100_cilp, uint, 0400);
 MODULE_PARM_DESC(gp100_cilp, "Tesla P100 (GP100) signed runtime only: 1 = give CUDA contexts the compute preemption mode they ask for, CILP (instruction level), instead of CTA (thread block). The context's MAIN image gets compute mode 2 at 0x84 and its save counters 0xd0..0xdc are zeroed; no preemption buffer is added. A MAIN that does not take CILP runs CTA (note 43490012). The first 32 contexts of an activation log their save counters at teardown (notes 43490010 and 43490011); a FECS CILP-save-done interrupt is cleared and counted (note 43490014). Other GPUs and 0 = CTA as before (default: 0)");

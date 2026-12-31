@@ -2665,6 +2665,9 @@ bool nv_rs_gp100_plan_rails(void) { return fixture_gp100_plan_rails; }
 static bool fixture_gp100_pwr_cap;
 void fixture_gp100_pwr_cap_set(bool on) { fixture_gp100_pwr_cap = on; }
 bool nv_rs_gp100_pwr_cap(void) { return fixture_gp100_pwr_cap; }
+static u32 fixture_gp100_idle_s;
+void fixture_gp100_idle_s_set(u32 value) { fixture_gp100_idle_s = value; }
+u32 nv_rs_gp100_idle_s(void) { return fixture_gp100_idle_s; }
 static u32 fixture_gp100_cilp;
 void fixture_gp100_cilp_set(u32 value) { fixture_gp100_cilp = value; }
 u32 nv_rs_gp100_cilp(void) { return fixture_gp100_cilp; }

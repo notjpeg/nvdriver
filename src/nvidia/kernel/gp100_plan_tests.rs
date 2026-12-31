@@ -38,6 +38,9 @@ fn plan_state(boot: usize, pwr_cap: bool, reading_fresh: bool) -> PlanState {
         pwr_cap,
         reading_fresh,
         rails_plan: false,
+        idle_after_ms: 0,
+        idle_engines: IDLE_ENGINES_UNREAD,
+        activity: gp100_idle::ActivityWatch::NEW,
     }
 }
 
@@ -88,8 +91,9 @@ fn moved_state() -> PlanState {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 1);
     assert_eq!(state.hold.held(), 2);
     assert!(state.hold.moved());
@@ -186,14 +190,15 @@ fn a_poll_tick_feeds_the_governor_and_marks_the_reading_fresh() {
     let view = PlanView {
         app_clock: AppClock::DEFAULT,
         cap_mw: Some(150_000),
+        activity_epoch: 0,
     };
     // A non-poll tick neither changes freshness nor feeds the governor.
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.governor, None);
     assert!(!state.reading_fresh());
     assert!(path.moves.is_empty());
     // A poll tick without a reading marks it stale and feeds no reading.
-    let decision = state.tick(view, Some(None), 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, Some(None), 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.governor, None);
     assert!(!state.reading_fresh());
     assert!(path.moves.is_empty());
@@ -204,6 +209,8 @@ fn a_poll_tick_feeds_the_governor_and_marks_the_reading_fresh() {
             view,
             Some(Some(200_000)),
             2_000_000_000 + tick as u64 * 1_000_000_000,
+            Some(25),
+            false,
             true,
             false,
             true,
@@ -222,11 +229,14 @@ fn a_poll_tick_feeds_the_governor_and_marks_the_reading_fresh() {
     let cleared = PlanView {
         app_clock: AppClock::DEFAULT,
         cap_mw: None,
+        activity_epoch: 0,
     };
     let decision = state.tick(
         cleared,
         Some(Some(200_000)),
         10_000_000_000,
+        Some(25),
+        false,
         true,
         false,
         true,
@@ -249,8 +259,9 @@ fn a_plan_view_limit_moves_down_but_never_above_the_boot_rung() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(same, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(same, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 0);
     assert_eq!(state.hold.held(), BOOT_RUNG as u16);
     assert!(path.moves.is_empty());
@@ -260,8 +271,9 @@ fn a_plan_view_limit_moves_down_but_never_above_the_boot_rung() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(lower, None, 2_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(lower, None, 2_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 1);
     assert_eq!(decision.move_to, 2);
     assert_eq!(path.moves[0], (2, 1_594_000, BOOT_UV));
@@ -271,13 +283,14 @@ fn a_plan_view_limit_moves_down_but_never_above_the_boot_rung() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(top, None, 3_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(top, None, 3_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 1);
     assert_eq!(decision.move_to, BOOT_RUNG as u16);
     assert_eq!(state.hold.held(), BOOT_RUNG as u16);
     let moves = path.moves.len();
-    let decision = state.tick(top, None, 4_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(top, None, 4_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 0);
     assert_eq!(path.moves.len(), moves);
 }
@@ -292,12 +305,15 @@ fn a_target_above_the_idle_boot_rung_is_refused() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
     for tick in 0..3 {
         let decision = state.tick(
             view,
             None,
             1_000_000_000 + tick,
+            Some(25),
+            false,
             true,
             false,
             true,
@@ -319,6 +335,7 @@ fn an_unready_session_or_transport_refuses_without_a_move() {
             enabled: true,
         },
         cap_mw: Some(150_000),
+        activity_epoch: 0,
     };
     // An unready transport sends nothing and does not trip the plan; freshness still updates.
     let mut state = plan_state(BOOT_RUNG, true, false);
@@ -327,6 +344,8 @@ fn an_unready_session_or_transport_refuses_without_a_move() {
         view,
         Some(Some(200_000)),
         1_000_000_000,
+        Some(25),
+        false,
         true,
         false,
         false,
@@ -345,6 +364,8 @@ fn an_unready_session_or_transport_refuses_without_a_move() {
         view,
         Some(None),
         1_000_000_000,
+        Some(25),
+        false,
         true,
         true,
         true,
@@ -358,6 +379,8 @@ fn an_unready_session_or_transport_refuses_without_a_move() {
         view,
         Some(Some(200_000)),
         2_000_000_000,
+        Some(25),
+        false,
         true,
         false,
         true,
@@ -385,10 +408,11 @@ fn restoring_a_plan_before_and_after_a_move() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
     assert_eq!(
         state
-            .tick(view, None, 1_000_000_000, true, false, true, &mut path)
+            .tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path)
             .move_outcome,
         1
     );
@@ -402,7 +426,7 @@ fn restoring_a_plan_before_and_after_a_move() {
     let mut path = FakePath::new(MoveOutcome::Moved);
     assert_eq!(
         state
-            .tick(view, None, 1_000_000_000, true, false, true, &mut path)
+            .tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path)
             .move_outcome,
         1
     );
@@ -427,6 +451,7 @@ fn a_plan_tick_and_restore_wire_the_session_and_transport_checks() {
             enabled: true,
         },
         cap_mw: Some(150_000),
+        activity_epoch: 0,
     };
     let temperature = Temperature::from_celsius(25).unwrap();
     let decision = plan.tick(
@@ -477,6 +502,7 @@ fn a_disabled_or_unstarted_plan_reads_no_fuse_registers() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
     let temperature = Temperature::from_celsius(25).unwrap();
     let decision = plan.tick(
@@ -534,8 +560,9 @@ fn live_fuses_refused_hold_the_move_and_trip() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 2);
     assert_eq!(decision.move_to, 2);
     assert_eq!(state.hold.held(), BOOT_RUNG as u16);
@@ -547,7 +574,7 @@ fn live_fuses_refused_hold_the_move_and_trip() {
     // no further fuse register).
     let reads = host.reads.len();
     let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
-    let decision = state.tick(view, None, 2_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 2_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 0);
     drop(path);
     assert_eq!(host.reads.len(), reads);
@@ -745,11 +772,12 @@ fn derived_rails_opt_in_raises_the_boot_rung_clamp() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
     // Off: the boot-rung clamp holds; no move above boot.
     let mut state = plan_state_rails(0, false);
     let mut path = FakePath::new(MoveOutcome::Moved);
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.target, 0);
     assert_eq!(decision.move_outcome, 0);
     assert!(path.moves.is_empty());
@@ -757,7 +785,7 @@ fn derived_rails_opt_in_raises_the_boot_rung_clamp() {
     // kernel path derives and validates its rails.
     let mut state = plan_state_rails(0, true);
     let mut path = FakePath::new(MoveOutcome::Moved);
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.target, 3);
     assert_eq!(decision.move_to, 3);
     assert_eq!(decision.move_outcome, 1);
@@ -795,8 +823,9 @@ fn derived_rails_proof_refusal_fails_closed_without_a_move() {
             enabled: true,
         },
         cap_mw: None,
+        activity_epoch: 0,
     };
-    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    let decision = state.tick(view, None, 1_000_000_000, Some(25), false, true, false, true, &mut path);
     assert_eq!(decision.move_outcome, 2);
     assert_eq!(decision.move_to, 2);
     assert_eq!(state.hold.held(), BOOT_RUNG as u16);
@@ -875,4 +904,158 @@ fn copy_prom_reads_exactly_the_plan_window_and_refuses_bad_words() {
         assert!(unsafe { copy_prom(pci) }.is_none());
         assert_eq!(unsafe { fixture_register_accesses() } - before, 4);
     }
+}
+
+#[test]
+fn a_plan_tick_refuses_moves_on_an_invalid_temperature() {
+    let mut state = plan_state(BOOT_RUNG, false, false);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let view = PlanView {
+        app_clock: AppClock {
+            requested_mhz2: 1594,
+            enabled: true,
+        },
+        cap_mw: None,
+        activity_epoch: 0,
+    };
+    let decision = state.tick(
+        view,
+        None,
+        1_000_000_000,
+        None,
+        false,
+        true,
+        false,
+        true,
+        &mut path,
+    );
+    assert_eq!(
+        decision.thermal,
+        Some(nv_rs_core::gpu::gp100_thermal::Decision::Lost)
+    );
+    assert_eq!(decision.move_outcome, 0);
+    assert_eq!(decision.target, 2);
+    assert!(path.moves.is_empty());
+    // A valid reading on the next tick moves to the limit's rung.
+    let decision = state.tick(
+        view,
+        None,
+        2_000_000_000,
+        Some(25),
+        false,
+        true,
+        false,
+        true,
+        &mut path,
+    );
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to, 2);
+    assert_eq!(state.hold.held(), 2);
+}
+
+struct IdleHost {
+    device_info: Vec<u32>,
+    failed: bool,
+    gr_status: Option<u32>,
+    pending: Option<u32>,
+    engine_status: u32,
+}
+
+impl RegisterIo for IdleHost {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if offset >= gp100_idle::DEVICE_INFO
+            && offset < gp100_idle::DEVICE_INFO + 4 * gp100_idle::DEVICE_INFO_WORDS
+        {
+            if self.failed {
+                return Err(NvStatus::NOT_SUPPORTED);
+            }
+            let index = ((offset - gp100_idle::DEVICE_INFO) / 4) as usize;
+            return Ok(self.device_info.get(index).copied().unwrap_or(0));
+        }
+        if offset == gp100_idle::GR_STATUS {
+            return self.gr_status.ok_or(NvStatus::NOT_SUPPORTED);
+        }
+        if offset == gp100_idle::GR_ACTIVITY_PENDING {
+            return self.pending.ok_or(NvStatus::NOT_SUPPORTED);
+        }
+        if offset >= gp100_idle::ENGINE_STATUS
+            && offset < gp100_idle::ENGINE_STATUS + 8 * 16
+            && (offset - gp100_idle::ENGINE_STATUS) % 8 == 0
+        {
+            return Ok(self.engine_status);
+        }
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+impl Host for IdleHost {
+    fn delay_us(&mut self, _: u32) {}
+    fn monotonic_ns(&mut self) -> u64 {
+        0
+    }
+    fn tick(&mut self) {}
+    fn note(&mut self, _: u32, _: u32) {}
+}
+
+#[test]
+fn idle_look_reads_the_engine_state_and_the_activity_epoch() {
+    let mut state = plan_state(BOOT_RUNG, false, false);
+    state.idle_after_ms = 5_000;
+    let engine = 2 | 0x20;
+    let mut host = IdleHost {
+        device_info: vec![engine],
+        failed: false,
+        gr_status: Some(0),
+        pending: Some(0),
+        engine_status: 0,
+    };
+    // The first activity epoch is the baseline, as in the hold.
+    assert!(!idle_look(&mut state, &mut host, 7));
+    assert!(!idle_look(&mut state, &mut host, 7));
+    // A changed RM activity epoch is work.
+    assert!(idle_look(&mut state, &mut host, 8));
+    // The GR status word (0x400700): bit 0 busy, a PRI fault/all-ones word or a failed read is
+    // work.
+    for busy in [Some(1), Some(u32::MAX), Some(0xbad0_0000), Some(0xbadf_1100), None] {
+        host.gr_status = busy;
+        assert!(idle_look(&mut state, &mut host, 8), "{busy:?}");
+    }
+    host.gr_status = Some(0);
+    // The GR activity-pending word (0x40060c): the same fail-closed cases.
+    for busy in [Some(1), Some(u32::MAX), Some(0xbad0_0000), None] {
+        host.pending = busy;
+        assert!(idle_look(&mut state, &mut host, 8), "{busy:?}");
+    }
+    host.pending = Some(0);
+    // An engine busy/context-switching, or an unreadable register is work.
+    host.engine_status = 0x0000_e005;
+    assert!(idle_look(&mut state, &mut host, 8));
+    host.engine_status = 0;
+    assert!(!idle_look(&mut state, &mut host, 8));
+
+    // No engine listed, or an unreadable device-info table: never idle.
+    for failed in [false, true] {
+        let mut state = plan_state(BOOT_RUNG, false, false);
+        state.idle_after_ms = 5_000;
+        let mut host = IdleHost {
+            device_info: Vec::new(),
+            failed,
+            gr_status: Some(0),
+            pending: Some(0),
+            engine_status: 0,
+        };
+        assert!(idle_look(&mut state, &mut host, 0));
+    }
+}
+
+#[test]
+fn plan_state_and_hold_stay_small() {
+    // The kernel stack gate (make modules) bounds every kernel function's stack; `Hold` is a
+    // local in `Plan::new` and is copied into `PlanState`.
+    assert!(core::mem::size_of::<Hold>() <= 256);
+    assert!(core::mem::size_of::<PlanState>() <= 320);
 }
