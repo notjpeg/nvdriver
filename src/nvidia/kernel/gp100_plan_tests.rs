@@ -37,7 +37,15 @@ fn plan_state(boot: usize, pwr_cap: bool, reading_fresh: bool) -> PlanState {
         hold,
         pwr_cap,
         reading_fresh,
+        rails_plan: false,
     }
+}
+
+/// A plan state with the derived-rail opt-in (`gp100_plan_rails`) on or off.
+fn plan_state_rails(boot: usize, rails_plan: bool) -> PlanState {
+    let mut state = plan_state(boot, false, false);
+    state.rails_plan = rails_plan;
+    state
 }
 
 struct FakePath {
@@ -716,13 +724,83 @@ fn fuse_card_path<'a, H: Host>(
         rom,
         // SAFETY: `ClockPlan` holds integer fields only, so all-zero is a valid value.
         clock_plan: unsafe { core::mem::zeroed() },
+        // SAFETY: `ClockProgram` holds integer fields only, so all-zero is a valid value.
+        gpc_program: Box::leak(Box::new(unsafe { core::mem::zeroed() })),
         voltage,
         // SAFETY: `Rails` holds integer voltage device fields only.
         rails: unsafe { core::mem::zeroed() },
         // SAFETY: `Boot` holds integer clock and rail arrays only.
         boot: unsafe { core::mem::zeroed() },
+        rails_plan: false,
         temperature: Some(Temperature::from_celsius(25).unwrap()),
     }
+}
+
+#[test]
+fn derived_rails_opt_in_raises_the_boot_rung_clamp() {
+    let top = gp100_app_clock::FREQUENCIES[gp100_app_clock::FREQUENCIES.len() - 1];
+    let view = PlanView {
+        app_clock: AppClock {
+            requested_mhz2: top,
+            enabled: true,
+        },
+        cap_mw: None,
+    };
+    // Off: the boot-rung clamp holds; no move above boot.
+    let mut state = plan_state_rails(0, false);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 0);
+    assert!(path.moves.is_empty());
+    // On: the target above boot is selected and handed to the move path; the
+    // kernel path derives and validates its rails.
+    let mut state = plan_state_rails(0, true);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    assert_eq!(decision.target, 3);
+    assert_eq!(decision.move_to, 3);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(path.moves, [(3, 2_227_000, BOOT_UV)]);
+    assert_eq!(state.hold.held(), 3);
+}
+
+#[test]
+fn derived_rails_proof_refusal_fails_closed_without_a_move() {
+    // With `gp100_plan_rails` on, a refused live fuse read still fails closed:
+    // the move is refused with note `0xfd000002`, no derived target is
+    // attempted and there is no fallback to the boot rails.
+    let rom = live_fuse_fixture_rom();
+    let mut session = Session::default();
+    let mut transport = Transport::default();
+    let mut host = RecordingHost::erroring(0x214a8);
+    // SAFETY: all-zero is a valid blank `VoltageTables`; the fuse read refuses before use.
+    let voltage = unsafe { core::mem::zeroed::<VoltageTables>() };
+    let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+    path.rails_plan = true;
+    let outcome = path.move_to(2, 1_594_000, BOOT_UV);
+    assert_eq!(outcome, MoveOutcome::Refused);
+    assert!(host.notes.contains(&(NOTE_GP100_PLAN_MOVE, 0xfd00_0002)));
+    assert!(!host.notes.iter().any(|&(_, v)| v == 0xfe00_0002));
+    assert_eq!(host.reads, vec![0x214a8]);
+
+    // The same table through the hold loop: the refused move blocks the rung
+    // and the card stays at boot.
+    let mut state = plan_state_rails(BOOT_RUNG, true);
+    let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+    path.rails_plan = true;
+    let view = PlanView {
+        app_clock: AppClock {
+            requested_mhz2: 1_594,
+            enabled: true,
+        },
+        cap_mw: None,
+    };
+    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    assert_eq!(decision.move_outcome, 2);
+    assert_eq!(decision.move_to, 2);
+    assert_eq!(state.hold.held(), BOOT_RUNG as u16);
+    assert!(!state.hold.guard_trip());
 }
 
 #[test]

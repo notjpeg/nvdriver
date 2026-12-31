@@ -2816,6 +2816,9 @@ bool nv_rs_gp100_pmu_survey(void) { return fixture_gp100_pmu_survey; }
 static bool fixture_gp100_plan;
 void fixture_gp100_plan_set(bool on) { fixture_gp100_plan = on; }
 bool nv_rs_gp100_plan(void) { return fixture_gp100_plan; }
+static bool fixture_gp100_plan_rails;
+void fixture_gp100_plan_rails_set(bool on) { fixture_gp100_plan_rails = on; }
+bool nv_rs_gp100_plan_rails(void) { return fixture_gp100_plan_rails; }
 static bool fixture_gp100_pwr_cap;
 void fixture_gp100_pwr_cap_set(bool on) { fixture_gp100_pwr_cap = on; }
 bool nv_rs_gp100_pwr_cap(void) { return fixture_gp100_pwr_cap; }

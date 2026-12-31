@@ -23,10 +23,11 @@
 //! first [`Refusal`] and no partial plan. `[U]` Stock's exact target-selection
 //! rule and `EQU_QUADRATIC_FXP` remain unestablished.
 //!
-//! The module reads no register, sends no PMU request, writes no voltage and
-//! has no live caller. The `gp100_plan` hold loop keeps its measured boot rails
-//! and boot-rung clamp; a derived target must not be wired into a live move
-//! without hardware validation.
+//! The module reads no register, sends no PMU request and writes no voltage.
+//! [`derive_rung_target`] is the opt-in kernel plan path's single-rung entry
+//! (`gp100_plan_rails=1`); with that parameter off the `gp100_plan` hold loop
+//! keeps its measured boot rails and boot-rung clamp. A derived target is not
+//! hardware-validated yet.
 
 use super::{
     gp100_clock_curve::{target_rails_raw, units_from_range, CurveMap, Refusal},
@@ -99,17 +100,9 @@ impl PlanTargets {
     }
 }
 
-/// Derive the full per-rung target rail plan for `plan` from the clock
-/// program's two VF roots and raw fuse words.
-///
-/// The curve units are proved with [`units_from_range`] for both VF roots
-/// against the plan's own GPC2CLK range (lowest and highest plan point) and
-/// must agree; the mapping is then proved with
-/// [`CurveMap::prove_equal_gpc_program`]. Every distinct rung of the plan's
-/// rung table gets one target from [`target_rails_raw`], so the whole plan is
-/// refused if any rung fails the VFE curve, rail-limit or policy checks or a
-/// fuse variable is missing.
-pub fn derive_plan_targets(
+/// Prove the clock program's curve units and VF-root equality over the plan's
+/// GPC2CLK range from raw fuse words only; any refusal fails closed.
+fn prove_gpc_program(
     plan: &ClockPlan,
     vfe: &Vfe<'_>,
     voltage: &VoltageTables,
@@ -117,15 +110,7 @@ pub fn derive_plan_targets(
     temperature: Temperature,
     raw_fuses: &[Option<u32>; MAX_VARIABLES],
     program: &ClockProgram,
-) -> Result<PlanTargets, Refusal> {
-    let mut rungs = [[0u32; 4]; MAX_PLAN_RUNGS + 1];
-    let count = fill_rungs(plan, &mut rungs);
-    if count == 0 {
-        return Err(Refusal::NoRungs);
-    }
-    if count > MAX_PLAN_RUNGS {
-        return Err(Refusal::TooManyRungs);
-    }
+) -> Result<CurveMap, Refusal> {
     for index in 0..vfe.variable_count() as u8 {
         if vfe
             .variable(index)
@@ -167,15 +152,64 @@ pub fn derive_plan_targets(
             second_root: roots[1],
         });
     }
-    let curves = CurveMap::prove_equal_gpc_program(
-        program,
+    CurveMap::prove_equal_gpc_program(program, vfe, voltage, rails, temperature, fuses, units[0])
+}
+
+/// Derive the validated split-rail target for one plan rung `gpc2_khz` from
+/// raw fuse words and the card's GPC master program. The unit range, root
+/// equality and target validation are [`derive_plan_targets`]'s; only the one
+/// target is materialised, so no per-rung plan is built.
+pub fn derive_rung_target(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    raw_fuses: &[Option<u32>; MAX_VARIABLES],
+    program: &ClockProgram,
+    gpc2_khz: u32,
+) -> Result<Target, Refusal> {
+    let curves = prove_gpc_program(plan, vfe, voltage, rails, temperature, raw_fuses, program)?;
+    target_rails_raw(
+        plan,
         vfe,
         voltage,
         rails,
         temperature,
-        fuses,
-        units[0],
-    )?;
+        raw_fuses,
+        curves,
+        gpc2_khz,
+    )
+}
+
+/// Derive the full per-rung target rail plan for `plan` from the clock
+/// program's two VF roots and raw fuse words.
+///
+/// The curve units are proved with [`units_from_range`] for both VF roots
+/// against the plan's own GPC2CLK range (lowest and highest plan point) and
+/// must agree; the mapping is then proved with
+/// [`CurveMap::prove_equal_gpc_program`]. Every distinct rung of the plan's
+/// rung table gets one target from [`target_rails_raw`], so the whole plan is
+/// refused if any rung fails the VFE curve, rail-limit or policy checks or a
+/// fuse variable is missing.
+pub fn derive_plan_targets(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    raw_fuses: &[Option<u32>; MAX_VARIABLES],
+    program: &ClockProgram,
+) -> Result<PlanTargets, Refusal> {
+    let mut rungs = [[0u32; 4]; MAX_PLAN_RUNGS + 1];
+    let count = fill_rungs(plan, &mut rungs);
+    if count == 0 {
+        return Err(Refusal::NoRungs);
+    }
+    if count > MAX_PLAN_RUNGS {
+        return Err(Refusal::TooManyRungs);
+    }
+    let curves = prove_gpc_program(plan, vfe, voltage, rails, temperature, raw_fuses, program)?;
     let mut entries = [EMPTY_RUNG; MAX_PLAN_RUNGS];
     for (index, rung) in rungs[..count].iter().enumerate() {
         let target = target_rails_raw(

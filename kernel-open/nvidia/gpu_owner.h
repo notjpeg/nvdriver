@@ -49,6 +49,7 @@ bool nv_rs_gp100_signed_gr(void);
 bool nv_rs_gp100_pmu_i2c(void);
 bool nv_rs_gp100_pmu_survey(void);
 bool nv_rs_gp100_plan(void);
+bool nv_rs_gp100_plan_rails(void);
 bool nv_rs_gp100_pwr_cap(void);
 unsigned int nv_rs_gp100_cilp(void);
 /* gp100_signed_gr, src/nvidia/kernel/gp100_signed_gr.rs: 0, or why the PMU firmware must not run again

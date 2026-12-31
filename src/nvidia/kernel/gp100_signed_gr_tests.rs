@@ -23,6 +23,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
     safe fn fixture_gp100_pmu_survey_set(on: bool);
     safe fn fixture_gp100_plan_set(on: bool);
+    safe fn fixture_gp100_plan_rails_set(on: bool);
     safe fn fixture_gp100_pwr_cap_set(on: bool);
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
@@ -488,15 +489,21 @@ fn the_pmu_survey_option_is_read_from_the_module_parameter() {
 #[test]
 fn the_plan_and_power_cap_options_are_read_from_the_module_parameters() {
     assert!(!plan_enabled());
+    assert!(!plan_rails_enabled());
     assert!(!power_cap_enabled());
     fixture_gp100_plan_set(true);
     let _restore_plan = Restore(|| fixture_gp100_plan_set(false));
     assert!(plan_enabled());
+    assert!(!plan_rails_enabled());
     assert!(!power_cap_enabled());
+    fixture_gp100_plan_rails_set(true);
+    let _restore_rails = Restore(|| fixture_gp100_plan_rails_set(false));
+    assert!(plan_rails_enabled());
     fixture_gp100_pwr_cap_set(true);
     let _restore_cap = Restore(|| fixture_gp100_pwr_cap_set(false));
     assert!(power_cap_enabled());
     assert!(plan_enabled());
+    assert!(plan_rails_enabled());
 }
 
 #[test]

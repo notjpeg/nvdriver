@@ -175,6 +175,69 @@ fn gp100_rail_plan_derives_monotonic_targets_for_p100_plan() {
 }
 
 #[test]
+fn gp100_rail_plan_derives_single_rung_target_from_proven_program() {
+    let image = plan_image();
+    let plan = p100_plan();
+    let raw = live_words();
+    let program = gpc_program([LOGIC_ROOT, SRAM_ROOT]);
+    let top = plan.point_khz(u32::MAX)[0];
+    let derived = derive(&image, &plan, temp(TEST_KC), &raw, &program).unwrap();
+    let expected = *derived.as_slice().last().unwrap();
+    let single = with_tables(&image, |vfe, voltage| {
+        let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+        derive_rung_target(
+            &plan,
+            vfe,
+            voltage,
+            &rails,
+            temp(TEST_KC),
+            &raw,
+            &program,
+            top,
+        )
+    })
+    .unwrap();
+    assert_eq!(single, expected.target);
+    assert_eq!(single.gpc2_khz, top);
+    assert_eq!(single.rails_uv, expected.target.rails_uv);
+    // A missing raw fuse refuses before the unit and mapping proofs run.
+    let missing = with_tables(&image, |vfe, voltage| {
+        let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+        derive_rung_target(
+            &plan,
+            vfe,
+            voltage,
+            &rails,
+            temp(TEST_KC),
+            &[None; MAX_VARIABLES],
+            &program,
+            top,
+        )
+    });
+    assert_eq!(missing, Err(Refusal::MissingRawFuse(1)));
+    // A proof failure (the two roots disagree at an exact grid voltage) also
+    // refuses the single-rung entry.
+    let mismatched = ranged_image([810.0, 2657.0], 0.0025, [810.0, 2657.0], 0.0026);
+    let result = with_tables(&mismatched, |vfe, voltage| {
+        let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+        derive_rung_target(
+            &plan,
+            vfe,
+            voltage,
+            &rails,
+            temp(TEST_KC),
+            &raw,
+            &program,
+            top,
+        )
+    });
+    assert!(
+        matches!(result, Err(Refusal::CurveMismatch { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn gp100_rail_plan_refuses_mismatched_roots_and_units() {
     let plan = p100_plan();
     let raw = live_words();

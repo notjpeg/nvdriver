@@ -358,8 +358,12 @@ MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (1
 bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
 static bool gp100_plan;
 module_param(gp100_plan, bool, 0400);
-MODULE_PARM_DESC(gp100_plan, "Opt in to the Tesla P100 (10de:15f8) application clock plan over the running signed PMU session and its guarded P100 clock/voltage move path (needs gp100_signed_gr=1; direct VOLT/CLK RPC path only, no unproven VOLT/THERM/CLK board-table upload; holds the measured boot rail voltages and never moves above the measured boot rung (no rail-raise path); bounded 4.5 s arrival watch per move; not validated on hardware yet; default: 0)");
+MODULE_PARM_DESC(gp100_plan, "Opt in to the Tesla P100 (10de:15f8) application clock plan over the running signed PMU session and its guarded P100 clock/voltage move path (needs gp100_signed_gr=1; direct VOLT/CLK RPC path only, no unproven VOLT/THERM/CLK board-table upload; by default holds the measured boot rail voltages and never moves above the measured boot rung (no rail-raise path), while the gp100_plan_rails=1 opt-in may target a higher rung with proven derived rails and refuses fail-closed otherwise; bounded 4.5 s arrival watch per move; not validated on hardware yet; default: 0)");
 bool nv_rs_gp100_plan(void) { return gp100_plan; }
+static bool gp100_plan_rails;
+module_param(gp100_plan_rails, bool, 0400);
+MODULE_PARM_DESC(gp100_plan_rails, "Opt in to derived per-rung rail targets for the Tesla P100 (10de:15f8) application clock plan (needs gp100_plan=1; inert without it; proves the card's GPC master program curve units and VF-root equality over the plan range from live fuse words and derives the validated split-rail target for each move target at the live temperature, refusing the move fail-closed on any proof or validation failure; moves may then target a rung above the measured boot rung, while boot restore keeps the measured boot rails; no hardware validation yet; default: 0)");
+bool nv_rs_gp100_plan_rails(void) { return gp100_plan_rails; }
 static bool gp100_pwr_cap;
 module_param(gp100_pwr_cap, bool, 0400);
 MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power cap governor (needs gp100_plan=1, gp100_signed_gr=1, a live board-power poll reading and the guarded move path; enforces -pl as a clock-rung ceiling never below the floor rung, never writes a power-limit or voltage register; default: 0)");

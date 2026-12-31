@@ -38,6 +38,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         owner = OWNER.read_text(encoding="utf-8")
         for name, accessor in (
             ("gp100_plan", "bool nv_rs_gp100_plan(void) { return gp100_plan; }"),
+            ("gp100_plan_rails", "bool nv_rs_gp100_plan_rails(void) { return gp100_plan_rails; }"),
             ("gp100_pwr_cap", "bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }"),
         ):
             self.assertIn(f"static bool {name};\nmodule_param({name}, bool, 0400);", owner)
@@ -45,6 +46,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
             self.assertIn(accessor, owner)
         header = HEADER.read_text(encoding="utf-8")
         self.assertIn("bool nv_rs_gp100_plan(void);", header)
+        self.assertIn("bool nv_rs_gp100_plan_rails(void);", header)
         self.assertIn("bool nv_rs_gp100_pwr_cap(void);", header)
 
         # The RM controls that the plan gates stay administrator-only (flags 0x44).
@@ -57,15 +59,17 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
             self.assertIn(line, table)
 
         ffi = FFI.read_text(encoding="utf-8")
-        for name in ("gp100_plan", "gp100_pwr_cap"):
+        for name in ("gp100_plan", "gp100_plan_rails", "gp100_pwr_cap"):
             self.assertIn(f"void fixture_{name}_set(bool on)", ffi)
             self.assertIn(f"bool nv_rs_{name}(void) {{ return fixture_{name}; }}", ffi)
         tests = KERNEL_TESTS.read_text(encoding="utf-8")
         self.assertIn("fixture_gp100_plan_set(on: bool)", tests)
+        self.assertIn("fixture_gp100_plan_rails_set(on: bool)", tests)
         self.assertIn("fixture_gp100_pwr_cap_set(on: bool)", tests)
 
         docs = DOCS.read_text(encoding="utf-8")
         self.assertIn("`gp100_plan=0`", docs)
+        self.assertIn("`gp100_plan_rails=0`", docs)
         self.assertIn("`gp100_pwr_cap=0`", docs)
         self.assertIn("read-only `0400`", docs)
         self.assertIn("TableSetup::None", docs)
@@ -92,6 +96,10 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         self.assertIn("pub fn move_card_fused<", move)
 
         tests = PLAN_TESTS.read_text(encoding="utf-8")
+        self.assertIn("derive_rung_target(", plan)
+        self.assertIn("0xfe00_0002", plan)
+        self.assertIn("fn derived_rails_opt_in_raises_the_boot_rung_clamp", tests)
+        self.assertIn("fn derived_rails_proof_refusal_fails_closed_without_a_move", tests)
         self.assertIn("fn live_fuses_refused_hold_the_move_and_trip", tests)
         self.assertIn("fn live_fuses_success_reads_each_vfe_fuse_register_once", tests)
         self.assertIn("fn a_disabled_or_unstarted_plan_reads_no_fuse_registers", tests)
@@ -100,6 +108,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         owner = OWNER.read_text(encoding="utf-8")
         accessors = (
             "bool nv_rs_gp100_plan(void) { return gp100_plan; }",
+            "bool nv_rs_gp100_plan_rails(void) { return gp100_plan_rails; }",
             "bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }",
         )
         for accessor in accessors:
@@ -109,14 +118,19 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
                 "#include <assert.h>",
                 "#include <stdbool.h>",
                 "static bool gp100_plan;",
+                "static bool gp100_plan_rails;",
                 "static bool gp100_pwr_cap;",
                 *accessors,
                 "int main(void) {",
                 "    assert(!nv_rs_gp100_plan());",
+                "    assert(!nv_rs_gp100_plan_rails());",
                 "    assert(!nv_rs_gp100_pwr_cap());",
                 "    gp100_plan = true;",
                 "    assert(nv_rs_gp100_plan());",
+                "    assert(!nv_rs_gp100_plan_rails());",
                 "    assert(!nv_rs_gp100_pwr_cap());",
+                "    gp100_plan_rails = true;",
+                "    assert(nv_rs_gp100_plan_rails());",
                 "    gp100_pwr_cap = true;",
                 "    assert(nv_rs_gp100_plan());",
                 "    assert(nv_rs_gp100_pwr_cap());",

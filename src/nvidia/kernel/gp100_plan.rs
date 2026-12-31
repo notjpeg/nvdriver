@@ -16,14 +16,19 @@
 //! passed or returned by value on this path. A read error, a PRI-fault/all-ones word, an
 //! unmapped, conflicting or reserved field or a missing word refuses the start or the move and is
 //! never satisfied from the VBIOS defaults; the boot-rung clamp and measured boot rails are
-//! unchanged. With the plan off no plan is built and no fuse register is read. The checked-live
-//! curve derivation (`gp100_clock_curve::target_rails_checked_live`) stays unwired: moves still
-//! target the measured boot rails, so this is the fuse source only. (Stock divergence SD-262.)
+//! unchanged. With the plan off no plan is built and no fuse register is read. With the opt-in
+//! `gp100_plan_rails=1` each move proves the card's GPC master clock program from those live
+//! fuses (`gp100_rail_plan::derive_rung_target`: units over the plan's range, VF-root equality
+//! over both rail grids) and derives the validated target rails for the target rung at the live
+//! temperature; any refusal fails closed and the move never falls back to the boot rails.
+//! (Stock divergence SD-262.)
 //!
-//! Moves hold the measured boot rail voltages; no per-card voltage ladder or curve is stored.
-//! There is no rail-raise path: a move never targets a rung above the measured boot rung, so an
-//! application clock request or governor step-up above it stays at the boot rung and only equal
-//! or lower rungs are reached. A move or restore goes through the write session's
+//! With `gp100_plan_rails=0` (default) moves hold the measured boot rail voltages; no per-card
+//! voltage ladder or curve is stored and no move targets a rung above the measured boot rung, so
+//! an application clock request or governor step-up above it stays at the boot rung and only
+//! equal or lower rungs are reached. With `gp100_plan_rails=1` a move may target a higher rung
+//! once its derived rails are proven; a restore always returns to the measured boot rails. A
+//! move or restore goes through the write session's
 //! `VoltageGuard`; a guard trip, session distrust or an unready retained transport stops every
 //! further move and leaves the plan not ready. Teardown restores the boot point before the
 //! caller shuts the retained transport down and stops the PMU; while a restore failed and the
@@ -46,13 +51,14 @@ use nv_rs_core::gpu::{
         TableSetup,
     },
     gp100_clock_plan::ClockPlan,
-    gp100_clock_tables::ClockTables,
+    gp100_clock_tables::{ClockProgram, ClockTables},
     gp100_operating_point::{Arrival, Rails, MESSAGE_BYTES, RAILS},
     gp100_perf_tables::{Pstates, Thermal, Vfe, MAX_VARIABLES},
     gp100_plan::{
         self, fill_rungs, Hold, HoldDecision, HoldInput, MoveOutcome, MovePath, RuntimeStatus,
         MAX_RUNGS,
     },
+    gp100_rail_plan::derive_rung_target,
     gp100_rail_target::{self, Target, Temperature},
     gp100_secure_boot::{Host, Session},
     gp100_vbios_tables::Gp100Rom,
@@ -143,20 +149,22 @@ pub(crate) struct Plan {
     card: PlanCard,
 }
 
-/// The state of one plan: the heap rung table, the hold state, the power-cap enable and the
-/// board-power poll freshness.
+/// The state of one plan: the heap rung table, the hold state, the power-cap enable, the
+/// derived-rail opt-in and the board-power poll freshness.
 struct PlanState {
     rungs: Heap<Rungs>,
     rung_count: u8,
     hold: Hold,
     pwr_cap: bool,
     reading_fresh: bool,
+    rails_plan: bool,
 }
 
 /// The card-side data of one plan: the parsed tables, rails and boot point used to build the
 /// guarded move path.
 struct PlanCard {
     clock_plan: ClockPlan,
+    gpc_program: ClockProgram,
     voltage: Heap<VoltageTables>,
     rails: Rails,
     boot: Boot,
@@ -213,6 +221,7 @@ impl PlanState {
             };
         }
         let count = usize::from(self.rung_count);
+        self.hold.allow_above_boot(self.rails_plan);
         let input = HoldInput {
             app_clock: view.app_clock,
             cap_mw: view.cap_mw,
@@ -244,6 +253,7 @@ impl Plan {
         temperature: Temperature,
         pwr_cap: bool,
         reading_fresh: bool,
+        rails_plan: bool,
     ) -> Result<Heap<Self>, PlanRefusal> {
         let gp100rom = Gp100Rom::new(rom).map_err(|_| PlanRefusal::Tables(1))?;
         // SAFETY: `ClockTables`, `Pstates` and `VoltageTables` hold only integer fields and
@@ -336,7 +346,9 @@ impl Plan {
             core::ptr::addr_of_mut!((*plan).state.hold).write(hold);
             core::ptr::addr_of_mut!((*plan).state.pwr_cap).write(pwr_cap);
             core::ptr::addr_of_mut!((*plan).state.reading_fresh).write(reading_fresh);
+            core::ptr::addr_of_mut!((*plan).state.rails_plan).write(rails_plan);
             core::ptr::addr_of_mut!((*plan).card.clock_plan).write(clock_plan);
+            core::ptr::addr_of_mut!((*plan).card.gpc_program).write(*clock_plan.gpc_program());
             core::ptr::addr_of_mut!((*plan).card.voltage).write(voltage);
             core::ptr::addr_of_mut!((*plan).card.rails).write(rails);
             core::ptr::addr_of_mut!((*plan).card.boot).write(boot);
@@ -391,9 +403,11 @@ impl Plan {
             host,
             rom,
             clock_plan: card.clock_plan,
+            gpc_program: &card.gpc_program,
             voltage: card.voltage.as_ref(),
             rails: card.rails,
             boot: card.boot,
+            rails_plan: state.rails_plan,
             temperature,
         };
         state.tick(
@@ -423,9 +437,11 @@ impl Plan {
             host,
             rom,
             clock_plan: card.clock_plan,
+            gpc_program: &card.gpc_program,
             voltage: card.voltage.as_ref(),
             rails: card.rails,
             boot: card.boot,
+            rails_plan: state.rails_plan,
             temperature: None,
         };
         state.restore(&mut path)
@@ -439,6 +455,8 @@ impl Plan {
         let card = PlanCard {
             // SAFETY: `ClockPlan` holds integer fields only, so all-zero is a valid value.
             clock_plan: unsafe { core::mem::zeroed() },
+            // SAFETY: `ClockProgram` holds integer fields only, so all-zero is a valid value.
+            gpc_program: unsafe { core::mem::zeroed() },
             // SAFETY: all-zero is a valid blank `VoltageTables` (integer fields and `None`
             // devices, the same blank value `Plan::new` parses into).
             voltage: unsafe { Heap::<VoltageTables>::zeroed() }?,
@@ -470,9 +488,11 @@ struct CardPath<'a, H: Host> {
     host: &'a mut H,
     rom: &'a [u8],
     clock_plan: ClockPlan,
+    gpc_program: &'a ClockProgram,
     voltage: &'a VoltageTables,
     rails: Rails,
     boot: Boot,
+    rails_plan: bool,
     temperature: Option<Temperature>,
 }
 
@@ -509,9 +529,29 @@ impl<H: Host> MovePath for CardPath<'_, H> {
             self.host.note(NOTE_GP100_PLAN_MOVE, 0xfd00_0002);
             return MoveOutcome::Refused;
         }
-        let target = Target {
-            gpc2_khz,
-            rails_uv,
+        let target = if self.rails_plan {
+            // Opt-in derived rails (`gp100_plan_rails`): prove the card's GPC program
+            // and derive the validated target rails for this rung at the live
+            // temperature/fuses. Any refusal fails closed; the boot rails are never a
+            // fallback here.
+            match derive_rung_target(
+                &self.clock_plan,
+                &vfe,
+                self.voltage,
+                &self.rails,
+                temperature,
+                &fuses,
+                self.gpc_program,
+                gpc2_khz,
+            ) {
+                Ok(target) => target,
+                Err(_) => {
+                    self.host.note(NOTE_GP100_PLAN_MOVE, 0xfe00_0002);
+                    return MoveOutcome::Refused;
+                }
+            }
+        } else {
+            Target { gpc2_khz, rails_uv }
         };
         match move_card_fused(
             self.session,
