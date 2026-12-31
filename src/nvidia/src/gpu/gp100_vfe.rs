@@ -80,8 +80,9 @@ pub enum Refusal {
     /// A `COMPARE` equation's operator is not 0 (equal), 1 (at least) or 2
     /// (greater than).
     Compare(u8),
-    /// An equation range or coefficient is NaN or infinite, or its lower limit
-    /// is above its upper limit (equation index).
+    /// A coefficient is NaN or infinite, a range limit is NaN, or a range's
+    /// lower limit is above its upper limit (equation index). Infinite range
+    /// limits saturate instead.
     Range(u8),
     /// Integer or fixed-point arithmetic left the representable range.
     Overflow,
@@ -313,7 +314,7 @@ fn order_fixed(x: i64, bits: u32) -> Ordering {
 /// An equation coefficient as Q16.16; a value outside the fixed-point range is
 /// refused rather than silently clamped.
 fn float(bits: u32, equation: u8) -> Result<i64, Refusal> {
-    if float_is_nan(bits) {
+    if bits & 0x7f80_0000 == 0x7f80_0000 {
         return Err(Refusal::Range(equation));
     }
     let (value, overflow) = scale_bits(bits, i128::from(ONE), 0);
@@ -862,8 +863,9 @@ mod tests {
 
     #[test]
     fn gp100_vfe_refuses_infinite_coefficients() {
-        // A quadratic whose linear coefficient is +inf, evaluated at temp 0, so
+        // Equation 12 has a linear coefficient of +inf, evaluated at temp 0, so
         // the product with the coefficient would be 0 and silently pass.
+        // Equation 13 has a +inf constant.
         let mut equations = base_equations().to_vec();
         equations.push(quadratic(
             0,
@@ -872,15 +874,21 @@ mod tests {
             [0.0, f32::INFINITY, 0.0],
             2,
         ));
+        equations.push(quadratic(
+            0,
+            NO_EQUATION,
+            [0.0, 1_200_000.0],
+            [f32::INFINITY, 0.0, 0.0],
+            2,
+        ));
         let mut image = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
         install_voltage(&mut image);
         install_vfe_with(&mut image, &equations);
         with_tables(&image, |vfe, _| {
-            assert_eq!(
-                evaluate_uv(vfe, 12, &Inputs::new(0, 800_000)),
-                Err(Refusal::Range(12))
-            );
+            let inputs = Inputs::new(0, 800_000);
+            assert_eq!(evaluate_uv(vfe, 12, &inputs), Err(Refusal::Range(12)));
+            assert_eq!(evaluate_uv(vfe, 13, &inputs), Err(Refusal::Range(13)));
         });
     }
 
