@@ -141,6 +141,7 @@ pub mod gp100_pmu_vf_status;
 pub mod gp100_pmu_volt_therm_clk;
 pub mod gp100_power_cap;
 pub mod gp100_power_sensor;
+pub mod gp100_rail_plan;
 pub mod gp100_rail_target;
 #[cfg(test)]
 mod gp100_rails_rom_tests;

@@ -95,7 +95,7 @@ use super::{
     gp100_clock_plan::ClockPlan,
     gp100_clock_tables::ClockProgram,
     gp100_operating_point::{Point, Rails, RAILS},
-    gp100_perf_tables::{Vfe, MAX_VARIABLES},
+    gp100_perf_tables::{Vfe, MAX_VARIABLES, VAR_SENSED_FUSE},
     gp100_rail_target::{self, fill_fuses, FusePolicy, Target, Temperature, Validated},
     gp100_vfe::{self, Inputs, Limits, Refusal as VfeRefusal},
     gp100_vfe_fuses::{decode_fuses, DecodedFuses},
@@ -476,6 +476,9 @@ pub enum Refusal {
         low_q16: i64,
         high_q16: i64,
     },
+    /// The two VF roots of a clock program proved different output units, so
+    /// no single [`CurveUnits`] can describe the map.
+    UnitsDisagree { first_root: u8, second_root: u8 },
     /// The boot self-check found a curve outside the tolerance around the
     /// measured boot clock at the measured boot rail.
     BootCurve {
@@ -498,6 +501,11 @@ pub enum Refusal {
     /// A `VAR_SENSED_FUSE` variable has no raw word in the checked-live
     /// `FusePolicy::Raw` (VFE variable index).
     MissingRawFuse(u8),
+    /// The plan has more distinct rungs than the fixed per-rung plan cap
+    /// ([`crate::gpu::gp100_rail_plan::MAX_PLAN_RUNGS`]).
+    TooManyRungs,
+    /// The plan's rung table was empty, so no target could be derived.
+    NoRungs,
     /// The caller-supplied fuse descriptors disagree with a fresh
     /// `gp100_vfe_fuses` decode of this VFE table (first differing variable).
     UnprovenFuse(u8),
@@ -701,12 +709,42 @@ pub fn target_rails(
     let [logic, sram] = curves.curves();
     let logic_min = scan_curve(vfe, voltage, rails, temperature, fuses, logic, clock_khz)?;
     let sram_min = scan_curve(vfe, voltage, rails, temperature, fuses, sram, clock_khz)?;
+    let (target, validated) = search_pairs(
+        voltage,
+        rails,
+        curves,
+        logic_min,
+        sram_min,
+        gpc2_khz,
+        |target| gp100_rail_target::validate(plan, vfe, voltage, rails, temperature, fuses, target),
+    )?;
+    Ok(DerivedTarget {
+        target,
+        curve_min_uv: [logic_min, sram_min],
+        curves,
+        validated,
+    })
+}
 
+/// Search the LOGIC/SRAM grid pairs `(logic >= logic_min, sram >= sram_min)`
+/// in ascending LOGIC then SRAM order and return the first pair whose `check`
+/// accepts it, together with the check's value. The first validator refusal is
+/// kept as [`Refusal::Validation`] when no pair passes, else
+/// [`Refusal::NoFeasiblePair`].
+fn search_pairs<V>(
+    voltage: &VoltageTables,
+    rails: &Rails,
+    curves: CurveMap,
+    logic_min: u32,
+    sram_min: u32,
+    gpc2_khz: u32,
+    mut check: impl FnMut(Target) -> Result<V, gp100_rail_target::Refusal>,
+) -> Result<(Target, V), Refusal> {
+    let [logic, sram] = curves.curves();
     let logic_device = rail_device(voltage, logic.rail)?;
     let sram_device = rail_device(voltage, sram.rail)?;
     let logic_high = rail_high_uv(logic_device, rails, logic.rail)?;
     let sram_high = rail_high_uv(sram_device, rails, sram.rail)?;
-
     let mut first_refusal = None;
     let mut logic_grid = RailGrid::new(logic_device, logic.rail)?;
     while let Some(logic_uv) = logic_grid.next_uv(logic_min, logic_high) {
@@ -716,16 +754,8 @@ pub fn target_rails(
                 gpc2_khz,
                 rails_uv: [logic_uv, sram_uv],
             };
-            match gp100_rail_target::validate(plan, vfe, voltage, rails, temperature, fuses, target)
-            {
-                Ok(validated) => {
-                    return Ok(DerivedTarget {
-                        target,
-                        curve_min_uv: [logic_min, sram_min],
-                        curves,
-                        validated,
-                    });
-                }
+            match check(target) {
+                Ok(value) => return Ok((target, value)),
                 Err(refusal) => {
                     if first_refusal.is_none() {
                         first_refusal = Some(refusal);
@@ -735,6 +765,80 @@ pub fn target_rails(
         }
     }
     Err(first_refusal.map_or(Refusal::NoFeasiblePair, Refusal::Validation))
+}
+
+/// Refuse a raw fuse set unless every `VAR_SENSED_FUSE` variable in the table
+/// has a raw word.
+fn require_raw_fuses(
+    vfe: &Vfe<'_>,
+    raw_fuses: &[Option<u32>; MAX_VARIABLES],
+) -> Result<(), Refusal> {
+    for index in 0..vfe.variable_count() as u8 {
+        if vfe
+            .variable(index)
+            .is_some_and(|variable| variable[0] == VAR_SENSED_FUSE)
+            && raw_fuses[usize::from(index)].is_none()
+        {
+            return Err(Refusal::MissingRawFuse(index));
+        }
+    }
+    Ok(())
+}
+
+/// Derive the split-rail target for a requested P0 GPC2CLK from raw fuse words
+/// only and validate it through [`gp100_rail_target::validate_point_raw`].
+///
+/// Preconditions, refused rather than guessed:
+/// - Every `VAR_SENSED_FUSE` variable in the table must carry a raw word
+///   ([`Refusal::MissingRawFuse`]); [`FusePolicy::Defaults`] is never used or
+///   constructed here.
+/// - `curves` is an explicit proven [`CurveMap`]; this entry never derives a
+///   mapping from a clock program ([`CurveMap::from_gpc_program`] still
+///   refuses) and never checks a boot point.
+///
+/// The curve scan, pair search and rail/policy validation are [`target_rails`]'s
+/// with the raw words; only the validated [`Target`] is returned so no
+/// [`Validated`] limit table is materialised.
+pub fn target_rails_raw(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    raw_fuses: &[Option<u32>; MAX_VARIABLES],
+    curves: CurveMap,
+    gpc2_khz: u32,
+) -> Result<Target, Refusal> {
+    require_raw_fuses(vfe, raw_fuses)?;
+    let [clock_khz, ..] = plan.point_khz(gpc2_khz);
+    if clock_khz == 0 {
+        return Err(Refusal::Clock);
+    }
+    let fuses = FusePolicy::Raw(*raw_fuses);
+    let [logic, sram] = curves.curves();
+    let logic_min = scan_curve(vfe, voltage, rails, temperature, fuses, logic, clock_khz)?;
+    let sram_min = scan_curve(vfe, voltage, rails, temperature, fuses, sram, clock_khz)?;
+    let (target, ()) = search_pairs(
+        voltage,
+        rails,
+        curves,
+        logic_min,
+        sram_min,
+        gpc2_khz,
+        |target| {
+            gp100_rail_target::validate_point_raw(
+                plan,
+                vfe,
+                voltage,
+                rails,
+                temperature,
+                raw_fuses,
+                target,
+            )
+            .map(|_| ())
+        },
+    )?;
+    Ok(target)
 }
 
 /// Checked-live derivation of the split-rail target for a requested P0
