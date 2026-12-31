@@ -21,6 +21,8 @@ RMAPI_NODE = ROOT / "src/nvidia/kernel/rmapi_node.rs"
 CONTROL_TABLE = ROOT / "src/nvidia/src/rmapi/control_table.rs"
 FFI = ROOT / "tests/kernel-unit/ffi.c"
 KERNEL_TESTS = ROOT / "src/nvidia/kernel/gp100_signed_gr_tests.rs"
+PLAN_TESTS = ROOT / "src/nvidia/kernel/gp100_plan_tests.rs"
+CORE_MOVE = ROOT / "src/nvidia/src/gpu/gp100_clock_move.rs"
 DOCS = ROOT / "docs/MODULE_PARAMETERS.md"
 DIVERGENCES = ROOT / "docs/STOCK_DIVERGENCES.md"
 BRINGUP = ROOT / "docs/GPU_BRINGUP_GUIDE.md"
@@ -75,6 +77,24 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         bringup = BRINGUP.read_text(encoding="utf-8")
         for note in ("`4c470029`", "`4c47002a`", "`4c47002b`"):
             self.assertIn(note, bringup)
+
+    def test_live_fuses_feed_validation_only_when_plan_enabled(self) -> None:
+        plan = PLAN.read_text(encoding="utf-8")
+        self.assertIn("gp100_vfe_fuses::read_live_fuses", plan)
+        self.assertIn("PlanRefusal::Snapshot(7)", plan)
+        self.assertIn("0xfd00_0002", plan)
+        self.assertIn("move_card_fused(", plan)
+        self.assertNotIn("move_card_defaults", plan)
+        self.assertNotIn("validate_defaults", plan)
+        self.assertNotIn("target_rails_checked_live(", plan)
+
+        move = CORE_MOVE.read_text(encoding="utf-8")
+        self.assertIn("pub fn move_card_fused<", move)
+
+        tests = PLAN_TESTS.read_text(encoding="utf-8")
+        self.assertIn("fn live_fuses_refused_hold_the_move_and_trip", tests)
+        self.assertIn("fn live_fuses_success_reads_each_vfe_fuse_register_once", tests)
+        self.assertIn("fn a_disabled_or_unstarted_plan_reads_no_fuse_registers", tests)
 
     def test_c_accessors_default_false_and_toggle(self) -> None:
         owner = OWNER.read_text(encoding="utf-8")

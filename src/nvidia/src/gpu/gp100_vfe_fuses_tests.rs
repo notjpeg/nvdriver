@@ -187,6 +187,27 @@ fn gp100_vfe_fuses_decodes_reads_and_caches_registers() {
 }
 
 #[test]
+fn gp100_vfe_fuses_refuses_decoder_level_unknown_field() {
+    // An extra VFIELD row for the unmapped id 0x20 lets the VFE parser accept a
+    // variable naming it, so the refusal must come from the decoder
+    // (`MissingFuse`), not from the parser.
+    let rom = make_image(vec![fuse_variable(0x20, 0x08, 0)], |rom, _| {
+        // Extend the field table (count byte at header +2) with one row for 0x20
+        // reusing register index 0 and a 1-bit field at bit 0.
+        let fields_at = u16::from_le_bytes([rom[0x1f0], rom[0x1f1]]) as usize;
+        let count = usize::from(rom[fields_at + 2]);
+        let desc = vfield_desc(0, 0, 0);
+        let row = fields_at + 3 + count * 3;
+        rom[row] = 0x20;
+        rom[row + 1..row + 3].copy_from_slice(&desc.to_le_bytes());
+        rom[fields_at + 2] = (count + 1) as u8;
+    });
+    with_vfe(&rom, |vfe| {
+        assert_eq!(decode_fuses(vfe).unwrap_err(), Refusal::MissingFuse(1));
+    });
+}
+
+#[test]
 fn gp100_vfe_fuses_shared_register_read_once_and_signed_wrap() {
     // var1 uses 0x0e (reg 0x216ec, bits 2:0, signed); var2 uses 0x0f
     // (reg 0x216ec, bits 7:4, unsigned). One register, one read.
@@ -353,6 +374,91 @@ fn gp100_vfe_fuses_refuses_pri_read_error_and_bad_hand_field() {
             decoded.read_policy(|_| Ok(0)),
             Err(Refusal::InvalidField { field: 0x07 })
         );
+    });
+}
+
+#[test]
+fn gp100_vfe_fuses_into_matches_the_policy_read_word_for_word() {
+    // The in-place read is the kernel path's fuse source: it must fill the
+    // same words, read each distinct register once and refuse identically.
+    let rom = make_image(
+        vec![
+            fuse_variable(0x07, 0x08, 0),
+            fuse_variable(0x0e, 0x0f, 2),
+            fuse_variable(0x0b, 0x07, 0),
+        ],
+        |_, _| {},
+    );
+    with_vfe(&rom, |vfe| {
+        let answer = |register: u32| match register {
+            0x214a8 => 3,
+            0x212ac => 5,
+            0x216ec => 0b1110 | (5 << 4),
+            other => panic!("unexpected register {other:#x}"),
+        };
+        let mut reads: Vec<u32> = Vec::new();
+        let mut words = [None; MAX_VARIABLES];
+        read_live_fuses_into(
+            vfe,
+            |register| {
+                reads.push(register);
+                Ok(answer(register))
+            },
+            &mut words,
+        )
+        .unwrap();
+        assert_eq!(reads, vec![0x214a8, 0x216ec, 0x212ac]);
+        let FusePolicy::Raw(policy) =
+            read_live_fuses(vfe, |register| Ok(answer(register))).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(words, policy);
+        assert_eq!(words[0], None);
+        assert_eq!(words[1], Some(3));
+        assert_eq!(words[2], Some(0xffff_fffe));
+        assert_eq!(words[3], Some(5));
+
+        // The same refusals as the decode-then-read form.
+        for bad in [0xbad0_0000u32, u32::MAX] {
+            assert_eq!(
+                read_live_fuses_into(vfe, |_| Ok(bad), &mut words),
+                Err(Refusal::PriFault {
+                    register: 0x214a8,
+                    word: bad
+                })
+            );
+        }
+        assert_eq!(
+            read_live_fuses_into(vfe, |_| Err(NvStatus::INVALID_ARGUMENT), &mut words),
+            Err(Refusal::Read {
+                register: 0x214a8,
+                status: NvStatus::INVALID_ARGUMENT
+            })
+        );
+    });
+
+    // A refused table is refused before any register is read.
+    let rom = make_image(vec![fuse_variable(0x07, 0x07, 0)], |_, _| {});
+    with_vfe(&rom, |vfe| {
+        let mut words = [None; MAX_VARIABLES];
+        let mut reads = 0;
+        assert_eq!(
+            read_live_fuses_into(
+                vfe,
+                |_| {
+                    reads += 1;
+                    Ok(0)
+                },
+                &mut words,
+            ),
+            Err(Refusal::UnprovenFuse {
+                variable: 1,
+                field: 0x07
+            })
+        );
+        assert_eq!(reads, 0);
+        assert_eq!(words, [None; MAX_VARIABLES]);
     });
 }
 

@@ -7,6 +7,19 @@
 //! Readiness uses the direct VOLT/CLK RPC path (`TableSetup::None`) and refuses any caller that
 //! would need the unproven VOLT/THERM/CLK board-table encoders (`TableSetup::Required`).
 //!
+//! An enabled plan (`gp100_plan=1`) validates its boot point and every move target against the
+//! card's live [`gp100_vfe_fuses`] read ([`gp100_vfe_fuses::read_live_fuses_into`]): each
+//! distinct fuse value register named by the VFE `VAR_SENSED_FUSE` variables is read once
+//! through the checked host `read32` (the proven GP100 fuse map in `gp100_pmu_tables::FUSE`,
+//! range `0x21000..0x22000`; no BAR0 sweep and no write). The words are read into a stack array
+//! and borrowed by `gp100_rail_target::validate_point_raw`, so no fuse policy or limit table is
+//! passed or returned by value on this path. A read error, a PRI-fault/all-ones word, an
+//! unmapped, conflicting or reserved field or a missing word refuses the start or the move and is
+//! never satisfied from the VBIOS defaults; the boot-rung clamp and measured boot rails are
+//! unchanged. With the plan off no plan is built and no fuse register is read. The checked-live
+//! curve derivation (`gp100_clock_curve::target_rails_checked_live`) stays unwired: moves still
+//! target the measured boot rails, so this is the fuse source only. (Stock divergence SD-262.)
+//!
 //! Moves hold the measured boot rail voltages; no per-card voltage ladder or curve is stored.
 //! There is no rail-raise path: a move never targets a rung above the measured boot rung, so an
 //! application clock request or governor step-up above it stays at the boot rung and only equal
@@ -28,14 +41,14 @@ use core::mem::MaybeUninit;
 use nv_rs_core::gpu::{
     gp100_app_clock::AppClock,
     gp100_clock_move::{
-        self, boot_from_snapshot, move_card_defaults, plan_from_parsed, read_boot_snapshot,
+        self, boot_from_snapshot, move_card_fused, plan_from_parsed, read_boot_snapshot,
         restore_card_boot_parts, Boot, NotReady, Position, Restore, SnapshotError, TableRefusal,
         TableSetup,
     },
     gp100_clock_plan::ClockPlan,
     gp100_clock_tables::ClockTables,
     gp100_operating_point::{Arrival, Rails, MESSAGE_BYTES, RAILS},
-    gp100_perf_tables::{Pstates, Thermal, Vfe},
+    gp100_perf_tables::{Pstates, Thermal, Vfe, MAX_VARIABLES},
     gp100_plan::{
         self, fill_rungs, Hold, HoldDecision, HoldInput, MoveOutcome, MovePath, RuntimeStatus,
         MAX_RUNGS,
@@ -43,6 +56,7 @@ use nv_rs_core::gpu::{
     gp100_rail_target::{self, Target, Temperature},
     gp100_secure_boot::{Host, Session},
     gp100_vbios_tables::Gp100Rom,
+    gp100_vfe_fuses::read_live_fuses_into,
     gp100_voltage::VoltageTables,
     pmu_fbq::Transport,
     thermal_power::{temperature_register, DieSensor},
@@ -79,7 +93,7 @@ pub(crate) enum PlanRefusal {
     /// 4 table encoders (unproven board-table uploads).
     Readiness(u8),
     /// The boot snapshot or its validation was refused: 1 not ready, 2 reply, 3 rail, 4 clock
-    /// reply, 5 clock mismatch, 6 rail-target validation.
+    /// reply, 5 clock mismatch, 6 rail-target validation, 7 live fuse read of the VFE variables.
     Snapshot(u8),
     /// The die temperature did not read in 1..=125 C.
     Temperature,
@@ -285,12 +299,19 @@ impl Plan {
             gpc2_khz: boot.point().clocks_khz()[0],
             rails_uv: boot.point().rails_uv(),
         };
-        let validated = gp100_rail_target::validate_defaults(
+        // An enabled plan validates against the card's live fuses only. The reads are the
+        // proven GP100 fuse value registers (read once each by `read_live_fuses_into`); any
+        // refusal fails closed and the VBIOS defaults are never substituted.
+        let mut fuses = [None; MAX_VARIABLES];
+        read_live_fuses_into(&vfe, |register| host.read32(register), &mut fuses)
+            .map_err(|_| PlanRefusal::Snapshot(7))?;
+        let validated = gp100_rail_target::validate_point_raw(
             &clock_plan,
             &vfe,
             voltage.as_ref(),
             &rails,
             temperature,
+            &fuses,
             boot_target,
         )
         .map_err(|_| PlanRefusal::Snapshot(6))?;
@@ -482,11 +503,17 @@ impl<H: Host> MovePath for CardPath<'_, H> {
         let Ok(vfe) = Vfe::from_rom(&gp100rom, &thermal) else {
             return MoveOutcome::Refused;
         };
+        let mut fuses = [None; MAX_VARIABLES];
+        if read_live_fuses_into(&vfe, |register| self.host.read32(register), &mut fuses).is_err() {
+            // Fail closed: no move, and never fall back to the VBIOS defaults.
+            self.host.note(NOTE_GP100_PLAN_MOVE, 0xfd00_0002);
+            return MoveOutcome::Refused;
+        }
         let target = Target {
             gpc2_khz,
             rails_uv,
         };
-        match move_card_defaults(
+        match move_card_fused(
             self.session,
             self.transport,
             self.host,
@@ -495,6 +522,7 @@ impl<H: Host> MovePath for CardPath<'_, H> {
             &vfe,
             &self.rails,
             temperature,
+            &fuses,
             target,
             message.get(),
         ) {
