@@ -12,7 +12,11 @@
 //! - Temperature outside 1..=125 C, or a PRI-fault `0x20460` sensor word.
 //! - Any VFE rail limit or policy delta equation that fails to evaluate
 //!   (`MissingFuse`, `QuadraticFxp`, `Overflow`, `Range`, ...), or a required
-//!   equation that the voltage tables do not name.
+//!   equation that the voltage tables do not name. The boot-limit slot is the
+//!   one exception: its value is never compared against a target, and `[A]` on
+//!   P100 the rail boot roots are type-4 `EQU_QUADRATIC_FXP` records that the
+//!   PMU upload path also skips, so only a `QuadraticFxp` boot refusal is
+//!   tolerated there.
 //! - A rail voltage outside its `VoltageDevice` minimum or maximum, above the
 //!   caller's [`Rails`] limit, or one the regulator cannot make exactly.
 //! - A rail voltage below its VFE Vmin or above its reliability or over-voltage
@@ -391,7 +395,20 @@ fn check_limits(rail: u8, uv: u32, limits: &RailLimits) -> Result<(), Refusal> {
     }
     let reliability_uv = required_limit(rail, Limit::Reliability, limits.reliability_uv)?;
     let over_voltage_uv = required_limit(rail, Limit::OverVoltage, limits.over_voltage_uv)?;
-    let _boot_uv = required_limit(rail, Limit::Boot, limits.boot_uv)?;
+    // `[A]` The P100 rail boot roots are type-4 `EQU_QUADRATIC_FXP` records that
+    // the PMU upload path also skips, and no target is compared against the
+    // boot limit: tolerate only that refusal on the boot slot.
+    match limits.boot_uv {
+        None => {
+            return Err(Refusal::MissingLimit {
+                rail,
+                limit: Limit::Boot,
+            })
+        }
+        Some(Err(VfeRefusal::QuadraticFxp(_))) => {}
+        Some(Err(error)) => return Err(Refusal::Vfe(error)),
+        Some(Ok(_)) => {}
+    }
     let vmin_uv = required_limit(rail, Limit::Vmin, limits.vmin_uv)?;
     let target = i64::from(uv);
     if target < vmin_uv {
@@ -956,6 +973,52 @@ mod tests {
                 })
             );
         });
+    }
+
+    #[test]
+    fn gp100_rail_target_tolerates_only_boot_quadratic_fxp() {
+        // A type-4 boot reference does not block: the boot limit is never
+        // compared against a target and the PMU upload path skips it too.
+        let mut boot_fxp = fixture_image();
+        for rail in 0..RAILS {
+            let at = rail_record(&mut boot_fxp, rail);
+            boot_fxp.rom[at + 8] = 9;
+        }
+        with_tables(&boot_fxp, |vfe, voltage| {
+            let rails = rails(voltage, u32::MAX);
+            let validated = validate(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(25),
+                FusePolicy::Defaults,
+                target(810_000, HIGH_UV),
+            )
+            .unwrap();
+            for rail in &validated.limits().rails {
+                assert_eq!(rail.boot_uv, Some(Err(VfeRefusal::QuadraticFxp(9))));
+                assert_eq!(rail.reliability_uv, Some(Ok(1_068_750)));
+            }
+        });
+
+        // A missing boot equation cannot be represented: the rail table parser
+        // requires every rail VFE index except alternate reliability and margin.
+
+        // Reliability, over-voltage and Vmin type-4 refusals still refuse.
+        for slot in [4usize, 6, 9] {
+            let mut fxp = fixture_image();
+            let at = rail_record(&mut fxp, 0);
+            fxp.rom[at + slot] = 9;
+            with_tables(&fxp, |vfe, voltage| {
+                let rails = rails(voltage, u32::MAX);
+                assert_eq!(
+                    check(vfe, voltage, &rails, 25, FusePolicy::Defaults, HIGH_UV),
+                    Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9))),
+                    "slot {slot}"
+                );
+            });
+        }
     }
 
     #[test]
