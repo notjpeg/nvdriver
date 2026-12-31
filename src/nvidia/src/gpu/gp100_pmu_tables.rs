@@ -2177,3 +2177,7 @@ pub fn copy_out_byte(mask: u32, count: u16, i: usize) -> u8 {
 #[cfg(test)]
 #[path = "gp100_pmu_tables_tests.rs"]
 mod tests;
+
+/// The synthetic P100 VBIOS fixture shared with sibling upload tests.
+#[cfg(test)]
+pub(crate) use tests::Image;
