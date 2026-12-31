@@ -58,6 +58,16 @@
 //!   tolerance before a target is derived (a short prediction and a 2x-vs-1x
 //!   unit over-prediction both fail). It is explicit (`None` skips it; `Some`
 //!   checks it) and does not guess the measured point.
+//! - Checked-live entry: [`target_rails_checked_live`] is the only entry a
+//!   live caller may use. It requires [`FusePolicy::Raw`] words read through
+//!   the proven `gp100_vfe_fuses` descriptors (the caller passes that
+//!   provider's [`DecodedFuses`]; the entry re-decodes and compares it),
+//!   every fuse variable present, a mandatory two-sided [`BootCheck`] with an
+//!   explicit tolerance, and a validated [`Temperature`] (1..=125 C).
+//!   `FusePolicy::Defaults` refuses as [`Refusal::DefaultFuses`], a missing
+//!   raw word as [`Refusal::MissingRawFuse`]. The permissive [`target_rails`]
+//!   (`Defaults` allowed, boot check optional) remains for synthetic tests
+//!   and real-ROM diagnostics only.
 //!
 //! Not established by this tree: the VF-entry-to-rail mapping, curve units,
 //! live fuse words, the `EQU_QUADRATIC_FXP` format and stock's exact
@@ -68,9 +78,10 @@ use super::{
     gp100_clock_plan::ClockPlan,
     gp100_clock_tables::ClockProgram,
     gp100_operating_point::{Point, Rails, RAILS},
-    gp100_perf_tables::Vfe,
+    gp100_perf_tables::{Vfe, MAX_VARIABLES},
     gp100_rail_target::{self, fill_fuses, FusePolicy, Target, Temperature, Validated},
     gp100_vfe::{self, Inputs, Limits, Refusal as VfeRefusal},
+    gp100_vfe_fuses::{decode_fuses, DecodedFuses},
     gp100_voltage::{
         VoltageDevice, VoltageTables, DEVICE_PSV, DEVICE_TYPE_1, DOMAIN_LOGIC, DOMAIN_SRAM,
     },
@@ -297,6 +308,18 @@ pub enum Refusal {
     Validation(gp100_rail_target::Refusal),
     /// No LOGIC/SRAM grid pair existed to validate.
     NoFeasiblePair,
+    /// The checked-live entry was given [`FusePolicy::Defaults`] (VBIOS
+    /// default fuse words); live derivation requires raw words read through
+    /// the proven fuse descriptors.
+    DefaultFuses,
+    /// A `VAR_SENSED_FUSE` variable has no raw word in the checked-live
+    /// `FusePolicy::Raw` (VFE variable index).
+    MissingRawFuse(u8),
+    /// The caller-supplied fuse descriptors disagree with a fresh
+    /// `gp100_vfe_fuses` decode of this VFE table (first differing variable).
+    UnprovenFuse(u8),
+    /// The VFE fuse variables could not be decoded to proven descriptors.
+    Fuses(crate::gpu::gp100_vfe_fuses::Refusal),
 }
 
 fn rail_index(rail: u8) -> Result<usize, Refusal> {
@@ -460,6 +483,10 @@ pub fn curve_grid_uv(
 /// kHz units, at `temperature` and `fuses`, and return it only after
 /// [`gp100_rail_target::validate`] accepts it.
 ///
+/// Diagnostic/synthetic entry: [`FusePolicy::Defaults`] and `boot: None` are
+/// accepted here for tests and ROM diagnostics. Live derivation must use
+/// [`target_rails_checked_live`].
+///
 /// The curves are evaluated for the plan's GPC2CLK for `gpc2_khz`
 /// (`plan.point_khz(gpc2_khz)[0]`), so `0` and `u32::MAX` select the plan's
 /// lowest and highest rungs as in [`gp100_rail_target::validate`].
@@ -524,6 +551,75 @@ pub fn target_rails(
     Err(first_refusal.map_or(Refusal::NoFeasiblePair, Refusal::Validation))
 }
 
+/// Checked-live derivation of the split-rail target for a requested P0
+/// GPC2CLK: the only entry a live caller may use. Pure: it reads no register,
+/// sends no PMU message and writes no voltage, and it has no live caller yet;
+/// the `gp100_plan` hold loop keeps its measured boot-rung clamp.
+///
+/// Preconditions, refused rather than guessed:
+///
+/// - `fuses` must be [`FusePolicy::Raw`]; [`FusePolicy::Defaults`] refuses as
+///   [`Refusal::DefaultFuses`] (VBIOS default words reproduce the reference
+///   card, not this one).
+/// - `decoded` must be the `gp100_vfe_fuses` decode of this same `vfe` table:
+///   a fresh [`decode_fuses`] must succeed and equal it, else
+///   [`Refusal::UnprovenFuse`] / [`Refusal::Fuses`]. Every `VAR_SENSED_FUSE`
+///   variable in the table must carry a raw word, else
+///   [`Refusal::MissingRawFuse`]; no default substitution is made, so a fuse
+///   no reached equation uses is still refused (strict live presence).
+/// - `boot` is mandatory and two-sided: both curves must predict the measured
+///   boot GPC2CLK at the measured boot rails within `boot.tolerance_khz`
+///   (an under- and an over-prediction both refuse as
+///   [`Refusal::BootCurve`]). `temperature` is the validated 1..=125 C input.
+/// - `curves` is an explicit proven [`CurveMap`]; this entry never derives a
+///   mapping from a clock program ([`CurveMap::from_gpc_program`] still
+///   refuses) and never uses a `gain_equation` fallback.
+///
+/// Derivation, monotonicity, grid and [`gp100_rail_target::validate`] are then
+/// exactly [`target_rails`]'s.
+pub fn target_rails_checked_live(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    decoded: DecodedFuses,
+    curves: CurveMap,
+    gpc2_khz: u32,
+    boot: BootCheck,
+) -> Result<DerivedTarget, Refusal> {
+    let FusePolicy::Raw(words) = fuses else {
+        return Err(Refusal::DefaultFuses);
+    };
+    let fresh = decode_fuses(vfe).map_err(Refusal::Fuses)?;
+    if fresh != decoded {
+        let variable = (0..MAX_VARIABLES as u8)
+            .find(|&index| fresh.variable(index) != decoded.variable(index));
+        return Err(match variable {
+            Some(variable) => Refusal::UnprovenFuse(variable),
+            None => Refusal::UnprovenFuse(u8::MAX),
+        });
+    }
+    for variable in fresh.iter() {
+        if words[usize::from(variable.index)].is_none() {
+            return Err(Refusal::MissingRawFuse(variable.index));
+        }
+    }
+    curves.check_boot(vfe, temperature, fuses, boot)?;
+    target_rails(
+        plan,
+        vfe,
+        voltage,
+        rails,
+        temperature,
+        fuses,
+        curves,
+        gpc2_khz,
+        Some(boot),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -532,9 +628,10 @@ mod tests {
     use super::super::gp100_clock_tables::{ClockProgram, SlaveEntry, VfEntry, MASTER_RATIO};
     use super::super::gp100_perf_tables::MAX_VARIABLES;
     use super::super::gp100_rail_target::{Limit as TargetLimit, Refusal as TargetRefusal};
-    use super::super::gp100_vbios_tables::fixture::Image;
+    use super::super::gp100_vbios_tables::fixture::{table, Image, PERF};
     use super::super::gp100_vbios_tables::{Gp100Rom, Gp100Tables};
     use super::super::gp100_vfe::tests::{equation_at, fixture_image, quadratic, with_tables};
+    use super::super::gp100_vfe_fuses::decode_fuses;
     use super::super::gp100_voltage::tests::{remove_device, set_device_kind};
     use super::*;
     use std::vec::Vec;
@@ -781,6 +878,44 @@ mod tests {
         .unwrap();
         assert_eq!(derived.curve_min_uv, [800_000, 1_000_000]);
         assert_eq!(derived.target().rails_uv, [818_750, 1_000_000]);
+    }
+
+    /// Raw words matching the fixture fuse defaults (variable 1 = 2,
+    /// variable 4 = -2 as u32 words): same value as `Defaults`, but live.
+    fn live_words() -> [Option<u32>; MAX_VARIABLES] {
+        let mut words = [None; MAX_VARIABLES];
+        words[1] = Some(2);
+        words[4] = Some(0xffff_fffe);
+        words
+    }
+
+    /// Install the proven GP100 VFIELD descriptors (field ids 7/8 with their
+    /// registers) on a fixture ROM, so `decode_fuses` succeeds on its fuse
+    /// variables (ids 7/8 at variables 1 and 4).
+    fn install_proven_fields(image: &mut Image) {
+        let mut fields = Vec::new();
+        for (index, &(id, word, _)) in super::super::gp100_pmu_tables::FUSE.iter().enumerate() {
+            let width = ((word >> 8) & 0xff) as u16;
+            let lo = (word & 0xff) as u16;
+            let desc = ((index as u16) << 10) | ((width - 1) << 5) | lo;
+            let mut row = [0u8; 3];
+            row[0] = id;
+            row[1..3].copy_from_slice(&desc.to_le_bytes());
+            fields.push(row);
+        }
+        let field_rows: Vec<&[u8]> = fields.iter().map(|r| &r[..]).collect();
+        let at = image.put(&table(&[0x10, 3, fields.len() as u8], &field_rows));
+        image.virtual_pointer(0, at);
+        let mut registers = Vec::new();
+        for &(_, _, register) in super::super::gp100_pmu_tables::FUSE.iter() {
+            let mut row = [0u8; 13];
+            row[0] = 0x34;
+            row[1..5].copy_from_slice(&register.to_le_bytes());
+            registers.push(row);
+        }
+        let reg_rows: Vec<&[u8]> = registers.iter().map(|r| &r[..]).collect();
+        let at = image.put(&table(&[0x10, 13, registers.len() as u8], &reg_rows));
+        image.virtual_pointer(2, at);
     }
 
     fn rail_target_device(voltage: &VoltageTables, rail: usize) -> &VoltageDevice {
@@ -1223,6 +1358,393 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gp100_clock_curve_checked_live_happy_paths() {
+        // Curves 2x MHz = uV / 1000: predicted 2x kHz equals the rail voltage.
+        let mut image = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut image);
+        let boot = BootCheck {
+            rails_uv: [812_500, 812_500],
+            gpc2_khz: TEST_GPC2_KHZ,
+            tolerance_khz: 2_500,
+        };
+        let raw_live = FusePolicy::Raw(live_words());
+
+        // Mhz2x happy path: same target as the synthetic `target_rails` test.
+        let derived = with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            target_rails_checked_live(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                raw_live,
+                decoded,
+                curves(CurveUnits::Mhz2x),
+                TEST_GPC2_KHZ,
+                boot,
+            )
+        })
+        .unwrap();
+        assert_eq!(derived.curve_min_uv, [812_500, 812_500]);
+        assert_eq!(derived.target().rails_uv, [812_500, 812_500]);
+        assert_eq!(derived.target().gpc2_khz, TEST_GPC2_KHZ);
+        assert_eq!(
+            derived.point().clocks_khz(),
+            [810_000, 1_544_000, 1_544_000, 1_670_000]
+        );
+
+        // Mhz1x happy path: curves return uV/2000 (1x MHz of half the rate),
+        // so over the wider grid the same 810_000 kHz target is reached at
+        // 810_000 uV on each rail (predicted 2x kHz = uV).
+        let mut one_x = curve_image((0.0005, 0.0), (0.0005, 0.0));
+        install_proven_fields(&mut one_x);
+        let boot_one_x = BootCheck {
+            rails_uv: [812_500, 812_500],
+            gpc2_khz: TEST_GPC2_KHZ,
+            tolerance_khz: 2_500,
+        };
+        let derived = with_tables(&one_x, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            target_rails_checked_live(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                raw_live,
+                decoded,
+                curves(CurveUnits::Mhz1x),
+                TEST_GPC2_KHZ,
+                boot_one_x,
+            )
+        })
+        .unwrap();
+        assert_eq!(derived.curve_min_uv, [812_500, 812_500]);
+        assert_eq!(derived.target().rails_uv, [812_500, 812_500]);
+    }
+
+    #[test]
+    fn gp100_clock_curve_checked_live_refuses_defaults_and_missing_raw() {
+        let mut image = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut image);
+        let boot = BootCheck {
+            rails_uv: [812_500, 812_500],
+            gpc2_khz: TEST_GPC2_KHZ,
+            tolerance_khz: 2_500,
+        };
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            let call_live = |fuses, decoded| {
+                target_rails_checked_live(
+                    &p100_plan(),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    fuses,
+                    decoded,
+                    curves(CurveUnits::Mhz2x),
+                    TEST_GPC2_KHZ,
+                    boot,
+                )
+            };
+            assert_eq!(
+                call_live(FusePolicy::Defaults, decoded),
+                Err(Refusal::DefaultFuses)
+            );
+            assert_eq!(
+                call_live(FusePolicy::Raw([None; MAX_VARIABLES]), decoded),
+                Err(Refusal::MissingRawFuse(1))
+            );
+            let mut partial = [None; MAX_VARIABLES];
+            partial[1] = Some(2);
+            assert_eq!(
+                call_live(FusePolicy::Raw(partial), decoded),
+                Err(Refusal::MissingRawFuse(4))
+            );
+        });
+        let mut patched = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut patched);
+        let stale = with_tables(&patched, |vfe, _| decode_fuses(vfe).unwrap());
+        let vfe_at = PERF + 0x20;
+        let table_at =
+            u32::from_le_bytes(patched.rom[vfe_at..vfe_at + 4].try_into().unwrap()) as usize;
+        patched.rom[table_at + 7 + 4 * 0x19 + 10] = 0x07;
+        with_tables(&patched, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let result = target_rails_checked_live(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                FusePolicy::Raw(live_words()),
+                stale,
+                curves(CurveUnits::Mhz2x),
+                TEST_GPC2_KHZ,
+                boot,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(Refusal::UnprovenFuse(_)) | Err(Refusal::Fuses(_))
+                ),
+                "{result:?}"
+            );
+        });
+    }
+    #[test]
+    fn gp100_clock_curve_checked_live_boot_check_is_mandatory_and_two_sided() {
+        let mut image = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut image);
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            let call_live = |curve_map, boot| {
+                target_rails_checked_live(
+                    &p100_plan(),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Raw(live_words()),
+                    decoded,
+                    curve_map,
+                    TEST_GPC2_KHZ,
+                    boot,
+                )
+            };
+            // Under-prediction: boot rails below the curve for the boot clock.
+            assert_eq!(
+                call_live(
+                    curves(CurveUnits::Mhz2x),
+                    BootCheck {
+                        rails_uv: [800_000, 800_000],
+                        gpc2_khz: TEST_GPC2_KHZ,
+                        tolerance_khz: 5_000,
+                    },
+                ),
+                Err(Refusal::BootCurve {
+                    rail: RAIL_LOGIC,
+                    predicted_khz: 800_000,
+                    boot_khz: TEST_GPC2_KHZ,
+                })
+            );
+            // Over-prediction: a 2x curve stated as 1x predicts nearly twice
+            // the measured boot clock.
+            assert_eq!(
+                call_live(
+                    curves(CurveUnits::Mhz1x),
+                    BootCheck {
+                        rails_uv: [812_500, 812_500],
+                        gpc2_khz: TEST_GPC2_KHZ,
+                        tolerance_khz: 2_500,
+                    },
+                ),
+                Err(Refusal::BootCurve {
+                    rail: RAIL_LOGIC,
+                    predicted_khz: 1_625_000,
+                    boot_khz: TEST_GPC2_KHZ,
+                })
+            );
+            // Mandatory: the mandatory parameter has no `None` form; the
+            // permissive entry's `None` refusal is the type-level contrast
+            // (see `target_rails` tests). A zero-tolerance boot check on the
+            // exact point still passes.
+            assert!(call_live(
+                curves(CurveUnits::Mhz2x),
+                BootCheck {
+                    rails_uv: [810_000, 810_000],
+                    gpc2_khz: TEST_GPC2_KHZ,
+                    tolerance_khz: 0,
+                },
+            )
+            .is_ok());
+        });
+    }
+
+    #[test]
+    fn gp100_clock_curve_checked_live_propagates_vfe_and_no_feasible_pair() {
+        // EQU_QUADRATIC_FXP root propagates through the checked-live entry.
+        let mut fxp_image = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut fxp_image);
+        let fxp_curve = CurveMap::new(
+            ClockCurve::new(9, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap(),
+            ClockCurve::new(SRAM_ROOT, RAIL_SRAM, CurveUnits::Mhz2x).unwrap(),
+        )
+        .unwrap();
+        let boot = BootCheck {
+            rails_uv: [812_500, 812_500],
+            gpc2_khz: TEST_GPC2_KHZ,
+            tolerance_khz: 2_500,
+        };
+        with_tables(&fxp_image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            assert_eq!(
+                target_rails_checked_live(
+                    &p100_plan(),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Raw(live_words()),
+                    decoded,
+                    fxp_curve,
+                    TEST_GPC2_KHZ,
+                    boot,
+                ),
+                Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9)))
+            );
+        });
+
+        // Fused-product curve: both words present, strict check passes, curve evaluates (raw 0 fused is 0) -> Unreachable LOGIC.
+        let mut fused = fixture_image();
+        set_equation(
+            &mut fused,
+            LOGIC_ROOT,
+            &curve_equation(0.001, 0.0, PRODUCT_VARIABLE),
+        );
+        set_equation(
+            &mut fused,
+            SRAM_ROOT,
+            &curve_equation(0.001, 0.0, VOLTAGE_VARIABLE),
+        );
+        install_proven_fields(&mut fused);
+        let mut words = [None; MAX_VARIABLES];
+        words[1] = Some(0);
+        words[4] = Some(0);
+        with_tables(&fused, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            let boot = BootCheck {
+                rails_uv: [800_000, 800_000],
+                gpc2_khz: TEST_GPC2_KHZ,
+                tolerance_khz: 900_000,
+            };
+            let refusal = target_rails_checked_live(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                FusePolicy::Raw(words),
+                decoded,
+                curves(CurveUnits::Mhz2x),
+                TEST_GPC2_KHZ,
+                boot,
+            );
+            assert_eq!(
+                refusal,
+                Err(Refusal::Unreachable {
+                    rail: RAIL_LOGIC,
+                    target_khz: TEST_GPC2_KHZ
+                })
+            );
+        });
+        // No pair at all (caller LOGIC cap below both curve minima): the
+        // NoFeasiblePair diagnostic is preserved through the checked entry.
+        let mut capped = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut capped);
+        with_tables(&capped, |vfe, voltage| {
+            let rails = Rails::new(voltage, [800_000, u32::MAX]).unwrap();
+            let decoded = decode_fuses(vfe).unwrap();
+            assert_eq!(
+                target_rails_checked_live(
+                    &p100_plan(),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Raw(live_words()),
+                    decoded,
+                    curves(CurveUnits::Mhz2x),
+                    TEST_GPC2_KHZ,
+                    boot,
+                ),
+                Err(Refusal::Unreachable {
+                    rail: RAIL_LOGIC,
+                    target_khz: TEST_GPC2_KHZ,
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn gp100_clock_curve_checked_live_unproven_decode_refuses() {
+        let mut image = curve_image((0.001, 0.0), (0.001, 0.0));
+        install_proven_fields(&mut image);
+        let token = with_tables(&image, |vfe, _| decode_fuses(vfe).unwrap());
+        let base = u16::from_le_bytes([image.rom[0x1f0], image.rom[0x1f1]]) as usize;
+        let first = base + 3;
+        assert_eq!(image.rom[first], 0x07);
+        let mut desc = u16::from_le_bytes([image.rom[first + 1], image.rom[first + 2]]);
+        desc = (desc & !(0x1f << 5)) | (9 << 5);
+        image.rom[first + 1..first + 3].copy_from_slice(&desc.to_le_bytes());
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let boot = BootCheck {
+                rails_uv: [812_500, 812_500],
+                gpc2_khz: TEST_GPC2_KHZ,
+                tolerance_khz: 2_500,
+            };
+            assert_eq!(
+                target_rails_checked_live(
+                    &p100_plan(),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Raw(live_words()),
+                    token,
+                    curves(CurveUnits::Mhz2x),
+                    TEST_GPC2_KHZ,
+                    boot
+                ),
+                Err(Refusal::Fuses(
+                    super::super::gp100_vfe_fuses::Refusal::UnprovenFuse {
+                        variable: 1,
+                        field: 0x07
+                    }
+                ))
+            );
+        });
+    }
+    /// Assert no equation reachable from a used root is EQU_QUADRATIC_FXP
+    /// (walk next/MINMAX/COMPARE successors with a visited set).
+    fn assert_no_quadratic_fxp(card: &str, vfe: &Vfe<'_>, roots: &[u8]) {
+        use super::super::gp100_perf_tables::{EQU_COMPARE, EQU_MINMAX};
+        let mut visited = [false; 256];
+        let mut stack: Vec<u8> = roots.to_vec();
+        while let Some(index) = stack.pop() {
+            if index == 0xff || visited[usize::from(index)] {
+                continue;
+            }
+            visited[usize::from(index)] = true;
+            let Some(equation) = vfe.equation(index) else {
+                continue;
+            };
+            assert_ne!(
+                equation[0],
+                super::super::gp100_perf_tables::EQU_QUADRATIC_FXP,
+                "{card} used root reaches EQU_QUADRATIC_FXP at equation {index}"
+            );
+            stack.push(equation[2]);
+            if equation[0] == EQU_MINMAX {
+                stack.push(equation[0x0b]);
+                stack.push(equation[0x0c]);
+            }
+            if equation[0] == EQU_COMPARE {
+                stack.push(equation[0x0f]);
+                stack.push(equation[0x10]);
+            }
+        }
+    }
     // Real-ROM diagnostic tests. They skip cleanly when the P100 fixtures
     // are absent and never assert the unproven VF-entry-to-rail mapping or
     // curve units; they only print what each hypothesis gives.
@@ -1280,6 +1802,14 @@ mod tests {
         assert_eq!(program.kind, MASTER_RATIO, "{card}");
         let roots = [program.vf[0].vfe_equation, program.vf[1].vfe_equation];
         assert!(roots.iter().all(|&root| root != 0xff), "{card}");
+        assert_no_quadratic_fxp(card, &tables.vfe, &roots);
+        let fll_roots: Vec<u8> = tables
+            .clocks
+            .flls
+            .flls()
+            .map(|fll| fll.min_freq_vfe_equation)
+            .collect();
+        assert_no_quadratic_fxp(card, &tables.vfe, &fll_roots);
         let boot = [
             tables.voltage.rails()[0].boot_uv,
             tables.voltage.rails()[1].boot_uv,
