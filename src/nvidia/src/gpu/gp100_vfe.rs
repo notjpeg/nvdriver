@@ -45,6 +45,7 @@ use super::gp100_perf_tables::{
     VAR_PRODUCT, VAR_SENSED_FUSE, VAR_SENSED_TEMP, VAR_VOLTAGE,
 };
 use super::gp100_voltage::VoltageTables;
+use core::cmp::Ordering;
 
 const FRAC_BITS: u32 = 16;
 const ONE: i64 = 1 << FRAC_BITS;
@@ -79,8 +80,8 @@ pub enum Refusal {
     /// A `COMPARE` equation's operator is not 0 (equal), 1 (at least) or 2
     /// (greater than).
     Compare(u8),
-    /// An equation range or coefficient is NaN, or its lower limit is above
-    /// its upper limit (equation index).
+    /// An equation range or coefficient is NaN or infinite, or its lower limit
+    /// is above its upper limit (equation index).
     Range(u8),
     /// Integer or fixed-point arithmetic left the representable range.
     Overflow,
@@ -275,6 +276,40 @@ fn scale_bits(bits: u32, value: i128, shift: u32) -> (i64, bool) {
     }
 }
 
+/// Orders the Q16.16 value `x` against the IEEE single-precision `bits` without
+/// rounding `bits` to Q16.16 first. The caller has already excluded NaN.
+fn order_fixed(x: i64, bits: u32) -> Ordering {
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = i128::from(bits & 0x7f_ffff) | (i128::from(exponent != 0) << 23);
+    let signed = if bits >> 31 != 0 { -mantissa } else { mantissa };
+    let left = exponent.max(1) - 150 + FRAC_BITS as i32;
+    let x = i128::from(x);
+    if left >= 0 {
+        // The threshold times 2^16 is an integer; if it does not fit in i128
+        // its sign alone decides the order against any bounded `x`.
+        return match 1i128
+            .checked_shl(left as u32)
+            .and_then(|factor| signed.checked_mul(factor))
+        {
+            Some(threshold) => x.cmp(&threshold),
+            None if signed > 0 => Ordering::Less,
+            None => Ordering::Greater,
+        };
+    }
+    // The threshold times 2^16 is `signed / 2^right`. `floor` is its floor and
+    // `exact` says whether the division left no remainder.
+    let right = (-left) as u32;
+    let (floor, exact) = if right >= 127 {
+        (if signed < 0 { -1 } else { 0 }, signed == 0)
+    } else {
+        (signed >> right, signed & ((1i128 << right) - 1) == 0)
+    };
+    match x.cmp(&floor) {
+        Ordering::Equal if !exact => Ordering::Less,
+        other => other,
+    }
+}
+
 /// An equation coefficient as Q16.16; a value outside the fixed-point range is
 /// refused rather than silently clamped.
 fn float(bits: u32, equation: u8) -> Result<i64, Refusal> {
@@ -289,7 +324,7 @@ fn float(bits: u32, equation: u8) -> Result<i64, Refusal> {
 }
 
 fn scale(bits: u32, value: i128, shift: u32, equation: u8) -> Result<i64, Refusal> {
-    if float_is_nan(bits) {
+    if float_is_nan(bits) || bits & 0x7f80_0000 == 0x7f80_0000 {
         return Err(Refusal::Range(equation));
     }
     let (result, overflow) = scale_bits(bits, value, shift);
@@ -393,7 +428,7 @@ impl Eval<'_, '_> {
             let value = match equation[0] {
                 EQU_DISABLED => return Err(Refusal::Equation(next)),
                 EQU_QUADRATIC => {
-                    let x = i128::from(self.variable(equation[1], depth + 1)?);
+                    let x = i128::from(self.variable(equation[1], 0)?);
                     let square = x.checked_mul(x).ok_or(Refusal::Overflow)?;
                     let constant = float(crate::le::idx::u32(equation, 11), next)?;
                     let linear = scale(crate::le::idx::u32(equation, 15), x, 0, next)?;
@@ -412,12 +447,16 @@ impl Eval<'_, '_> {
                     }
                 }
                 EQU_COMPARE => {
-                    let x = self.variable(equation[1], depth + 1)?;
-                    let critical = float(crate::le::idx::u32(equation, 11), next)?;
+                    let x = self.variable(equation[1], 0)?;
+                    let critical = crate::le::idx::u32(equation, 11);
+                    if float_is_nan(critical) {
+                        return Err(Refusal::Range(next));
+                    }
+                    let order = order_fixed(x, critical);
                     let holds = match equation[17] & 7 {
-                        0 => x == critical,
-                        1 => x >= critical,
-                        2 => x > critical,
+                        0 => order == Ordering::Equal,
+                        1 => order != Ordering::Less,
+                        2 => order == Ordering::Greater,
                         op => return Err(Refusal::Compare(op)),
                     };
                     let branch = if holds { equation[15] } else { equation[16] };
@@ -822,6 +861,55 @@ mod tests {
     }
 
     #[test]
+    fn gp100_vfe_refuses_infinite_coefficients() {
+        // A quadratic whose linear coefficient is +inf, evaluated at temp 0, so
+        // the product with the coefficient would be 0 and silently pass.
+        let mut equations = base_equations().to_vec();
+        equations.push(quadratic(
+            0,
+            NO_EQUATION,
+            [0.0, 1_200_000.0],
+            [0.0, f32::INFINITY, 0.0],
+            2,
+        ));
+        let mut image = Image::new();
+        super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
+        install_voltage(&mut image);
+        install_vfe_with(&mut image, &equations);
+        with_tables(&image, |vfe, _| {
+            assert_eq!(
+                evaluate_uv(vfe, 12, &Inputs::new(0, 800_000)),
+                Err(Refusal::Range(12))
+            );
+        });
+    }
+
+    #[test]
+    fn gp100_vfe_compare_threshold_is_exact() {
+        // 0x41c80001 is 25 plus one ulp, which Q16.16 would truncate to 25. At
+        // 25 C the temperature is below the threshold; at 26 C it is above.
+        let mut equations = base_equations();
+        equations[7] = compare(
+            0,
+            1,
+            f32::from_bits(0x41c8_0001),
+            1,
+            3,
+            NO_EQUATION,
+            [0.0, 1_200_000.0],
+            2,
+        );
+        let mut image = Image::new();
+        super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
+        install_voltage(&mut image);
+        install_vfe_with(&mut image, &equations);
+        with_tables(&image, |vfe, _| {
+            assert_eq!(evaluate_uv(vfe, 7, &defaults(vfe, 25)), Ok(487_500));
+            assert_eq!(evaluate_uv(vfe, 7, &defaults(vfe, 26)), Ok(1_125_000));
+        });
+    }
+
+    #[test]
     fn gp100_vfe_refuses_overflow_and_work_limits() {
         // A huge constant coefficient is outside the fixed-point range.
         let mut huge = fixture_image();
@@ -870,6 +958,32 @@ mod tests {
             let inputs = defaults(vfe, 25);
             assert_eq!(evaluate_uv(vfe, first_deep, &inputs), Ok(1_125_000));
             assert_eq!(evaluate_uv(vfe, previous, &inputs), Err(Refusal::Work));
+        });
+
+        // Eight nested MINMAX levels put the quadratic leaf at equation depth 8.
+        // Its variable is read at depth 0, so the leaf still evaluates.
+        let mut boundary = Image::new();
+        super::super::gp100_perf_tables::tests::install(&mut boundary, 0x10);
+        install_voltage(&mut boundary);
+        let mut equations = Vec::new();
+        for equation in base_equations() {
+            equations.push(equation);
+        }
+        let mut previous = 1u8;
+        for _ in 0..8 {
+            equations.push(minmax(
+                previous,
+                3,
+                true,
+                NO_EQUATION,
+                [0.0, 1_200_000.0],
+                2,
+            ));
+            previous = (equations.len() - 1) as u8;
+        }
+        install_vfe_with(&mut boundary, &equations);
+        with_tables(&boundary, |vfe, _| {
+            assert_eq!(evaluate_uv(vfe, previous, &defaults(vfe, 25)), Ok(1_125_000));
         });
 
         // Twelve shared MINMAX branches double the work per level and exceed
