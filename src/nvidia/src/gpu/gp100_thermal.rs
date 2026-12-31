@@ -19,7 +19,8 @@
 //!
 //! Nothing here reads a register, picks a clock ladder or asks for a voltage: the rungs come
 //! from the card's own VBIOS tables and the move is the plan's own checked move at the
-//! measured boot rails.
+//! measured boot rails while `gp100_plan_rails=0`, and on the derived rails proven for the
+//! target rung with `gp100_plan_rails=1`.
 
 use crate::rmapi::nvml_ctrl::GP100_THERMAL_SLOWDOWN_C;
 
