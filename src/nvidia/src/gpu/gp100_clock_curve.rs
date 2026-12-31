@@ -69,9 +69,26 @@
 //!   (`Defaults` allowed, boot check optional) remains for synthetic tests
 //!   and real-ROM diagnostics only.
 //!
-//! Not established by this tree: the VF-entry-to-rail mapping, curve units,
-//! live fuse words, the `EQU_QUADRATIC_FXP` format and stock's exact
-//! target-selection rule. Do not wire a derived target into a live move
+//! Pure proof helpers (no live caller, no hardware):
+//! - [`CurveMap::prove_equal_gpc_program`] evaluates a master program's two VF
+//!   roots at every exact LOGIC and SRAM device grid voltage and returns the
+//!   explicit LOGIC/SRAM map only when both roots agree everywhere; the
+//!   equality makes the VF-entry-to-rail mapping unobservable for that program.
+//! - [`curve_output_range`] measures a curve root's output range over every
+//!   exact grid voltage of both rail devices (refusing a curve that falls as
+//!   voltage rises), and [`units_from_range`] accepts [`CurveUnits::Mhz2x`]
+//!   only when that measured range matches the plan's GPC2CLK point range in
+//!   2x kHz. The P100 fixture's plan range is 810_000..2_657_000 kHz, so 2x
+//!   output is 810..=2657 MHz; read as 1x it would be 1620..=5314 MHz in 2x
+//!   units, above the 2657 MHz 2x (1328.5 MHz real) maximum the VBIOS names.
+//!   [`CurveUnits::Mhz1x`] is accepted only for an exact half-rate range
+//!   (405..=1328.5 MHz here); any other range is refused as
+//!   [`Refusal::UnitsUnproven`].
+//!
+//! These helpers prove only what they measure for the caller's tables and
+//! inputs; the live path still requires an explicit [`CurveMap`], raw fuses
+//! and a boot check. `EQU_QUADRATIC_FXP` and stock's exact target-selection
+//! rule remain unestablished. Do not wire a derived target into a live move
 //! without that evidence and hardware validation.
 
 use super::{
@@ -163,6 +180,101 @@ impl ClockCurve {
     }
 }
 
+/// Output bounds one curve root reaches over the exact LOGIC and SRAM device
+/// grids, in Q16.16 MHz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveRange {
+    /// Lowest curve value over both grids, in Q16.16.
+    pub low_q16: i64,
+    /// Highest curve value over both grids, in Q16.16.
+    pub high_q16: i64,
+}
+
+/// Measure the output range of one curve root over every exact grid voltage of
+/// both rail devices (inside the device limits and the caller rail cap), at
+/// `temperature` and `fuses`. Each rail's values must rise with voltage, else
+/// the scan refuses as [`Refusal::NotMonotonic`]; an evaluation error is
+/// [`Refusal::Vfe`].
+pub fn curve_output_range(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    root: u8,
+) -> Result<CurveRange, Refusal> {
+    let mut bounds: Option<(i64, i64)> = None;
+    for rail in [RAIL_LOGIC, RAIL_SRAM] {
+        let device = rail_device(voltage, rail)?;
+        let high = rail_high_uv(device, rails, rail)?;
+        let mut grid = RailGrid::new(device, rail)?;
+        let mut inputs = Inputs::new(temperature.celsius(), device.min_uv);
+        fill_fuses(&mut inputs, vfe, &fuses);
+        let mut previous = None;
+        let mut points = false;
+        while let Some(uv) = grid.next_uv(device.min_uv, high) {
+            inputs.volt_uv = uv;
+            let value = gp100_vfe::evaluate_q16(vfe, root, &inputs).map_err(Refusal::Vfe)?;
+            if previous.is_some_and(|last| value < last) {
+                return Err(Refusal::NotMonotonic { rail });
+            }
+            previous = Some(value);
+            points = true;
+            bounds = Some(match bounds {
+                Some((low, high)) => (low.min(value), high.max(value)),
+                None => (value, value),
+            });
+        }
+        if !points {
+            return Err(Refusal::EmptyGrid(rail));
+        }
+    }
+    let (low_q16, high_q16) = bounds.ok_or(Refusal::EmptyGrid(RAIL_LOGIC))?;
+    Ok(CurveRange { low_q16, high_q16 })
+}
+
+/// Prove a curve's output units by matching its measured output range to the
+/// clock plan's GPC2CLK range in 2x kHz.
+///
+/// A [`CurveUnits::Mhz2x`] curve returns the plan's doubled clock, so its MHz
+/// output range must equal `expected_khz / 1000`; a [`CurveUnits::Mhz1x`]
+/// curve returns the card's 1x clock, half that, so its MHz output range must
+/// equal `expected_khz / 2000`. The 2x interpretation is accepted only for the
+/// exact first mapping, the 1x interpretation only for the exact second, and a
+/// range matching neither (or both) is refused as
+/// [`Refusal::UnitsUnproven`].
+pub fn units_from_range(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    root: u8,
+    expected_min_khz: u32,
+    expected_max_khz: u32,
+) -> Result<CurveUnits, Refusal> {
+    let range = curve_output_range(vfe, voltage, rails, temperature, fuses, root)?;
+    let refuse = Refusal::UnitsUnproven {
+        root,
+        low_q16: range.low_q16,
+        high_q16: range.high_q16,
+    };
+    if expected_min_khz > expected_max_khz {
+        return Err(refuse);
+    }
+    let expected_min = i128::from(expected_min_khz) << 16;
+    let expected_max = i128::from(expected_max_khz) << 16;
+    let matches = |khz_per_mhz: i128| {
+        i128::from(range.low_q16) * khz_per_mhz == expected_min
+            && i128::from(range.high_q16) * khz_per_mhz == expected_max
+    };
+    match (matches(1_000), matches(2_000)) {
+        (true, false) => Ok(CurveUnits::Mhz2x),
+        (false, true) => Ok(CurveUnits::Mhz1x),
+        _ => Err(refuse),
+    }
+}
+
 /// Explicit mapping of both split rails to their VFE clock curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CurveMap {
@@ -194,6 +306,57 @@ impl CurveMap {
     /// caller must supply the roots and units with [`CurveMap::new`].
     pub fn from_gpc_program(_program: &ClockProgram) -> Result<Self, Refusal> {
         Err(Refusal::VfRailMappingUnproven)
+    }
+
+    /// Prove that a clock program's two VF roots are the same clock curve and
+    /// return the explicit LOGIC/SRAM mapping for `units`.
+    ///
+    /// Both roots are evaluated at every exact grid voltage of the LOGIC and
+    /// SRAM regulator devices inside the device limits and the caller rail
+    /// cap, at `temperature` and `fuses`. Any evaluation error is returned as
+    /// [`Refusal::Vfe`]; the first voltage where the two roots differ is
+    /// [`Refusal::CurveMismatch`]. On success the roots are returned in VF
+    /// order with `units`: the proven equality makes the VF-entry-to-rail
+    /// mapping unobservable for this program, so the map carries no mapping
+    /// guess.
+    pub fn prove_equal_gpc_program(
+        program: &ClockProgram,
+        vfe: &Vfe<'_>,
+        voltage: &VoltageTables,
+        rails: &Rails,
+        temperature: Temperature,
+        fuses: FusePolicy,
+        units: CurveUnits,
+    ) -> Result<Self, Refusal> {
+        let roots = [program.vf[0].vfe_equation, program.vf[1].vfe_equation];
+        for rail in [RAIL_LOGIC, RAIL_SRAM] {
+            let device = rail_device(voltage, rail)?;
+            let high = rail_high_uv(device, rails, rail)?;
+            let mut grid = RailGrid::new(device, rail)?;
+            let mut inputs = Inputs::new(temperature.celsius(), device.min_uv);
+            fill_fuses(&mut inputs, vfe, &fuses);
+            while let Some(uv) = grid.next_uv(device.min_uv, high) {
+                inputs.volt_uv = uv;
+                let first =
+                    gp100_vfe::evaluate_q16(vfe, roots[0], &inputs).map_err(Refusal::Vfe)?;
+                let second =
+                    gp100_vfe::evaluate_q16(vfe, roots[1], &inputs).map_err(Refusal::Vfe)?;
+                if first != second {
+                    return Err(Refusal::CurveMismatch {
+                        rail,
+                        volt_uv: uv,
+                        first_root: roots[0],
+                        second_root: roots[1],
+                        first_q16: first,
+                        second_q16: second,
+                    });
+                }
+            }
+        }
+        CurveMap::new(
+            ClockCurve::new(roots[0], RAIL_LOGIC, units)?,
+            ClockCurve::new(roots[1], RAIL_SRAM, units)?,
+        )
     }
 
     /// Check that both curves predict the measured boot GPC2CLK at the measured
@@ -293,6 +456,26 @@ pub enum Refusal {
     /// The two VF entries of a clock program are not proven to map to LOGIC
     /// and SRAM.
     VfRailMappingUnproven,
+    /// The two VF roots of a clock program evaluated differently at an exact
+    /// grid voltage of `rail`.
+    CurveMismatch {
+        rail: u8,
+        volt_uv: u32,
+        first_root: u8,
+        second_root: u8,
+        first_q16: i64,
+        second_q16: i64,
+    },
+    /// A rail device produced no exact grid voltage inside the device and
+    /// caller rail limits, so no curve output range could be measured.
+    EmptyGrid(u8),
+    /// The curve's measured output range matches neither the 2x nor the 1x
+    /// interpretation of the expected plan GPC2CLK range.
+    UnitsUnproven {
+        root: u8,
+        low_q16: i64,
+        high_q16: i64,
+    },
     /// The boot self-check found a curve outside the tolerance around the
     /// measured boot clock at the measured boot rail.
     BootCurve {
@@ -925,6 +1108,232 @@ mod tests {
         voltage
             .device_for_domain(RAIL_DOMAINS[rail])
             .expect("rail device")
+    }
+
+    fn gpc_program(roots: [u8; 2]) -> ClockProgram {
+        ClockProgram {
+            index: 0,
+            kind: MASTER_RATIO,
+            source: 0,
+            ovoc: false,
+            max_mhz: 2_000,
+            param0: 0,
+            param1: 0,
+            reserved: [0; 8],
+            slaves: [SlaveEntry {
+                domain: 0,
+                param: 0,
+            }; 4],
+            vf: [
+                VfEntry {
+                    vfe_equation: roots[0],
+                    gain_equation: 0,
+                },
+                VfEntry {
+                    vfe_equation: roots[1],
+                    gain_equation: 1,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn gp100_clock_curve_proves_equal_gpc_program_roots() {
+        // Identical linear equations on both VF roots: the map is proven and
+        // the equality makes the rail assignment unobservable.
+        let equal = curve_image((0.001, 5.0), (0.001, 5.0));
+        with_tables(&equal, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let program = gpc_program([LOGIC_ROOT, SRAM_ROOT]);
+            let map = CurveMap::prove_equal_gpc_program(
+                &program,
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                FusePolicy::Defaults,
+                CurveUnits::Mhz2x,
+            )
+            .unwrap();
+            assert_eq!(
+                map.curves().map(|curve| curve.root),
+                [LOGIC_ROOT, SRAM_ROOT]
+            );
+            assert!(map
+                .curves()
+                .iter()
+                .all(|curve| curve.units == CurveUnits::Mhz2x));
+        });
+
+        // A different offset on the second root refuses at the first LOGIC
+        // device grid voltage.
+        let different = curve_image((0.001, 0.0), (0.001, 5.0));
+        with_tables(&different, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            let result = CurveMap::prove_equal_gpc_program(
+                &gpc_program([LOGIC_ROOT, SRAM_ROOT]),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                FusePolicy::Defaults,
+                CurveUnits::Mhz2x,
+            );
+            assert!(matches!(
+                result,
+                Err(Refusal::CurveMismatch {
+                    rail: RAIL_LOGIC,
+                    volt_uv: 487_500,
+                    first_root: LOGIC_ROOT,
+                    second_root: SRAM_ROOT,
+                    ..
+                })
+            ));
+        });
+
+        // An evaluation error on either root propagates unchanged.
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            assert_eq!(
+                CurveMap::prove_equal_gpc_program(
+                    &gpc_program([9, SRAM_ROOT]),
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Defaults,
+                    CurveUnits::Mhz2x,
+                ),
+                Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9)))
+            );
+        });
+    }
+
+    #[test]
+    fn gp100_clock_curve_units_from_range_matches_plan_range() {
+        // A steep rising curve clamped to `range` reaches both clamp limits on
+        // the SRAM device grid (300_000..=1_300_000 uV) and on the LOGIC grid.
+        let ranged = |range: [f32; 2], slope: f32| {
+            let mut image = fixture_image();
+            set_equation(
+                &mut image,
+                LOGIC_ROOT,
+                &quadratic(VOLTAGE_VARIABLE, 0xff, range, [0.0, slope, 0.0], 2),
+            );
+            image
+        };
+        let measure = |image: &Image, expected: (u32, u32)| {
+            with_tables(image, |vfe, voltage| {
+                let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+                curve_output_range(
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Defaults,
+                    LOGIC_ROOT,
+                )
+                .and_then(|range| {
+                    units_from_range(
+                        vfe,
+                        voltage,
+                        &rails,
+                        temp(TEST_KC),
+                        FusePolicy::Defaults,
+                        LOGIC_ROOT,
+                        expected.0,
+                        expected.1,
+                    )
+                    .map(|units| (range, units))
+                })
+            })
+        };
+
+        // The plan's GPC2CLK range is [810, 2657] in 2x MHz: the measured
+        // output range matches Mhz2x exactly.
+        let two_x = ranged([810.0, 2657.0], 0.0025);
+        assert_eq!(
+            measure(&two_x, (810_000, 2_657_000)),
+            Ok((
+                CurveRange {
+                    low_q16: 810 << 16,
+                    high_q16: 2657 << 16,
+                },
+                CurveUnits::Mhz2x,
+            ))
+        );
+
+        // The same shape in 1x MHz is [405, 1328.5], matching Mhz1x.
+        let one_x = ranged([405.0, 1328.5], 0.0012);
+        assert_eq!(
+            measure(&one_x, (810_000, 2_657_000)),
+            Ok((
+                CurveRange {
+                    low_q16: 405 << 16,
+                    high_q16: 1328 << 16 | (1 << 15),
+                },
+                CurveUnits::Mhz1x,
+            ))
+        );
+
+        // A measured range matching neither interpretation is refused.
+        let unknown = ranged([0.0, 100_000.0], 0.0025);
+        assert!(matches!(
+            measure(&unknown, (810_000, 2_657_000)),
+            Err(Refusal::UnitsUnproven {
+                root: LOGIC_ROOT,
+                ..
+            })
+        ));
+        // An inverted expected range is refused too.
+        assert!(matches!(
+            measure(&unknown, (2_657_000, 810_000)),
+            Err(Refusal::UnitsUnproven {
+                root: LOGIC_ROOT,
+                ..
+            })
+        ));
+
+        // A falling curve refuses the range measurement on the first rail.
+        let mut falling = fixture_image();
+        set_equation(
+            &mut falling,
+            LOGIC_ROOT,
+            &quadratic(
+                VOLTAGE_VARIABLE,
+                0xff,
+                [0.0, 100_000.0],
+                [2_000.0, -0.001, 0.0],
+                2,
+            ),
+        );
+        assert!(matches!(
+            measure(&falling, (810_000, 2_657_000)),
+            Err(Refusal::NotMonotonic { rail: RAIL_LOGIC })
+        ));
+
+        // An EQU_QUADRATIC_FXP root is refused by the evaluation.
+        let fxp = fixture_image();
+        assert!(matches!(
+            measure_fxp(&fxp),
+            Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9)))
+        ));
+        fn measure_fxp(image: &Image) -> Result<CurveUnits, Refusal> {
+            with_tables(image, |vfe, voltage| {
+                let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+                units_from_range(
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(TEST_KC),
+                    FusePolicy::Defaults,
+                    9,
+                    810_000,
+                    2_657_000,
+                )
+            })
+        }
     }
 
     #[test]
@@ -1875,6 +2284,90 @@ mod tests {
             None => std::println!(
                 "skipped: gp100_rom_clock_curves_0a: $HOME/nvdriver-test/vbios/gp100-0a.rom not found"
             ),
+        }
+    }
+
+    /// Real-ROM proof diagnostic: on the P100 0a fixture the GPC master
+    /// program's two VF roots must evaluate identically over both rail grids
+    /// at 25 C and 85 C, and their output range must match the plan's 2x range.
+    #[test]
+    fn gp100_rom_clock_curves_0a_proof() {
+        let Some(rom) = read_rom("0a") else {
+            std::println!(
+                "skipped: gp100_rom_clock_curves_0a_proof: $HOME/nvdriver-test/vbios/gp100-0a.rom not found"
+            );
+            return;
+        };
+        let image = Gp100Rom::new(&rom).unwrap();
+        let tables = Gp100Tables::from_rom(&image).unwrap();
+        let plan = ClockPlan::from_tables(&tables.clocks, &tables.pstates).unwrap();
+        let gpc_domain = tables
+            .clocks
+            .flls
+            .flls()
+            .find(|fll| fll.device_id >= 3)
+            .map(|fll| fll.domain)
+            .expect("a GPC FLL");
+        let (first, last) = tables
+            .clocks
+            .domains
+            .get(gpc_domain)
+            .and_then(|domain| domain.programs)
+            .expect("GPC program range");
+        assert_eq!(first, last);
+        let program = tables
+            .clocks
+            .programs
+            .programs()
+            .get(usize::from(first))
+            .expect("GPC program");
+        let roots = [program.vf[0].vfe_equation, program.vf[1].vfe_equation];
+        let rails = Rails::new(&tables.voltage, [u32::MAX; RAILS]).unwrap();
+        for temp_c in [25, 85] {
+            let proof = CurveMap::prove_equal_gpc_program(
+                program,
+                &tables.vfe,
+                &tables.voltage,
+                &rails,
+                temp(temp_c),
+                FusePolicy::Defaults,
+                CurveUnits::Mhz2x,
+            );
+            std::println!("0a: {temp_c} C equal-root proof roots {roots:?} -> {proof:?}");
+            assert!(proof.is_ok());
+        }
+        let min_khz = plan.point_khz(0)[0];
+        let max_khz = plan.point_khz(u32::MAX)[0];
+        for &root in &roots {
+            let range = curve_output_range(
+                &tables.vfe,
+                &tables.voltage,
+                &rails,
+                temp(25),
+                FusePolicy::Defaults,
+                root,
+            );
+            let units = units_from_range(
+                &tables.vfe,
+                &tables.voltage,
+                &rails,
+                temp(25),
+                FusePolicy::Defaults,
+                root,
+                min_khz,
+                max_khz,
+            );
+            std::println!(
+                "0a: VF root e{root} output range {range:?} over plan {min_khz}..{max_khz} kHz -> units {units:?}"
+            );
+            assert_eq!(
+                range,
+                Ok(CurveRange {
+                    low_q16: 810 << 16,
+                    high_q16: 2657 << 16,
+                })
+            );
+            assert_eq!(units, Ok(CurveUnits::Mhz2x));
         }
     }
 
