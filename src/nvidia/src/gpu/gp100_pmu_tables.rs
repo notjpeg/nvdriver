@@ -205,7 +205,7 @@ const EXT_DEV_ENTRY_BYTES: usize = 4;
 
 /// GP100 fuse id -> (bitfield word = width << 8 | shift, register). [O] only
 /// the ids the reference VBIOS uses; an unknown id refuses the group.
-const FUSE: [(u8, u32, u32); 7] = [
+pub(crate) const FUSE: [(u8, u32, u32); 7] = [
     (0x07, 0x0b00, 0x214a8),
     (0x08, 0x0200, 0x214a0),
     (0x09, 0x0b00, 0x212d4),
@@ -215,7 +215,7 @@ const FUSE: [(u8, u32, u32); 7] = [
     (0x0b, 0x1f00, 0x212ac),
 ];
 
-fn fuse(id: u8) -> Option<(u32, u32)> {
+pub(crate) fn fuse_field(id: u8) -> Option<(u32, u32)> {
     FUSE.iter()
         .find(|&&(fuse_id, _, _)| fuse_id == id)
         .map(|&(_, word, register)| (word, register))
@@ -770,7 +770,7 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
                     return None;
                 }
                 for id in [vb.b(rec + 9)?, vb.b(rec + 10)?] {
-                    let expected = fuse(id)?;
+                    let expected = fuse_field(id)?;
                     // Fail closed when the ROM's VFIELD entry disagrees with the
                     // fixed descriptor the encoder emits for this fuse id.
                     if vfield.fuse(vb, id)? != expected {
@@ -1020,7 +1020,7 @@ fn vfe_var<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             o.u8(e + 0x15c, a)?;
             o.u8(e + 0x15d, b)?;
             for (slot, id) in [(0x160usize, a), (0x1a0, b)] {
-                let (word, reg) = fuse(id)?;
+                let (word, reg) = fuse_field(id)?;
                 o.u32(e + slot, 1)?;
                 o.u32(e + slot + 4, 1)?;
                 o.u32(e + slot + 8, word)?;
