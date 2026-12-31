@@ -213,10 +213,13 @@ pub fn rail_limits(vfe: &Vfe<'_>, voltage: &VoltageTables, inputs: &Inputs) -> L
 /// Evaluate one VFE equation root, returning whole microvolts rounded to the
 /// nearest.
 pub fn evaluate_uv(vfe: &Vfe<'_>, root: u8, inputs: &Inputs) -> Result<i64, Refusal> {
-    evaluate_fixed(vfe, root, inputs).map(round_uv)
+    evaluate_q16(vfe, root, inputs).map(round_uv)
 }
 
-fn evaluate_fixed(vfe: &Vfe<'_>, root: u8, inputs: &Inputs) -> Result<i64, Refusal> {
+/// Evaluate one VFE equation root and return its signed Q16.16 fixed-point
+/// value, before rounding. The rail-limit callers use [`evaluate_uv`]; a clock
+/// curve keeps the fraction and converts it to kHz in its own module.
+pub fn evaluate_q16(vfe: &Vfe<'_>, root: u8, inputs: &Inputs) -> Result<i64, Refusal> {
     let mut eval = Eval {
         vfe,
         inputs,
@@ -513,7 +516,7 @@ pub(crate) mod tests {
         record
     }
 
-    fn quadratic(
+    pub(crate) fn quadratic(
         variable: u8,
         next: u8,
         range: [f32; 2],

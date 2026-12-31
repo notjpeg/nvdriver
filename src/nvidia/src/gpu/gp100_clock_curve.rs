@@ -1,0 +1,1357 @@
+//! Pure clock-curve evaluation and target-rail grid search for the split-rail
+//! Tesla P100 (GP100).
+//!
+//! The clock programming table's master programs carry two VF entries whose
+//! `vfe_equation` roots name VFE curves. `[O]` Recorded stock P100 runs
+//! evaluate VFE curves and select a rail target per clock point; `[A]` the
+//! GV100 rail path evaluates one GPC curve over a voltage grid the same way.
+//! This module is the pure P100 CPU side: it evaluates a caller-supplied VFE
+//! clock curve over a regulator's exact voltage grid, chooses the lowest grid
+//! voltage that reaches a requested GPC2CLK on each rail, searches the small
+//! LOGIC/SRAM grid pairs for one that passes [`gp100_rail_target::validate`],
+//! and returns the chosen target. It reads no register, sends no PMU message,
+//! writes no voltage and has no live caller; the `gp100_plan` hold loop keeps
+//! its measured boot-rung clamp.
+//!
+//! Caller-supplied and refused rather than guessed:
+//! - The VF-entry-to-rail mapping: the two P100 VF entries are not proven to be
+//!   the LOGIC and SRAM clock curves (`[I]`; see `gp100_clock_tables.rs`), and
+//!   `gain_equation` is not a rail voltage curve. The caller supplies one
+//!   [`ClockCurve`] per rail in a [`CurveMap`]; [`CurveMap::from_gpc_program`]
+//!   refuses as [`Refusal::VfRailMappingUnproven`].
+//! - The curve output units: it is not established whether a curve returns
+//!   the card's 1x MHz or the plan's doubled (2x) MHz. The caller states the
+//!   units with [`CurveUnits`]; [`ClockCurve::evaluate`] returns the predicted
+//!   plan clock in 2x kHz, rounded down.
+//! - Temperature and fuses: evaluation takes a validated [`Temperature`]
+//!   (1..=125 C, as `gp100_rail_target` defines it) and an explicit
+//!   [`FusePolicy`]. `Defaults` chooses the VBIOS default fuse words; `Raw`
+//!   supplies per-variable words and a missing reached fuse is refused through
+//!   `gp100_vfe`.
+//! - Unsupported tables: a LOGIC device that is not the type-1 GPIO VID
+//!   regulator, an SRAM device that is not PSV, a missing device, an invalid
+//!   rail index, an unreachable target, or a root that reaches a refused VFE
+//!   equation (`EQU_QUADRATIC_FXP`, for example) all return [`Refusal`].
+//!
+//! Grid and policy search:
+//! - Each rail's grid is the exact set of voltages its regulator can make
+//!   inside `device.min_uv..=min(device.max_uv, rails.limit_uv)` in ascending
+//!   order: LOGIC through the type-1 `gpio_vid_uv` codes (descending codes
+//!   for the P100's negative scale), SRAM through the PSV `pwm_uv` duties.
+//!   Duplicate voltages and values outside the device or caller range are
+//!   skipped.
+//! - The whole checked grid is evaluated; a curve that decreases as voltage
+//!   rises is refused as [`Refusal::NotMonotonic`]. The first exact grid
+//!   voltage whose predicted clock reaches the target is that rail's curve
+//!   minimum.
+//! - Pairs `(logic >= logic_min, sram >= sram_min)` are tried in ascending
+//!   LOGIC order and then ascending SRAM order, so the first pair that passes
+//!   [`gp100_rail_target::validate`] is the lowest LOGIC voltage that admits a
+//!   policy-valid SRAM voltage, with the lowest such SRAM voltage. Validation
+//!   keeps device minimum/maximum, the caller rail cap, exact grid, VFE Vmin,
+//!   reliability and over-voltage limits and the policy delta enforced by the
+//!   existing helper. When no pair passes, the first validator refusal is
+//!   returned as [`Refusal::Validation`], keeping its device, limit, delta and
+//!   VFE diagnostics.
+//! - An optional [`BootCheck`] hook requires every curve to predict the measured
+//!   boot GPC2CLK at the measured boot rail within an explicit two-sided
+//!   tolerance before a target is derived (a short prediction and a 2x-vs-1x
+//!   unit over-prediction both fail). It is explicit (`None` skips it; `Some`
+//!   checks it) and does not guess the measured point.
+//!
+//! Not established by this tree: the VF-entry-to-rail mapping, curve units,
+//! live fuse words, the `EQU_QUADRATIC_FXP` format and stock's exact
+//! target-selection rule. Do not wire a derived target into a live move
+//! without that evidence and hardware validation.
+
+use super::{
+    gp100_clock_plan::ClockPlan,
+    gp100_clock_tables::ClockProgram,
+    gp100_operating_point::{Point, Rails, RAILS},
+    gp100_perf_tables::Vfe,
+    gp100_rail_target::{self, fill_fuses, FusePolicy, Target, Temperature, Validated},
+    gp100_vfe::{self, Inputs, Limits, Refusal as VfeRefusal},
+    gp100_voltage::{
+        VoltageDevice, VoltageTables, DEVICE_PSV, DEVICE_TYPE_1, DOMAIN_LOGIC, DOMAIN_SRAM,
+    },
+};
+
+/// LOGIC rail index in [`RAILS`] order.
+pub const RAIL_LOGIC: u8 = 0;
+/// SRAM rail index in [`RAILS`] order.
+pub const RAIL_SRAM: u8 = 1;
+
+const RAIL_DOMAINS: [u8; RAILS] = [DOMAIN_LOGIC, DOMAIN_SRAM];
+
+/// Output units of a VFE clock curve. Neither nvgpu nor the P100 tables
+/// establish them, so the caller must state them; this module never detects
+/// or guesses them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveUnits {
+    /// The equation returns the card's 1x clock in MHz.
+    Mhz1x,
+    /// The equation returns the plan's doubled (2x) clock in MHz, the value
+    /// `gp100_clock_plan::point_khz` reports in kHz.
+    Mhz2x,
+}
+
+impl CurveUnits {
+    /// Convert a Q16.16 curve value in MHz to whole 2x kHz, rounded down.
+    fn to_khz(self, q16: i64) -> i64 {
+        let scale = match self {
+            Self::Mhz1x => 2_000i128,
+            Self::Mhz2x => 1_000i128,
+        };
+        let khz = (i128::from(q16) * scale).div_euclid(i128::from(1u32 << 16));
+        // gp100_vfe bounds q16 to +/- 2^50, so q16 * 2_000 fits i64.
+        khz as i64
+    }
+}
+
+/// One rail's VFE clock curve root and the units of its output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockCurve {
+    /// VFE equation index of the clock curve.
+    pub root: u8,
+    /// Rail index in [`RAILS`] order; see [`RAIL_LOGIC`] and [`RAIL_SRAM`].
+    pub rail: u8,
+    /// Units the caller states for the equation's output.
+    pub units: CurveUnits,
+}
+
+impl ClockCurve {
+    /// Builds a curve for `rail` (0 LOGIC, 1 SRAM).
+    pub fn new(root: u8, rail: u8, units: CurveUnits) -> Result<Self, Refusal> {
+        if usize::from(rail) < RAILS {
+            Ok(Self { root, rail, units })
+        } else {
+            Err(Refusal::Rail(rail))
+        }
+    }
+
+    /// Evaluate the curve from prepared [`Inputs`] and return the predicted
+    /// 2x clock in kHz, rounded down.
+    pub fn evaluate_inputs(&self, vfe: &Vfe<'_>, inputs: &Inputs) -> Result<i64, Refusal> {
+        rail_index(self.rail)?;
+        let q16 = gp100_vfe::evaluate_q16(vfe, self.root, inputs).map_err(Refusal::Vfe)?;
+        Ok(self.units.to_khz(q16))
+    }
+
+    /// Build [`Inputs`] from `temperature`, `fuses` and `volt_uv`, then
+    /// evaluate the curve to the predicted 2x clock in kHz, rounded down.
+    pub fn evaluate(
+        &self,
+        vfe: &Vfe<'_>,
+        temperature: Temperature,
+        fuses: FusePolicy,
+        volt_uv: u32,
+    ) -> Result<i64, Refusal> {
+        let mut inputs = Inputs::new(temperature.celsius(), volt_uv);
+        fill_fuses(&mut inputs, vfe, &fuses);
+        self.evaluate_inputs(vfe, &inputs)
+    }
+}
+
+/// Explicit mapping of both split rails to their VFE clock curves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurveMap {
+    curves: [ClockCurve; RAILS],
+}
+
+impl CurveMap {
+    /// Map LOGIC and SRAM to their own curve roots and units. A curve whose
+    /// rail field does not match its position is refused.
+    pub fn new(logic: ClockCurve, sram: ClockCurve) -> Result<Self, Refusal> {
+        if logic.rail != RAIL_LOGIC {
+            return Err(Refusal::Rail(logic.rail));
+        }
+        if sram.rail != RAIL_SRAM {
+            return Err(Refusal::Rail(sram.rail));
+        }
+        Ok(Self {
+            curves: [logic, sram],
+        })
+    }
+
+    /// The two curves in [`RAILS`] order.
+    pub const fn curves(&self) -> [ClockCurve; RAILS] {
+        self.curves
+    }
+
+    /// Refused: a P100 master clock program's two VF entries are not proven to
+    /// map to LOGIC and SRAM (and its `gain_equation` is not a rail curve). A
+    /// caller must supply the roots and units with [`CurveMap::new`].
+    pub fn from_gpc_program(_program: &ClockProgram) -> Result<Self, Refusal> {
+        Err(Refusal::VfRailMappingUnproven)
+    }
+
+    /// Check that both curves predict the measured boot GPC2CLK at the measured
+    /// boot rail voltages within [`BootCheck::tolerance_khz`] on both sides.
+    /// `None` skips this hook; a caller that has the measured boot point can
+    /// make the check explicit before trusting derived targets.
+    pub fn check_boot(
+        &self,
+        vfe: &Vfe<'_>,
+        temperature: Temperature,
+        fuses: FusePolicy,
+        boot: BootCheck,
+    ) -> Result<(), Refusal> {
+        let low = i64::from(boot.gpc2_khz) - i64::from(boot.tolerance_khz);
+        let high = i64::from(boot.gpc2_khz) + i64::from(boot.tolerance_khz);
+        for curve in self.curves {
+            let rail = rail_index(curve.rail)?;
+            let predicted_khz = curve.evaluate(vfe, temperature, fuses, boot.rails_uv[rail])?;
+            if predicted_khz < low || predicted_khz > high {
+                return Err(Refusal::BootCurve {
+                    rail: curve.rail,
+                    predicted_khz,
+                    boot_khz: boot.gpc2_khz,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Measured boot point for the optional curve self-check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootCheck {
+    /// Measured LOGIC and SRAM rail voltages in microvolts, in [`RAILS`] order.
+    pub rails_uv: [u32; RAILS],
+    /// Measured boot GPC2CLK in 2x kHz, the plan's unit.
+    pub gpc2_khz: u32,
+    /// Allowed absolute difference (2x kHz) between each curve's prediction at
+    /// the measured boot rail and `gpc2_khz`; the check refuses a prediction
+    /// below or above that band.
+    pub tolerance_khz: u32,
+}
+
+/// A derived target that passed [`gp100_rail_target::validate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedTarget {
+    /// The chosen P0 clock point and split-rail voltages.
+    target: Target,
+    /// Lowest exact grid voltage of each rail whose curve reaches the point's
+    /// GPC2CLK, in [`RAILS`] order.
+    pub curve_min_uv: [u32; RAILS],
+    /// The curve mapping used to derive the target.
+    pub curves: CurveMap,
+    validated: Validated,
+}
+
+impl DerivedTarget {
+    /// The chosen P0 clock point and split-rail voltages.
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// The validated point, whose clocks are the plan's point for the target.
+    pub fn point(&self) -> &Point {
+        self.validated.point()
+    }
+
+    /// The VFE rail limits and policy deltas evaluated at the target.
+    pub fn limits(&self) -> &Limits {
+        self.validated.limits()
+    }
+
+    /// The existing validator's result.
+    pub fn validated(&self) -> &Validated {
+        &self.validated
+    }
+}
+
+/// Why a curve or target was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A VFE curve or limit equation failed to evaluate (`QuadraticFxp`,
+    /// `MissingFuse`, `Range`, `Overflow`, an absent equation, ...).
+    Vfe(VfeRefusal),
+    /// Rail index is not in [`RAILS`] order (0 LOGIC, 1 SRAM).
+    Rail(u8),
+    /// The voltage tables have no regulator device for this rail.
+    MissingDevice(u8),
+    /// The rail device is not the P100 regulator shape this module can grid:
+    /// type-1 GPIO VID for LOGIC, PSV for SRAM.
+    UnsupportedDevice { rail: u8, kind: u8 },
+    /// The rail's curve decreases as voltage rises over the checked grid.
+    NotMonotonic { rail: u8 },
+    /// No exact grid voltage inside the rail device and caller limits reaches
+    /// the requested clock.
+    Unreachable { rail: u8, target_khz: u32 },
+    /// The two VF entries of a clock program are not proven to map to LOGIC
+    /// and SRAM.
+    VfRailMappingUnproven,
+    /// The boot self-check found a curve outside the tolerance around the
+    /// measured boot clock at the measured boot rail.
+    BootCurve {
+        rail: u8,
+        predicted_khz: i64,
+        boot_khz: u32,
+    },
+    /// The plan gave a zero GPC2CLK for the requested target.
+    Clock,
+    /// A LOGIC/SRAM grid pair was refused by [`gp100_rail_target::validate`]:
+    /// the first refusal of the search, kept for its device, limit, delta and
+    /// VFE diagnostics.
+    Validation(gp100_rail_target::Refusal),
+    /// No LOGIC/SRAM grid pair existed to validate.
+    NoFeasiblePair,
+}
+
+fn rail_index(rail: u8) -> Result<usize, Refusal> {
+    let index = usize::from(rail);
+    if index < RAILS {
+        Ok(index)
+    } else {
+        Err(Refusal::Rail(rail))
+    }
+}
+
+fn rail_device(voltage: &VoltageTables, rail: u8) -> Result<&VoltageDevice, Refusal> {
+    let index = rail_index(rail)?;
+    voltage
+        .device_for_domain(RAIL_DOMAINS[index])
+        .ok_or(Refusal::MissingDevice(rail))
+}
+
+fn rail_high_uv(device: &VoltageDevice, rails: &Rails, rail: u8) -> Result<u32, Refusal> {
+    let limit = rails
+        .limit_uv(usize::from(rail))
+        .ok_or(Refusal::MissingDevice(rail))?;
+    Ok(device.max_uv.min(limit))
+}
+
+#[derive(Clone, Copy)]
+enum GridKind {
+    Gpio { mask: u8, descending: bool },
+    Psv { period: u32 },
+}
+
+/// Ascending exact voltages one rail's regulator can make, skipping duplicate
+/// values and values outside the requested window.
+struct RailGrid<'a> {
+    device: &'a VoltageDevice,
+    kind: GridKind,
+    count: u32,
+    index: u32,
+    last: Option<u32>,
+}
+
+impl<'a> RailGrid<'a> {
+    fn new(device: &'a VoltageDevice, rail: u8) -> Result<Self, Refusal> {
+        let index = rail_index(rail)?;
+        let unsupported = Refusal::UnsupportedDevice {
+            rail,
+            kind: device.kind,
+        };
+        let (kind, count) = if index == 0 {
+            if device.kind != DEVICE_TYPE_1 {
+                return Err(unsupported);
+            }
+            let mask = device.vid_mask().ok_or(unsupported)?;
+            let descending = device.scale_uv < 0;
+            let count = if device.scale_uv == 0 {
+                1
+            } else {
+                u32::from(mask) + 1
+            };
+            (GridKind::Gpio { mask, descending }, count)
+        } else {
+            if device.kind != DEVICE_PSV {
+                return Err(unsupported);
+            }
+            let period = device.pwm_period().ok_or(unsupported)?;
+            (GridKind::Psv { period }, period + 1)
+        };
+        Ok(Self {
+            device,
+            kind,
+            count,
+            index: 0,
+            last: None,
+        })
+    }
+
+    fn uv_at(&self, index: u32) -> Option<u32> {
+        let raw = match self.kind {
+            GridKind::Gpio { mask, descending } => {
+                let code = if descending {
+                    u32::from(mask) - index
+                } else {
+                    index
+                };
+                self.device.gpio_vid_uv(u8::try_from(code).ok()?)?
+            }
+            GridKind::Psv { period } => self.device.pwm_uv(index, period)?,
+        };
+        u32::try_from(raw).ok()
+    }
+
+    fn next_uv(&mut self, low: u32, high: u32) -> Option<u32> {
+        while self.index < self.count {
+            let index = self.index;
+            self.index += 1;
+            let Some(uv) = self.uv_at(index) else {
+                continue;
+            };
+            if uv < low || uv > high || self.last == Some(uv) {
+                continue;
+            }
+            self.last = Some(uv);
+            return Some(uv);
+        }
+        None
+    }
+}
+
+fn scan_curve(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    curve: ClockCurve,
+    target_khz: u32,
+) -> Result<u32, Refusal> {
+    rail_index(curve.rail)?;
+    let device = rail_device(voltage, curve.rail)?;
+    let high = rail_high_uv(device, rails, curve.rail)?;
+    let mut grid = RailGrid::new(device, curve.rail)?;
+    let mut inputs = Inputs::new(temperature.celsius(), device.min_uv);
+    fill_fuses(&mut inputs, vfe, &fuses);
+    let mut previous = None;
+    let mut minimum = None;
+    while let Some(uv) = grid.next_uv(device.min_uv, high) {
+        inputs.volt_uv = uv;
+        let predicted_khz = curve.evaluate_inputs(vfe, &inputs)?;
+        if previous.is_some_and(|last| predicted_khz < last) {
+            return Err(Refusal::NotMonotonic { rail: curve.rail });
+        }
+        previous = Some(predicted_khz);
+        if minimum.is_none() && predicted_khz >= i64::from(target_khz) {
+            minimum = Some(uv);
+        }
+    }
+    minimum.ok_or(Refusal::Unreachable {
+        rail: curve.rail,
+        target_khz,
+    })
+}
+
+/// The lowest exact grid voltage on `curve`'s rail, inside its regulator
+/// device and caller `rails` limits, whose predicted clock reaches
+/// `target_khz` (2x kHz). The whole checked grid is evaluated for monotonicity
+/// first. `target_khz` is not mapped through a clock plan; see
+/// [`target_rails`] for a target in plan units.
+pub fn curve_grid_uv(
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    curve: ClockCurve,
+    target_khz: u32,
+) -> Result<u32, Refusal> {
+    scan_curve(vfe, voltage, rails, temperature, fuses, curve, target_khz)
+}
+
+/// Derive the split-rail target for a requested P0 GPC2CLK, in the plan's 2x
+/// kHz units, at `temperature` and `fuses`, and return it only after
+/// [`gp100_rail_target::validate`] accepts it.
+///
+/// The curves are evaluated for the plan's GPC2CLK for `gpc2_khz`
+/// (`plan.point_khz(gpc2_khz)[0]`), so `0` and `u32::MAX` select the plan's
+/// lowest and highest rungs as in [`gp100_rail_target::validate`].
+///
+/// `boot` is the optional explicit self-check: when `Some`, both curves must
+/// first reach the measured boot GPC2CLK at the measured boot rail voltages.
+/// The curve root mapping and output units come only from `curves`.
+pub fn target_rails(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: FusePolicy,
+    curves: CurveMap,
+    gpc2_khz: u32,
+    boot: Option<BootCheck>,
+) -> Result<DerivedTarget, Refusal> {
+    if let Some(boot) = boot {
+        curves.check_boot(vfe, temperature, fuses, boot)?;
+    }
+    let [clock_khz, ..] = plan.point_khz(gpc2_khz);
+    if clock_khz == 0 {
+        return Err(Refusal::Clock);
+    }
+    let [logic, sram] = curves.curves();
+    let logic_min = scan_curve(vfe, voltage, rails, temperature, fuses, logic, clock_khz)?;
+    let sram_min = scan_curve(vfe, voltage, rails, temperature, fuses, sram, clock_khz)?;
+
+    let logic_device = rail_device(voltage, logic.rail)?;
+    let sram_device = rail_device(voltage, sram.rail)?;
+    let logic_high = rail_high_uv(logic_device, rails, logic.rail)?;
+    let sram_high = rail_high_uv(sram_device, rails, sram.rail)?;
+
+    let mut first_refusal = None;
+    let mut logic_grid = RailGrid::new(logic_device, logic.rail)?;
+    while let Some(logic_uv) = logic_grid.next_uv(logic_min, logic_high) {
+        let mut sram_grid = RailGrid::new(sram_device, sram.rail)?;
+        while let Some(sram_uv) = sram_grid.next_uv(sram_min, sram_high) {
+            let target = Target {
+                gpc2_khz,
+                rails_uv: [logic_uv, sram_uv],
+            };
+            match gp100_rail_target::validate(plan, vfe, voltage, rails, temperature, fuses, target)
+            {
+                Ok(validated) => {
+                    return Ok(DerivedTarget {
+                        target,
+                        curve_min_uv: [logic_min, sram_min],
+                        curves,
+                        validated,
+                    });
+                }
+                Err(refusal) => {
+                    if first_refusal.is_none() {
+                        first_refusal = Some(refusal);
+                    }
+                }
+            }
+        }
+    }
+    Err(first_refusal.map_or(Refusal::NoFeasiblePair, Refusal::Validation))
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::super::gp100_clock_plan::tests::p100_plan;
+    use super::super::gp100_clock_tables::{ClockProgram, SlaveEntry, VfEntry, MASTER_RATIO};
+    use super::super::gp100_perf_tables::MAX_VARIABLES;
+    use super::super::gp100_rail_target::{Limit as TargetLimit, Refusal as TargetRefusal};
+    use super::super::gp100_vbios_tables::fixture::Image;
+    use super::super::gp100_vbios_tables::{Gp100Rom, Gp100Tables};
+    use super::super::gp100_vfe::tests::{equation_at, fixture_image, quadratic, with_tables};
+    use super::super::gp100_voltage::tests::{remove_device, set_device_kind};
+    use super::*;
+    use std::vec::Vec;
+
+    const LOGIC_ROOT: u8 = 8;
+    const SRAM_ROOT: u8 = 10;
+    const TEST_KC: i32 = 25;
+    const TEST_GPC2_KHZ: u32 = 810_000;
+    /// The fixture's `VAR_VOLTAGE` variable index.
+    const VOLTAGE_VARIABLE: u8 = 2;
+    /// The fixture's fused product variable (fuse * voltage).
+    const PRODUCT_VARIABLE: u8 = 3;
+
+    fn temp(temp_c: i32) -> Temperature {
+        Temperature::from_celsius(temp_c).unwrap()
+    }
+
+    fn curve_equation(slope: f32, offset: f32, variable: u8) -> [u8; 24] {
+        quadratic(variable, 0xff, [0.0, 100_000.0], [offset, slope, 0.0], 2)
+    }
+
+    fn set_equation(image: &mut Image, index: u8, equation: &[u8; 24]) {
+        let at = equation_at(image, usize::from(index));
+        image.rom[at..at + 24].copy_from_slice(equation);
+    }
+
+    /// Synthetic fixture with made-up linear curves:
+    /// `logic = offset + slope * uV`, `sram = offset + slope * uV`.
+    fn curve_image(logic: (f32, f32), sram: (f32, f32)) -> Image {
+        let mut image = fixture_image();
+        set_equation(
+            &mut image,
+            LOGIC_ROOT,
+            &curve_equation(logic.0, logic.1, VOLTAGE_VARIABLE),
+        );
+        set_equation(
+            &mut image,
+            SRAM_ROOT,
+            &curve_equation(sram.0, sram.1, VOLTAGE_VARIABLE),
+        );
+        image
+    }
+
+    fn curves(units: CurveUnits) -> CurveMap {
+        CurveMap::new(
+            ClockCurve::new(LOGIC_ROOT, RAIL_LOGIC, units).unwrap(),
+            ClockCurve::new(SRAM_ROOT, RAIL_SRAM, units).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn call(
+        image: &Image,
+        fuses: FusePolicy,
+        curve_map: CurveMap,
+        rails_uv: [u32; RAILS],
+        gpc2_khz: u32,
+        boot: Option<BootCheck>,
+    ) -> Result<DerivedTarget, Refusal> {
+        with_tables(image, |vfe, voltage| {
+            let rails = Rails::new(voltage, rails_uv).unwrap();
+            target_rails(
+                &p100_plan(),
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                fuses,
+                curve_map,
+                gpc2_khz,
+                boot,
+            )
+        })
+    }
+
+    fn grid_uv(
+        image: &Image,
+        curve: ClockCurve,
+        rails_uv: [u32; RAILS],
+        target_khz: u32,
+    ) -> Result<u32, Refusal> {
+        with_tables(image, |vfe, voltage| {
+            let rails = Rails::new(voltage, rails_uv).unwrap();
+            curve_grid_uv(
+                vfe,
+                voltage,
+                &rails,
+                temp(TEST_KC),
+                FusePolicy::Defaults,
+                curve,
+                target_khz,
+            )
+        })
+    }
+
+    fn on_grid(device: &VoltageDevice, uv: u32) -> bool {
+        match device.kind {
+            DEVICE_TYPE_1 => (0..=device.vid_mask().unwrap())
+                .any(|code| device.gpio_vid_uv(code) == Some(i64::from(uv))),
+            DEVICE_PSV => {
+                let period = device.pwm_period().unwrap();
+                (0..=period).any(|duty| device.pwm_uv(duty, period) == Some(i64::from(uv)))
+            }
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn gp100_clock_curve_evaluates_units_and_fuses() {
+        // 800 mV with +5 MHz offset gives 805 MHz 2x, or 1610 MHz 1x.
+        let image = curve_image((0.001, 5.0), (0.001, 5.0));
+        with_tables(&image, |vfe, _| {
+            let logic = ClockCurve::new(LOGIC_ROOT, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap();
+            let one_x = ClockCurve::new(LOGIC_ROOT, RAIL_LOGIC, CurveUnits::Mhz1x).unwrap();
+            assert_eq!(
+                logic.evaluate(vfe, temp(TEST_KC), FusePolicy::Defaults, 800_000),
+                Ok(805_000)
+            );
+            assert_eq!(
+                one_x.evaluate(vfe, temp(TEST_KC), FusePolicy::Defaults, 800_000),
+                Ok(1_610_000)
+            );
+
+            // The Q16.16 output is floored to whole kHz: 800_000 uV with
+            // offset 5.0 is 805.00003 MHz 2x in f32 and stays 805_000 kHz.
+            let inputs = Inputs::new(TEST_KC, 800_000).with_vbios_defaults(vfe);
+            assert_eq!(logic.evaluate_inputs(vfe, &inputs), Ok(805_000));
+
+            // Raw fuse value equal to the fixture default behaves like Defaults.
+            let mut same_as_default = [None; MAX_VARIABLES];
+            same_as_default[1] = Some(2);
+            assert_eq!(
+                logic.evaluate(
+                    vfe,
+                    temp(TEST_KC),
+                    FusePolicy::Raw(same_as_default),
+                    800_000
+                ),
+                Ok(805_000)
+            );
+
+            // Refused roots surface the VFE refusal.
+            let fxp = ClockCurve::new(9, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap();
+            assert_eq!(
+                fxp.evaluate(vfe, temp(TEST_KC), FusePolicy::Defaults, 800_000),
+                Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9)))
+            );
+            let missing = ClockCurve::new(200, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap();
+            assert_eq!(
+                missing.evaluate(vfe, temp(TEST_KC), FusePolicy::Defaults, 800_000),
+                Err(Refusal::Vfe(VfeRefusal::Equation(200)))
+            );
+        });
+    }
+
+    #[test]
+    fn gp100_clock_curve_grid_selects_first_voltage_above_request() {
+        // Curve 2x MHz = uV / 1000, so the predicted 2x kHz equals uV.
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        let logic = ClockCurve::new(LOGIC_ROOT, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap();
+        let sram = ClockCurve::new(SRAM_ROOT, RAIL_SRAM, CurveUnits::Mhz2x).unwrap();
+        let unlimited = [u32::MAX; RAILS];
+
+        // First exact grid voltage at or above the request, including when the
+        // request falls between two grid points.
+        assert_eq!(grid_uv(&image, logic, unlimited, 800_000), Ok(800_000));
+        assert_eq!(grid_uv(&image, logic, unlimited, 800_001), Ok(806_250));
+        assert_eq!(grid_uv(&image, logic, unlimited, 806_000), Ok(806_250));
+        assert_eq!(grid_uv(&image, logic, unlimited, 810_000), Ok(812_500));
+        assert_eq!(grid_uv(&image, sram, unlimited, 800_001), Ok(806_250));
+
+        // Device minimum and maximum grid boundaries.
+        assert_eq!(grid_uv(&image, logic, unlimited, 487_500), Ok(487_500));
+        assert_eq!(grid_uv(&image, logic, unlimited, 1_200_000), Ok(1_200_000));
+        assert_eq!(grid_uv(&image, sram, unlimited, 300_000), Ok(300_000));
+        assert_eq!(grid_uv(&image, sram, unlimited, 1_300_000), Ok(1_300_000));
+        assert_eq!(
+            grid_uv(&image, logic, unlimited, 1_206_000),
+            Err(Refusal::Unreachable {
+                rail: RAIL_LOGIC,
+                target_khz: 1_206_000,
+            })
+        );
+        assert_eq!(
+            grid_uv(&image, sram, unlimited, 1_306_250),
+            Err(Refusal::Unreachable {
+                rail: RAIL_SRAM,
+                target_khz: 1_306_250,
+            })
+        );
+
+        // A caller rail cap is part of the checked grid; outside the device
+        // limits no voltage is returned.
+        assert_eq!(
+            grid_uv(&image, logic, [800_000, u32::MAX], 806_000),
+            Err(Refusal::Unreachable {
+                rail: RAIL_LOGIC,
+                target_khz: 806_000,
+            })
+        );
+    }
+
+    #[test]
+    fn gp100_clock_curve_target_rails_picks_lowest_policy_pair() {
+        // LOGIC reaches 810_000 kHz at 812_500 uV; SRAM already reaches it at
+        // 806_250 uV. With delta min 0 the SRAM rail must rise to LOGIC.
+        let image = curve_image((0.001, 0.0), (0.001, 5.0));
+        let derived = call(
+            &image,
+            FusePolicy::Defaults,
+            curves(CurveUnits::Mhz2x),
+            [u32::MAX; RAILS],
+            TEST_GPC2_KHZ,
+            None,
+        )
+        .unwrap();
+        assert_eq!(derived.curve_min_uv, [812_500, 806_250]);
+        assert_eq!(derived.target().gpc2_khz, TEST_GPC2_KHZ);
+        assert_eq!(derived.target().rails_uv, [812_500, 812_500]);
+        assert_eq!(
+            derived.point().clocks_khz(),
+            [810_000, 1_544_000, 1_544_000, 1_670_000]
+        );
+        with_tables(&image, |_, voltage| {
+            for (rail, &uv) in derived.target().rails_uv.iter().enumerate() {
+                let device = rail_target_device(voltage, rail);
+                assert!(on_grid(device, uv), "rail {rail} {uv}");
+                assert!((device.min_uv..=device.max_uv).contains(&uv));
+            }
+        });
+
+        // A higher LOGIC pair is needed when SRAM's curve forces a delta above
+        // the policy maximum at the lowest LOGIC voltage: 1_000_000 - logic
+        // exceeds delta_max until LOGIC reaches 818_750 uV.
+        let image = curve_image((0.001, 10.0), (0.001, -189.5));
+        let derived = call(
+            &image,
+            FusePolicy::Defaults,
+            curves(CurveUnits::Mhz2x),
+            [u32::MAX; RAILS],
+            TEST_GPC2_KHZ,
+            None,
+        )
+        .unwrap();
+        assert_eq!(derived.curve_min_uv, [800_000, 1_000_000]);
+        assert_eq!(derived.target().rails_uv, [818_750, 1_000_000]);
+    }
+
+    fn rail_target_device(voltage: &VoltageTables, rail: usize) -> &VoltageDevice {
+        voltage
+            .device_for_domain(RAIL_DOMAINS[rail])
+            .expect("rail device")
+    }
+
+    #[test]
+    fn gp100_clock_curve_refuses_impossible_delta_max_and_limits() {
+        // Raw fuse 0 makes the policy delta maximum 0 and the minimum is 0, so
+        // SRAM must equal LOGIC. The caller caps LOGIC below SRAM's curve
+        // minimum (1_000_000), so no pair exists.
+        let image = curve_image((0.001, 10.0), (0.001, -189.5));
+        let mut words = [None; MAX_VARIABLES];
+        words[1] = Some(0);
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Raw(words),
+                curves(CurveUnits::Mhz2x),
+                [900_000, u32::MAX],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Validation(TargetRefusal::DeltaAbove {
+                delta_uv: 200_000,
+                max_uv: 0,
+            }))
+        );
+
+        // The curve reaches inside the device grid but above the VFE
+        // reliability limit (1_068_750 uV at 25 C).
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                1_189_000,
+                None,
+            ),
+            Err(Refusal::Validation(TargetRefusal::AboveLimit {
+                rail: RAIL_LOGIC,
+                uv: 1_193_750,
+                limit: TargetLimit::Reliability,
+                limit_uv: 1_068_750,
+            }))
+        );
+
+        // The curve never reaches the requested clock inside the device grid.
+        let image = curve_image((0.0005, 0.0), (0.0005, 0.0));
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Unreachable {
+                rail: RAIL_LOGIC,
+                target_khz: TEST_GPC2_KHZ,
+            })
+        );
+
+        // Only the SRAM curve falls short of the request.
+        let image = curve_image((0.001, 0.0), (0.0005, 0.0));
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Unreachable {
+                rail: RAIL_SRAM,
+                target_khz: TEST_GPC2_KHZ,
+            })
+        );
+
+        // A caller cap on LOGIC below the curve minimum refuses on that rail.
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [800_000, u32::MAX],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Unreachable {
+                rail: RAIL_LOGIC,
+                target_khz: TEST_GPC2_KHZ,
+            })
+        );
+    }
+
+    #[test]
+    fn gp100_clock_curve_refuses_fxp_missing_fuse_and_non_monotonic() {
+        // A curve root that reaches EQU_QUADRATIC_FXP refuses through gp100_vfe.
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        let fxp_curve = CurveMap::new(
+            ClockCurve::new(9, RAIL_LOGIC, CurveUnits::Mhz2x).unwrap(),
+            ClockCurve::new(SRAM_ROOT, RAIL_SRAM, CurveUnits::Mhz2x).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                fxp_curve,
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Vfe(VfeRefusal::QuadraticFxp(9)))
+        );
+
+        // A clock curve using the fused product refuses a missing raw fuse.
+        let mut fused = fixture_image();
+        set_equation(
+            &mut fused,
+            LOGIC_ROOT,
+            &curve_equation(0.001, 0.0, PRODUCT_VARIABLE),
+        );
+        set_equation(
+            &mut fused,
+            SRAM_ROOT,
+            &curve_equation(0.001, 0.0, VOLTAGE_VARIABLE),
+        );
+        assert_eq!(
+            call(
+                &fused,
+                FusePolicy::Raw([None; MAX_VARIABLES]),
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Vfe(VfeRefusal::MissingFuse(1)))
+        );
+
+        // A curve that falls as voltage rises is non-monotonic over the grid.
+        let mut falling = fixture_image();
+        set_equation(
+            &mut falling,
+            LOGIC_ROOT,
+            &curve_equation(-0.001, 2_000.0, VOLTAGE_VARIABLE),
+        );
+        set_equation(
+            &mut falling,
+            SRAM_ROOT,
+            &curve_equation(0.001, 0.0, VOLTAGE_VARIABLE),
+        );
+        assert_eq!(
+            call(
+                &falling,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::NotMonotonic { rail: RAIL_LOGIC })
+        );
+
+        // The same fall on the SRAM curve is refused on that rail.
+        let mut falling_sram = fixture_image();
+        set_equation(
+            &mut falling_sram,
+            LOGIC_ROOT,
+            &curve_equation(0.001, 0.0, VOLTAGE_VARIABLE),
+        );
+        set_equation(
+            &mut falling_sram,
+            SRAM_ROOT,
+            &curve_equation(-0.001, 2_000.0, VOLTAGE_VARIABLE),
+        );
+        assert_eq!(
+            call(
+                &falling_sram,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::NotMonotonic { rail: RAIL_SRAM })
+        );
+    }
+
+    #[test]
+    fn gp100_clock_curve_keeps_the_validator_refusal() {
+        // The curves read only the voltage variable, so their scan succeeds; the
+        // rail limit equations reach the missing raw fuse and the validator's
+        // refusal is kept instead of collapsing to `NoFeasiblePair`.
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Raw([None; MAX_VARIABLES]),
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                None,
+            ),
+            Err(Refusal::Validation(TargetRefusal::Vfe(
+                VfeRefusal::MissingFuse(1)
+            )))
+        );
+    }
+
+    #[test]
+    fn gp100_clock_curve_refuses_missing_and_unsupported_devices() {
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        with_tables(&image, |vfe, voltage| {
+            let rails = Rails::new(voltage, [u32::MAX; RAILS]).unwrap();
+            for (rail, domain) in [(RAIL_LOGIC, DOMAIN_LOGIC), (RAIL_SRAM, DOMAIN_SRAM)] {
+                let mut missing = *voltage;
+                remove_device(&mut missing, domain);
+                assert_eq!(
+                    target_rails(
+                        &p100_plan(),
+                        vfe,
+                        &missing,
+                        &rails,
+                        temp(TEST_KC),
+                        FusePolicy::Defaults,
+                        curves(CurveUnits::Mhz2x),
+                        TEST_GPC2_KHZ,
+                        None,
+                    ),
+                    Err(Refusal::MissingDevice(rail))
+                );
+            }
+            for (rail, domain, kind) in [
+                (RAIL_LOGIC, DOMAIN_LOGIC, DEVICE_PSV),
+                (RAIL_SRAM, DOMAIN_SRAM, DEVICE_TYPE_1),
+            ] {
+                let mut unsupported = *voltage;
+                set_device_kind(&mut unsupported, domain, kind);
+                assert_eq!(
+                    target_rails(
+                        &p100_plan(),
+                        vfe,
+                        &unsupported,
+                        &rails,
+                        temp(TEST_KC),
+                        FusePolicy::Defaults,
+                        curves(CurveUnits::Mhz2x),
+                        TEST_GPC2_KHZ,
+                        None,
+                    ),
+                    Err(Refusal::UnsupportedDevice { rail, kind })
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn gp100_clock_curve_psv_grid_deduplicates_repeated_voltages() {
+        // A 160-count period with a 1 uV full-scale step: duties 0..=159 all give
+        // the base voltage and only duty 160 gives base + 1 uV.
+        let device = VoltageDevice {
+            index: 1,
+            kind: DEVICE_PSV,
+            volt_domain: DOMAIN_SRAM,
+            settle_time_us: 0,
+            frequency_hz: 675_000,
+            min_uv: 300_000,
+            max_uv: 300_001,
+            base_uv: 300_000,
+            steps: 1,
+            scale_uv: 1,
+        };
+        let mut grid = RailGrid::new(&device, RAIL_SRAM).unwrap();
+        let mut voltages = Vec::new();
+        while let Some(uv) = grid.next_uv(300_000, 300_001) {
+            voltages.push(uv);
+        }
+        assert_eq!(voltages, [300_000, 300_001]);
+    }
+
+    #[test]
+    fn gp100_clock_curve_boot_self_check_is_two_sided() {
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        with_tables(&image, |vfe, _| {
+            let mapped = curves(CurveUnits::Mhz2x);
+            let matching = BootCheck {
+                rails_uv: [812_500, 812_500],
+                gpc2_khz: TEST_GPC2_KHZ,
+                tolerance_khz: 2_500,
+            };
+            assert_eq!(
+                mapped.check_boot(vfe, temp(TEST_KC), FusePolicy::Defaults, matching),
+                Ok(())
+            );
+
+            // The measured boot rail is below the curve for the boot clock.
+            let mismatch = BootCheck {
+                rails_uv: [800_000, 800_000],
+                gpc2_khz: TEST_GPC2_KHZ,
+                tolerance_khz: 5_000,
+            };
+            assert_eq!(
+                mapped.check_boot(vfe, temp(TEST_KC), FusePolicy::Defaults, mismatch),
+                Err(Refusal::BootCurve {
+                    rail: RAIL_LOGIC,
+                    predicted_khz: 800_000,
+                    boot_khz: TEST_GPC2_KHZ,
+                })
+            );
+
+            // A curve stated as 1x while it returns 2x MHz predicts nearly twice
+            // the measured boot clock: the upper bound refuses it.
+            let wrong_units = curves(CurveUnits::Mhz1x);
+            assert_eq!(
+                wrong_units.check_boot(vfe, temp(TEST_KC), FusePolicy::Defaults, matching),
+                Err(Refusal::BootCurve {
+                    rail: RAIL_LOGIC,
+                    predicted_khz: 1_625_000,
+                    boot_khz: TEST_GPC2_KHZ,
+                })
+            );
+
+            // One kHz outside the band is refused on the high side too.
+            let tight = BootCheck {
+                tolerance_khz: 2_499,
+                ..matching
+            };
+            assert_eq!(
+                mapped.check_boot(vfe, temp(TEST_KC), FusePolicy::Defaults, tight),
+                Err(Refusal::BootCurve {
+                    rail: RAIL_LOGIC,
+                    predicted_khz: 812_500,
+                    boot_khz: TEST_GPC2_KHZ,
+                })
+            );
+        });
+
+        // The optional hook runs before any derived target is returned.
+        assert_eq!(
+            call(
+                &image,
+                FusePolicy::Defaults,
+                curves(CurveUnits::Mhz2x),
+                [u32::MAX; RAILS],
+                TEST_GPC2_KHZ,
+                Some(BootCheck {
+                    rails_uv: [800_000, 800_000],
+                    gpc2_khz: TEST_GPC2_KHZ,
+                    tolerance_khz: 5_000,
+                }),
+            ),
+            Err(Refusal::BootCurve {
+                rail: RAIL_LOGIC,
+                predicted_khz: 800_000,
+                boot_khz: TEST_GPC2_KHZ,
+            })
+        );
+        assert!(call(
+            &image,
+            FusePolicy::Defaults,
+            curves(CurveUnits::Mhz2x),
+            [u32::MAX; RAILS],
+            TEST_GPC2_KHZ,
+            Some(BootCheck {
+                rails_uv: [812_500, 812_500],
+                gpc2_khz: TEST_GPC2_KHZ,
+                tolerance_khz: 2_500,
+            }),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn gp100_clock_curve_refuses_bad_temperature_rail_and_unproven_mapping() {
+        for temp_c in [0, 126, -1, i32::MAX] {
+            assert_eq!(
+                Temperature::from_celsius(temp_c),
+                Err(TargetRefusal::Temperature),
+                "{temp_c}"
+            );
+        }
+        assert_eq!(
+            ClockCurve::new(8, 2, CurveUnits::Mhz2x),
+            Err(Refusal::Rail(2))
+        );
+        let invalid = ClockCurve {
+            root: 8,
+            rail: 2,
+            units: CurveUnits::Mhz2x,
+        };
+        let image = curve_image((0.001, 0.0), (0.001, 0.0));
+        assert_eq!(
+            grid_uv(&image, invalid, [u32::MAX; RAILS], 800_000),
+            Err(Refusal::Rail(2))
+        );
+        assert_eq!(
+            CurveMap::new(
+                ClockCurve::new(8, RAIL_SRAM, CurveUnits::Mhz2x).unwrap(),
+                ClockCurve::new(10, RAIL_SRAM, CurveUnits::Mhz2x).unwrap(),
+            ),
+            Err(Refusal::Rail(RAIL_SRAM))
+        );
+
+        let program = ClockProgram {
+            index: 0,
+            kind: MASTER_RATIO,
+            source: 0,
+            ovoc: false,
+            max_mhz: 2_000,
+            param0: 0,
+            param1: 0,
+            reserved: [0; 8],
+            slaves: [SlaveEntry {
+                domain: 0,
+                param: 0,
+            }; 4],
+            vf: [
+                VfEntry {
+                    vfe_equation: 8,
+                    gain_equation: 0,
+                },
+                VfEntry {
+                    vfe_equation: 10,
+                    gain_equation: 1,
+                },
+            ],
+        };
+        assert_eq!(
+            CurveMap::from_gpc_program(&program),
+            Err(Refusal::VfRailMappingUnproven)
+        );
+    }
+
+    // Real-ROM diagnostic tests. They skip cleanly when the P100 fixtures
+    // are absent and never assert the unproven VF-entry-to-rail mapping or
+    // curve units; they only print what each hypothesis gives.
+    fn read_rom(card: &str) -> Option<Vec<u8>> {
+        let home =
+            std::env::var_os("HOME").expect("HOME must be set to locate the GP100 ROM fixtures");
+        let path = std::path::PathBuf::from(home)
+            .join(std::format!("nvdriver-test/vbios/gp100-{card}.rom"));
+        match std::fs::read(&path) {
+            Ok(rom) => Some(rom),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("{card}: read {}: {err}", path.display()),
+        }
+    }
+
+    fn diagnose_rom(card: &str, rom: &[u8]) {
+        let image = Gp100Rom::new(rom).unwrap();
+        let tables = Gp100Tables::from_rom(&image).unwrap();
+        let plan = ClockPlan::from_tables(&tables.clocks, &tables.pstates).unwrap();
+        assert_eq!(tables.clocks.flls.count(), 9, "{card}");
+        for fll in tables.clocks.flls.flls() {
+            let root = fll.min_freq_vfe_equation;
+            assert_ne!(root, 0xff, "{card} fll {}", fll.index);
+            assert!(
+                tables
+                    .vfe
+                    .equation(root)
+                    .is_some_and(|equation| equation[0] != 0),
+                "{card} fll {} root {root}",
+                fll.index
+            );
+        }
+        // The GPC domain is the one with an FLL whose nvgpu ID is a GPC ID
+        // (3 or above); its plan program is a single master-ratio program.
+        let gpc_domain = tables
+            .clocks
+            .flls
+            .flls()
+            .find(|fll| fll.device_id >= 3)
+            .map(|fll| fll.domain)
+            .expect("a GPC FLL");
+        let (first, last) = tables
+            .clocks
+            .domains
+            .get(gpc_domain)
+            .and_then(|domain| domain.programs)
+            .expect("GPC program range");
+        assert_eq!(first, last, "{card}");
+        let program = tables
+            .clocks
+            .programs
+            .programs()
+            .get(usize::from(first))
+            .expect("GPC program");
+        assert_eq!(program.kind, MASTER_RATIO, "{card}");
+        let roots = [program.vf[0].vfe_equation, program.vf[1].vfe_equation];
+        assert!(roots.iter().all(|&root| root != 0xff), "{card}");
+        let boot = [
+            tables.voltage.rails()[0].boot_uv,
+            tables.voltage.rails()[1].boot_uv,
+        ];
+        std::println!(
+            "{card}: GPC program e{first} VF roots {roots:?}, boot rails {boot:?}, plan points {}..{}, {:?}..{:?}",
+            plan.point_khz(0)[0],
+            plan.point_khz(u32::MAX)[0],
+            plan.point_khz(0),
+            plan.point_khz(u32::MAX),
+        );
+        let temperature = temp(TEST_KC);
+        let fuses = FusePolicy::Defaults;
+        let rails = Rails::new(&tables.voltage, [u32::MAX; RAILS]).unwrap();
+        for (n, &root) in roots.iter().enumerate() {
+            for units in [CurveUnits::Mhz1x, CurveUnits::Mhz2x] {
+                let curve = ClockCurve::new(root, RAIL_LOGIC, units).unwrap();
+                let rail_values: Vec<_> = boot
+                    .iter()
+                    .map(|&uv| (uv, curve.evaluate(&tables.vfe, temperature, fuses, uv)))
+                    .collect();
+                std::println!("  VF{n} e{root} {units:?} boot {rail_values:?}");
+            }
+        }
+        // Print what each unpublished mapping/units hypothesis derives, without
+        // asserting it: the mapping and units are not established by this tree.
+        for swap in [false, true] {
+            let [logic_root, sram_root] = if swap { [roots[1], roots[0]] } else { roots };
+            for units in [CurveUnits::Mhz1x, CurveUnits::Mhz2x] {
+                let Ok(map) = CurveMap::new(
+                    ClockCurve::new(logic_root, RAIL_LOGIC, units).unwrap(),
+                    ClockCurve::new(sram_root, RAIL_SRAM, units).unwrap(),
+                ) else {
+                    continue;
+                };
+                for gpc2_khz in [0, TEST_GPC2_KHZ, u32::MAX] {
+                    let derived = target_rails(
+                        &plan,
+                        &tables.vfe,
+                        &tables.voltage,
+                        &rails,
+                        temperature,
+                        fuses,
+                        map,
+                        gpc2_khz,
+                        None,
+                    );
+                    std::println!(
+                        "  hypothesis roots {logic_root}/{sram_root} {units:?} gpc2 {gpc2_khz} -> {derived:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gp100_rom_clock_curves_0a() {
+        match read_rom("0a") {
+            Some(rom) => diagnose_rom("0a", &rom),
+            None => std::println!(
+                "skipped: gp100_rom_clock_curves_0a: $HOME/nvdriver-test/vbios/gp100-0a.rom not found"
+            ),
+        }
+    }
+
+    #[test]
+    fn gp100_rom_clock_curves_09() {
+        match read_rom("09") {
+            Some(rom) => diagnose_rom("09", &rom),
+            None => std::println!(
+                "skipped: gp100_rom_clock_curves_09: $HOME/nvdriver-test/vbios/gp100-09.rom not found"
+            ),
+        }
+    }
+}

@@ -521,6 +521,33 @@ pub(super) mod tests {
         r
     }
 
+    /// Test-only: drop the device for `domain` from parsed tables (the ROM
+    /// parser refuses such tables; the rail-target search still checks a
+    /// missing device).
+    pub fn remove_device(tables: &mut VoltageTables, domain: u8) {
+        for slot in &mut tables.devices {
+            if let Some(device) = *slot {
+                if device.volt_domain == domain {
+                    *slot = None;
+                }
+            }
+        }
+        tables.device_count = tables.devices.iter().flatten().count() as u8;
+    }
+
+    /// Test-only: change the device kind for `domain` without re-parsing the
+    /// table, to exercise the rail-target search's unsupported-device refusal.
+    pub fn set_device_kind(tables: &mut VoltageTables, domain: u8, kind: u8) {
+        if let Some(device) = tables
+            .devices
+            .iter_mut()
+            .flatten()
+            .find(|device| device.volt_domain == domain)
+        {
+            device.kind = kind;
+        }
+    }
+
     /// The P100 shape: a type-1 LOGIC device, a PSV SRAM device at 675 kHz,
     /// two rails and one split-rail policy.
     pub fn install(image: &mut Image) {
