@@ -24,6 +24,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_pmu_survey_set(on: bool);
     safe fn fixture_gp100_plan_set(on: bool);
     safe fn fixture_gp100_pwr_cap_set(on: bool);
+    safe fn fixture_gp100_idle_s_set(value: u32);
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
@@ -489,6 +490,7 @@ fn the_pmu_survey_option_is_read_from_the_module_parameter() {
 fn the_plan_and_power_cap_options_are_read_from_the_module_parameters() {
     assert!(!plan_enabled());
     assert!(!power_cap_enabled());
+    assert_eq!(idle_after_ms(), 0);
     fixture_gp100_plan_set(true);
     let _restore_plan = Restore(|| fixture_gp100_plan_set(false));
     assert!(plan_enabled());
@@ -497,6 +499,44 @@ fn the_plan_and_power_cap_options_are_read_from_the_module_parameters() {
     let _restore_cap = Restore(|| fixture_gp100_pwr_cap_set(false));
     assert!(power_cap_enabled());
     assert!(plan_enabled());
+    fixture_gp100_idle_s_set(5);
+    let _restore_idle = Restore(|| fixture_gp100_idle_s_set(0));
+    assert_eq!(idle_after_ms(), 5_000);
+    fixture_gp100_idle_s_set(3601);
+    assert_eq!(idle_after_ms(), 0);
+}
+
+#[test]
+fn log_plan_decision_records_thermal_and_idle_notes() {
+    let _ = crate::rmapi_engine::take_test_notes();
+    log_lines();
+    let decision = nv_rs_core::gpu::gp100_plan::HoldDecision {
+        governor: None,
+        move_from: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+        move_to: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+        move_outcome: 0,
+        target: 2,
+        ceiling: nv_rs_core::gpu::gp100_plan::NO_RUNG,
+        thermal: Some(nv_rs_core::gpu::gp100_thermal::Decision::Engaged { celsius: 82 }),
+        idle: Some(nv_rs_core::gpu::gp100_idle::Change::WentIdle(5_000)),
+    };
+    log_plan_decision(ptr::null_mut(), &decision);
+    assert_eq!(
+        crate::rmapi_engine::take_test_notes(),
+        [
+            (
+                crate::gp100_plan::NOTE_GP100_PLAN_THERMAL,
+                (1u32 << 24) | (82u32 << 16) | (82u32 << 8)
+            ),
+            (crate::gp100_plan::NOTE_GP100_PLAN_THERMAL, 2),
+            (
+                crate::gp100_plan::NOTE_GP100_PLAN_IDLE,
+                (1u32 << 24) | 5_000
+            ),
+            (crate::gp100_plan::NOTE_GP100_PLAN_IDLE, 2),
+        ]
+    );
+    assert!(log_lines().contains("thermal ceiling"));
 }
 
 #[test]

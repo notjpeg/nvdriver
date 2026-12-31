@@ -4496,6 +4496,7 @@ fn gp100_runtime_tick(
             |view| crate::gp100_plan::PlanView {
                 app_clock: view.app_clock,
                 cap_mw: view.cap_mw,
+                activity_epoch: view.activity_epoch,
             },
         )
     } else {

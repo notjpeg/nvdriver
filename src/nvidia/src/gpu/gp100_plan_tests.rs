@@ -3,7 +3,9 @@ extern crate std;
 use super::*;
 use crate::gpu::gp100_app_clock::{floor_rung, AppClock, COOLDOWN_MS, FREQUENCIES};
 use crate::gpu::gp100_clock_plan::tests::p100_plan;
+use crate::gpu::gp100_idle::Change as IdleChange;
 use crate::gpu::gp100_power_cap::{Decision, LOST_S, UP_HOLD_BACK_S, WINDOW};
+use crate::gpu::gp100_thermal::Decision as ThermalDecision;
 use std::vec;
 use std::vec::Vec;
 
@@ -273,6 +275,8 @@ fn an_enabled_application_limit_moves_once_and_holds() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let mut path = FakePath::new(MoveOutcome::Moved);
@@ -301,6 +305,8 @@ fn without_an_enabled_limit_the_hold_stays_at_its_boot_rung() {
         reading_mw: None,
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     for _ in 0..3 {
@@ -325,6 +331,8 @@ fn governor_lowers_ceiling_at_most_to_the_floor_and_warns_there() {
         reading_mw: Some(200_000),
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let mut saw_down = false;
@@ -368,6 +376,8 @@ fn governor_lost_reading_holds_and_warns_never_raises() {
         reading_mw: Some(200_000),
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     // Settle one step down so a ceiling exists.
@@ -433,6 +443,8 @@ fn governor_cap_cleared_releases_the_ceiling_and_returns_to_the_base_rung() {
         reading_mw: Some(200_000),
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     for _ in 0..WINDOW {
@@ -448,6 +460,8 @@ fn governor_cap_cleared_releases_the_ceiling_and_returns_to_the_base_rung() {
         reading_mw: None,
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 2_000,
     };
     let decision = hold.tick(&rungs, cleared, &mut path);
@@ -466,6 +480,8 @@ fn governor_cap_cleared_releases_the_ceiling_and_returns_to_the_base_rung() {
         reading_mw: Some(200_000),
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 3_000,
     };
     let decision = hold.tick(&rungs, default_cap, &mut path);
@@ -493,6 +509,8 @@ fn a_refused_move_blocks_the_rung_and_stops_up_moves_until_the_limit_changes() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let decision = hold.tick(&rungs, input, &mut path);
@@ -535,6 +553,8 @@ fn a_guard_trip_stops_moves_and_restore_returns_to_boot() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let mut path = FakePath::new(MoveOutcome::GuardTrip);
@@ -584,6 +604,8 @@ fn a_missing_allow_move_temperature_skips_the_move_but_keeps_the_target() {
         reading_mw: None,
         feed_governor: false,
         allow_move: false,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let mut path = FakePath::new(MoveOutcome::Moved);
@@ -611,6 +633,8 @@ fn a_refused_or_failed_rung_is_retried_after_the_cooldown() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 500,
     };
     let decision = hold.tick(&rungs, down, &mut path);
@@ -625,6 +649,8 @@ fn a_refused_or_failed_rung_is_retried_after_the_cooldown() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     path.outcome = MoveOutcome::Refused;
@@ -635,6 +661,8 @@ fn a_refused_or_failed_rung_is_retried_after_the_cooldown() {
     // The failed move up lowered the move ceiling below the rung it failed at: the target is
     // the rung held, and nothing is retried while the cooldown runs.
     let early = HoldInput {
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000 + COOLDOWN_MS - 1,
         ..input
     };
@@ -645,6 +673,8 @@ fn a_refused_or_failed_rung_is_retried_after_the_cooldown() {
     // After the cooldown the ceiling lifts and the same limit tries the boot rung again.
     path.outcome = MoveOutcome::Moved;
     let after = HoldInput {
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000 + COOLDOWN_MS,
         ..input
     };
@@ -672,6 +702,8 @@ fn a_target_above_the_boot_rung_is_refused() {
         reading_mw: None,
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     // 1113 MHz shown above an idle 405 MHz boot: refused, the plan holds the boot rung.
@@ -679,6 +711,8 @@ fn a_target_above_the_boot_rung_is_refused() {
         let decision = hold.tick(
             &rungs,
             HoldInput {
+                temperature_c: Some(25),
+                work: false,
                 now_ms: 1_000 + tick,
                 ..idle
             },
@@ -706,6 +740,8 @@ fn a_target_above_the_boot_rung_is_refused() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let decision = hold.tick(&rungs, down, &mut path);
@@ -718,6 +754,8 @@ fn a_target_above_the_boot_rung_is_refused() {
             requested_mhz2: FREQUENCIES[FREQUENCIES.len() - 1],
             enabled: true,
         },
+        temperature_c: Some(25),
+        work: false,
         now_ms: 2_000,
         ..down
     };
@@ -750,6 +788,8 @@ fn a_refused_down_move_is_blocked_until_the_cooldown_expires() {
         reading_mw: None,
         feed_governor: false,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 5_000,
     };
     let mut path = FakePath::new(MoveOutcome::Refused);
@@ -760,6 +800,8 @@ fn a_refused_down_move_is_blocked_until_the_cooldown_expires() {
     assert_eq!(hold.ceiling(), NO_RUNG);
     // The refused rung is not tried again while blocked.
     let early = HoldInput {
+        temperature_c: Some(25),
+        work: false,
         now_ms: 5_000 + COOLDOWN_MS - 1,
         ..input
     };
@@ -768,6 +810,8 @@ fn a_refused_down_move_is_blocked_until_the_cooldown_expires() {
     // After the cooldown the rung is tried again.
     path.outcome = MoveOutcome::Moved;
     let after = HoldInput {
+        temperature_c: Some(25),
+        work: false,
         now_ms: 5_000 + COOLDOWN_MS,
         ..input
     };
@@ -776,6 +820,129 @@ fn a_refused_down_move_is_blocked_until_the_cooldown_expires() {
     assert_eq!(path.moves.len(), 2);
     assert_eq!(path.moves[1].0, floor);
     assert_eq!(usize::from(hold.held()), floor);
+}
+
+#[test]
+fn a_refused_thermal_down_move_is_retried_on_the_next_tick() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = (floor + 4).min(rungs.len() - 1);
+    assert!(boot > floor);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    let mut path = FakePath::new(MoveOutcome::Refused);
+    let input = HoldInput {
+        app_clock: AppClock::DEFAULT,
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        allow_move: true,
+        temperature_c: Some(82),
+        work: false,
+        now_ms: 1_000,
+    };
+    // Two hot readings do not trip; the third engages the ceiling and is refused at the floor.
+    for tick in 0..2u64 {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 1_000 + tick * 1_000,
+                ..input
+            },
+            &mut path,
+        );
+        assert_eq!(decision.move_outcome, 0);
+    }
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 3_000,
+            ..input
+        },
+        &mut path,
+    );
+    assert_eq!(
+        decision.thermal,
+        Some(ThermalDecision::Engaged { celsius: 82 })
+    );
+    assert_eq!(decision.target as usize, floor);
+    assert_eq!(decision.move_outcome, 2);
+    assert_eq!(path.moves.len(), 1);
+    // The thermal ceiling is not held off for the application clock cooldown: the next tick
+    // tries the floor again and holds it.
+    path.outcome = MoveOutcome::Moved;
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 4_000,
+            ..input
+        },
+        &mut path,
+    );
+    assert_eq!(decision.target as usize, floor);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(path.moves.len(), 2);
+    assert_eq!(path.moves[1].0, floor);
+    assert_eq!(usize::from(hold.held()), floor);
+}
+
+#[test]
+fn a_refused_idle_down_move_is_retried_on_the_next_tick() {
+    let rungs = rungs();
+    let boot = rungs.len() - 1;
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    hold.enable_idle(2_000);
+    let mut path = FakePath::new(MoveOutcome::Refused);
+    let input = HoldInput {
+        app_clock: AppClock::DEFAULT,
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        allow_move: true,
+        temperature_c: Some(25),
+        work: false,
+        now_ms: 1_000,
+    };
+    for tick in 0..2u64 {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 1_000 + tick * 1_000,
+                ..input
+            },
+            &mut path,
+        );
+        assert_eq!(decision.idle, None);
+        assert_eq!(decision.move_outcome, 0);
+    }
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 3_000,
+            ..input
+        },
+        &mut path,
+    );
+    assert_eq!(decision.idle, Some(IdleChange::WentIdle(2_000)));
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 2);
+    assert_eq!(path.moves.len(), 1);
+    // The idle drop is not held off for the application clock cooldown: the next tick tries
+    // rung 0 again and holds it.
+    path.outcome = MoveOutcome::Moved;
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 4_000,
+            ..input
+        },
+        &mut path,
+    );
+    assert_eq!(decision.idle, None);
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to, 0);
+    assert_eq!(path.moves.len(), 2);
+    assert_eq!(hold.held(), 0);
 }
 
 #[test]
@@ -790,6 +957,8 @@ fn a_tick_without_a_board_power_poll_does_not_feed_the_governor() {
         reading_mw: Some(200_000),
         feed_governor: true,
         allow_move: true,
+        temperature_c: Some(25),
+        work: false,
         now_ms: 1_000,
     };
     let mut path = FakePath::new(MoveOutcome::Moved);
@@ -811,6 +980,8 @@ fn a_tick_without_a_board_power_poll_does_not_feed_the_governor() {
         let decision = hold.tick(
             &rungs,
             HoldInput {
+                temperature_c: Some(25),
+                work: false,
                 now_ms: 2_000 + tick * 1_000,
                 ..non_poll
             },
@@ -830,6 +1001,8 @@ fn a_tick_without_a_board_power_poll_does_not_feed_the_governor() {
         let decision = hold.tick(
             &rungs,
             HoldInput {
+                temperature_c: Some(25),
+                work: false,
                 now_ms: 10_000 + tick * 1_000,
                 ..lost
             },
@@ -842,4 +1015,424 @@ fn a_tick_without_a_board_power_poll_does_not_feed_the_governor() {
         assert_eq!(hold.ceiling(), ceiling);
     }
     assert!(warned);
+}
+
+/// Pushes `temperature_c` at `now_ms` with no application clock limit and no board power poll.
+fn thermal_tick(
+    hold: &mut Hold,
+    rungs: &[Rung],
+    path: &mut FakePath,
+    temperature_c: Option<u32>,
+    now_ms: u64,
+) -> HoldDecision {
+    hold.tick(
+        rungs,
+        HoldInput {
+            app_clock: AppClock::DEFAULT,
+            cap_mw: None,
+            reading_mw: None,
+            feed_governor: false,
+            temperature_c,
+            work: false,
+            allow_move: true,
+            now_ms,
+        },
+        path,
+    )
+}
+
+#[test]
+fn the_thermal_ceiling_clamps_to_the_floor_and_holds_through_hysteresis() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = (floor + 4).min(rungs.len() - 1);
+    assert!(boot > floor);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    // Two readings at 82 C do not trip; the third in a row engages and moves to the floor.
+    let first = thermal_tick(&mut hold, &rungs, &mut path, Some(82), 1_000);
+    assert_eq!(first.thermal, None);
+    assert_eq!(first.target as usize, boot);
+    assert_eq!(first.move_outcome, 0);
+    let second = thermal_tick(&mut hold, &rungs, &mut path, Some(83), 2_000);
+    assert_eq!(second.thermal, None);
+    assert_eq!(second.move_outcome, 0);
+    let engaged = thermal_tick(&mut hold, &rungs, &mut path, Some(82), 3_000);
+    assert_eq!(
+        engaged.thermal,
+        Some(ThermalDecision::Engaged { celsius: 82 })
+    );
+    assert_eq!(engaged.target as usize, floor);
+    assert_eq!(engaged.move_outcome, 1);
+    assert_eq!(engaged.move_to as usize, floor);
+    assert!(hold.thermal_engaged());
+    assert_eq!(usize::from(hold.held()), floor);
+    // 78 C is not 5 C under 82 C: the ceiling is held for as long as it lasts.
+    for second in 0..60u64 {
+        let decision = thermal_tick(
+            &mut hold,
+            &rungs,
+            &mut path,
+            Some(78),
+            4_000 + second * 1_000,
+        );
+        assert_eq!(decision.thermal, None);
+        assert_eq!(decision.target as usize, floor);
+        assert_eq!(decision.move_outcome, 0);
+    }
+    // 77 C for 30 s releases; the plan returns to the boot rung (never above it) in that tick.
+    let cool_start = 100_000;
+    let mut released = None;
+    for second in 0..31u64 {
+        let decision = thermal_tick(
+            &mut hold,
+            &rungs,
+            &mut path,
+            Some(77),
+            cool_start + second * 1_000,
+        );
+        if let Some(ThermalDecision::Released { celsius, peak, ms }) = decision.thermal {
+            assert_eq!((celsius, peak, ms), (77, 82, cool_start + 30_000 - 3_000));
+            assert_eq!(decision.target as usize, boot);
+            assert_eq!(decision.move_outcome, 1);
+            released = Some(second);
+        } else {
+            assert_eq!(decision.target as usize, floor);
+            assert_eq!(decision.move_outcome, 0);
+        }
+    }
+    assert_eq!(released, Some(30));
+    assert!(!hold.thermal_engaged());
+    assert_eq!(usize::from(hold.held()), boot);
+    let back = thermal_tick(&mut hold, &rungs, &mut path, Some(77), cool_start + 31_000);
+    assert_eq!(back.target as usize, boot);
+    assert_eq!(back.move_outcome, 0);
+}
+
+#[test]
+fn an_invalid_temperature_refuses_the_move_and_keeps_the_thermal_ceiling() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = (floor + 4).min(rungs.len() - 1);
+    let low = HoldInput {
+        app_clock: AppClock {
+            requested_mhz2: 1113,
+            enabled: true,
+        },
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        temperature_c: None,
+        work: false,
+        allow_move: true,
+        now_ms: 1_000,
+    };
+    // An invalid (PRI/unreadable) temperature refuses the move even with `allow_move`.
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let decision = hold.tick(&rungs, low, &mut path);
+    assert_eq!(decision.thermal, Some(ThermalDecision::Lost));
+    assert_eq!(decision.move_outcome, 0);
+    assert!(path.moves.is_empty());
+    // The next valid reading moves as the limit asks.
+    let valid = HoldInput {
+        temperature_c: Some(25),
+        now_ms: 2_000,
+        ..low
+    };
+    let decision = hold.tick(&rungs, valid, &mut path);
+    assert_eq!(decision.thermal, None);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(usize::from(hold.held()), floor);
+
+    // Engaged: invalid readings hold the ceiling and never release it.
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    for tick in 0..3 {
+        thermal_tick(&mut hold, &rungs, &mut path, Some(82), 1_000 + tick * 1_000);
+    }
+    assert!(hold.thermal_engaged());
+    for tick in 0..60u64 {
+        let decision = thermal_tick(&mut hold, &rungs, &mut path, None, 10_000 + tick * 1_000);
+        assert_eq!(decision.target as usize, floor);
+        assert_eq!(decision.move_outcome, 0);
+        assert_eq!(
+            decision.thermal,
+            (tick == 0).then_some(ThermalDecision::Lost)
+        );
+    }
+    assert!(hold.thermal_engaged());
+    let mut released = false;
+    for tick in 0..31u64 {
+        let decision = thermal_tick(
+            &mut hold,
+            &rungs,
+            &mut path,
+            Some(77),
+            100_000 + tick * 1_000,
+        );
+        released |= matches!(decision.thermal, Some(ThermalDecision::Released { .. }));
+    }
+    assert!(released);
+    assert!(!hold.thermal_engaged());
+}
+
+#[test]
+fn idle_drops_to_rung_0_and_wakes_never_above_the_boot_rung() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = rungs.len() - 1;
+    assert!(boot > floor && floor > 0);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    hold.enable_idle(2_000);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let high = HoldInput {
+        app_clock: AppClock {
+            requested_mhz2: FREQUENCIES[FREQUENCIES.len() - 1],
+            enabled: true,
+        },
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        temperature_c: Some(25),
+        work: false,
+        allow_move: true,
+        now_ms: 1_000,
+    };
+    // Two quiet seconds are not enough; the third moves to rung 0 (405 MHz shown).
+    for tick in 0..2 {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 1_000 + tick * 1_000,
+                ..high
+            },
+            &mut path,
+        );
+        assert_eq!(decision.idle, None);
+        assert_eq!(decision.target as usize, boot);
+        assert_eq!(decision.move_outcome, 0);
+    }
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 3_000,
+            ..high
+        },
+        &mut path,
+    );
+    assert_eq!(decision.idle, Some(IdleChange::WentIdle(2_000)));
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to, 0);
+    assert_eq!(path.moves[0], (0, 810_000, BOOT_UV));
+    assert_eq!(hold.held(), 0);
+    assert!(hold.idle());
+    // The high application clock limit does not raise the idle target.
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            now_ms: 4_000,
+            ..high
+        },
+        &mut path,
+    );
+    assert_eq!(decision.idle, None);
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 0);
+    // Work wakes at once and the target returns to the boot rung at most, never above it.
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            work: true,
+            now_ms: 5_000,
+            ..high
+        },
+        &mut path,
+    );
+    assert_eq!(decision.idle, Some(IdleChange::Woke(2_000)));
+    assert_eq!(decision.target as usize, boot);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to as usize, boot);
+    assert_eq!(hold.held() as usize, boot);
+    assert!(!hold.idle());
+
+    // With the boot rung at rung 0 (idle boot point), a high limit never moves above it.
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[0]), BOOT_UV).unwrap();
+    hold.enable_idle(0);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let awake = HoldInput {
+        now_ms: 1_000,
+        ..high
+    };
+    let decision = hold.tick(&rungs, awake, &mut path);
+    assert_eq!(decision.target, 0);
+    assert_eq!(decision.move_outcome, 0);
+    assert!(path.moves.is_empty());
+}
+
+#[test]
+fn idle_and_the_thermal_ceiling_leave_the_idle_rung_at_zero() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = (floor + 3).min(rungs.len() - 1);
+    assert!(boot > floor && floor > 0);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    hold.enable_idle(1_000);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let input = HoldInput {
+        app_clock: AppClock::DEFAULT,
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        temperature_c: Some(82),
+        work: false,
+        allow_move: true,
+        now_ms: 1_000,
+    };
+    // Three hot readings while quiet: the thermal ceiling engages and the idle drop both
+    // happen; the lowest rung wins (the thermal ceiling never raises the idle rung to the floor).
+    let mut idle = false;
+    for tick in 0..3u64 {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 1_000 + tick * 1_000,
+                ..input
+            },
+            &mut path,
+        );
+        idle |= decision.idle == Some(IdleChange::WentIdle(1_000));
+    }
+    assert!(idle);
+    assert!(hold.thermal_engaged());
+    assert!(hold.idle());
+    assert_eq!(hold.held(), 0);
+    // Work while still hot wakes to the floor, not the boot rung.
+    let decision = hold.tick(
+        &rungs,
+        HoldInput {
+            work: true,
+            now_ms: 10_000,
+            ..input
+        },
+        &mut path,
+    );
+    assert_eq!(decision.target as usize, floor);
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to as usize, floor);
+    assert_eq!(usize::from(hold.held()), floor);
+}
+
+#[test]
+fn idle_waits_for_quiet_and_wakes_on_a_rising_board_power_reading() {
+    let rungs = rungs();
+    let boot = rungs.len() - 1;
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    hold.enable_idle(2_000);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let base = HoldInput {
+        app_clock: AppClock::DEFAULT,
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: true,
+        temperature_c: Some(25),
+        work: false,
+        allow_move: true,
+        now_ms: 1_000,
+    };
+    let tick = |hold: &mut Hold, path: &mut FakePath, reading: Option<u32>, now_ms: u64| {
+        hold.tick(
+            &rungs,
+            HoldInput {
+                reading_mw: reading,
+                now_ms,
+                ..base
+            },
+            path,
+        )
+    };
+    // First fresh reading is only the baseline; a rising reading restarts the quiet time.
+    assert_eq!(tick(&mut hold, &mut path, Some(40_000), 1_000).idle, None);
+    assert_eq!(tick(&mut hold, &mut path, Some(43_000), 2_000).idle, None);
+    // Stable readings: quiet since 3_000; 2 s later the card goes idle.
+    assert_eq!(tick(&mut hold, &mut path, Some(43_000), 3_000).idle, None);
+    assert_eq!(tick(&mut hold, &mut path, Some(43_000), 4_000).idle, None);
+    let decision = tick(&mut hold, &mut path, Some(43_000), 5_000);
+    assert_eq!(decision.idle, Some(IdleChange::WentIdle(2_000)));
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to, 0);
+    // A drop (the idle drop itself) is not activity.
+    let decision = tick(&mut hold, &mut path, Some(35_000), 6_000);
+    assert_eq!(decision.idle, None);
+    assert_eq!(decision.target, 0);
+    assert!(hold.idle());
+    // A rise of the policy margin while idle wakes the card.
+    let decision = tick(&mut hold, &mut path, Some(38_000), 7_000);
+    assert_eq!(decision.idle, Some(IdleChange::Woke(2_000)));
+    assert_eq!(decision.move_outcome, 1);
+    assert_eq!(decision.move_to as usize, boot);
+    assert!(!hold.idle());
+}
+
+#[test]
+fn idle_is_off_by_default_and_the_power_cap_ignores_the_idle_rung() {
+    let rungs = rungs();
+    let floor = floor_rung(&rungs);
+    let boot = (floor + 4).min(rungs.len() - 1);
+    let mut hold = Hold::new(&rungs, boot_coords(&rungs[boot]), BOOT_UV).unwrap();
+    assert_eq!(hold.idle_after_ms(), 0);
+    let mut path = FakePath::new(MoveOutcome::Moved);
+    let quiet = HoldInput {
+        app_clock: AppClock::DEFAULT,
+        cap_mw: None,
+        reading_mw: None,
+        feed_governor: false,
+        temperature_c: Some(25),
+        work: false,
+        allow_move: true,
+        now_ms: 1_000,
+    };
+    for tick in 0..60u64 {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 1_000 + tick * 1_000,
+                ..quiet
+            },
+            &mut path,
+        );
+        assert_eq!(decision.idle, None);
+        assert_eq!(decision.target as usize, boot);
+    }
+    assert!(!hold.idle());
+    assert!(path.moves.is_empty());
+
+    // With the cap over the limit and idle on: the idle drop lands at rung 0 and the governor
+    // does not count the idle rung against the cap.
+    hold.enable_idle(1_000);
+    let capped = HoldInput {
+        cap_mw: Some(150_000),
+        reading_mw: Some(200_000),
+        feed_governor: true,
+        ..quiet
+    };
+    let mut decisions = vec![];
+    for tick in 0..WINDOW {
+        let decision = hold.tick(
+            &rungs,
+            HoldInput {
+                now_ms: 10_000 + tick as u64 * 1_000,
+                ..capped
+            },
+            &mut path,
+        );
+        if let Some(decision) = decision.governor {
+            decisions.push(decision);
+        }
+    }
+    assert!(decisions.is_empty(), "{decisions:?}");
+    assert_eq!(hold.ceiling(), NO_RUNG);
+    assert!(hold.idle());
+    assert_eq!(hold.held(), 0);
 }
