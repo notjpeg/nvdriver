@@ -18,15 +18,19 @@
 //! (`TableSetup::None`) is used. Hardware validation has not been done on a P100 with this path:
 //! `gp100_plan=1` is the explicit opt-in gate until it is.
 //!
-//! Moves hold the measured boot rail voltages (no per-card voltage ladder or curve is stored in
-//! this tree) and change only the plan's four-clock rung: the measured boot point's rails are
-//! carried into each `gp100_clock_move` target and revalidated by `gp100_rail_target`. There is
-//! no rail-raise path, so the plan never moves to a rung above the measured boot rung: the
-//! ceiling is clamped to the boot rung and an application clock limit or governor step-up above
-//! it stays at the boot rung (only equal or lower rungs are reached). A rung that does not reach
-//! its clocks is restored to the boot point and is not tried again until the application clock
-//! limit changes or its cooldown expires. A guard trip or session distrust stops all further
-//! moves and reports the plan not ready.
+//! Moves change only the plan's four-clock rung and validate every target with
+//! `gp100_rail_target`. With `gp100_plan_rails=0` (default) a move holds the measured boot rail
+//! voltages (no per-card voltage ladder or curve is stored in this tree): the measured boot
+//! point's rails are carried into each `gp100_clock_move` target, so the ceiling is clamped to
+//! the boot rung and an application clock limit or governor step-up above it stays at the boot
+//! rung (only equal or lower rungs are reached). With `gp100_plan_rails=1` each move proves the
+//! card's GPC master clock program from the live fuse words and derives the validated target
+//! rails for the target rung at the live temperature (`gp100_rail_plan::derive_rung_target`),
+//! so a rung above the measured boot rung can be targeted; a fuse, proof or validation refusal
+//! fails closed with note `fe000002` and never falls back to the boot rails. A rung that does
+//! not reach its clocks is restored to the boot point and is not tried again until the
+//! application clock limit changes or its cooldown expires. A guard trip or session distrust
+//! stops all further moves and reports the plan not ready.
 //!
 //! The power cap (`gp100_pwr_cap`) feeds [`gp100_power_cap::Governor`] once per poll tick with a
 //! live reading only (`Some(mw)` for a fresh `P100Poll::Reading`, `None` for `Retry`, `Stopped`
@@ -44,9 +48,9 @@
 //!
 //! The opt-in idle drop (`gp100_idle_s`, off by default) lowers the target to rung 0 (405 MHz,
 //! the lowest VBIOS plan rung) after that many quiet seconds and raises it on the next activity,
-//! through the same checked move at the measured boot rails. It never targets above the measured
-//! boot rung, because there is no rail-raise path. No register or voltage is written by this
-//! state machine.
+//! through the same checked move: at the measured boot rails, and never above the measured boot
+//! rung, while `gp100_plan_rails=0`, and on the derived rails proven for the target rung with
+//! `gp100_plan_rails=1`. No register or voltage is written by this state machine.
 
 use super::{
     gp100_app_clock::{self, AppClock, Blocked, Rung, UpFailures},
