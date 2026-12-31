@@ -385,7 +385,10 @@ impl<'a> RailGrid<'a> {
                 return Err(unsupported);
             }
             let period = device.pwm_period().ok_or(unsupported)?;
-            (GridKind::Psv { period }, period + 1)
+            (
+                GridKind::Psv { period },
+                period.checked_add(1).ok_or(unsupported)?,
+            )
         };
         Ok(Self {
             device,

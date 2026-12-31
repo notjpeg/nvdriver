@@ -119,6 +119,58 @@ impl Host for NullHost {
     fn note(&mut self, _: u32, _: u32) {}
 }
 
+/// A host that records every fuse read and note, with a per-register word or
+/// error answer (the `Card`/`Plain` fixture shape in `gp100_signed_gr_tests`).
+#[derive(Default)]
+struct RecordingHost {
+    reads: Vec<u32>,
+    notes: Vec<(u32, u32)>,
+    words: Vec<(u32, Result<u32, NvStatus>)>,
+}
+
+impl RecordingHost {
+    fn refusing(register: u32, word: u32) -> Self {
+        Self {
+            words: vec![(register, Ok(word))],
+            ..Self::default()
+        }
+    }
+
+    fn erroring(register: u32) -> Self {
+        Self {
+            words: vec![(register, Err(NvStatus::INVALID_ARGUMENT))],
+            ..Self::default()
+        }
+    }
+}
+
+impl RegisterIo for RecordingHost {
+    fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+        self.reads.push(register);
+        for (answer, result) in &self.words {
+            if *answer == register {
+                return *result;
+            }
+        }
+        Ok(0)
+    }
+
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
+impl Host for RecordingHost {
+    fn delay_us(&mut self, _: u32) {}
+    fn monotonic_ns(&mut self) -> u64 {
+        0
+    }
+    fn tick(&mut self) {}
+    fn note(&mut self, code: u32, value: u32) {
+        self.notes.push((code, value));
+    }
+}
+
 #[test]
 fn a_poll_tick_feeds_the_governor_and_marks_the_reading_fresh() {
     let mut state = plan_state(BOOT_RUNG, true, false);
@@ -398,6 +450,279 @@ fn a_plan_tick_and_restore_wire_the_session_and_transport_checks() {
     );
     assert!(moved.status(false, true).guard_trip);
     assert!(!moved.status(false, true).ready);
+}
+
+#[test]
+fn a_disabled_or_unstarted_plan_reads_no_fuse_registers() {
+    // The disabled-plan path never builds a plan (`start_gp100_plan` gates on
+    // `plan_enabled()`), and an unstarted test plan refuses in `Plan::tick`
+    // before `CardPath::move_to` reads a single fuse register.
+    let mut plan = Plan::from_test_state(plan_state(BOOT_RUNG, true, false)).unwrap();
+    let plan = plan.get();
+    let rom = [0u8; 4];
+    let mut session = Session::default();
+    let mut transport = Transport::default();
+    let mut host = RecordingHost::default();
+    let view = PlanView {
+        app_clock: AppClock {
+            requested_mhz2: 1594,
+            enabled: true,
+        },
+        cap_mw: None,
+    };
+    let temperature = Temperature::from_celsius(25).unwrap();
+    let decision = plan.tick(
+        &rom,
+        &mut session,
+        &mut transport,
+        &mut host,
+        view,
+        None,
+        1_000_000_000,
+        Some(temperature),
+    );
+    assert_eq!(decision.move_outcome, 0);
+    assert!(host.reads.is_empty());
+}
+
+#[test]
+fn live_fuses_refused_hold_the_move_and_trip() {
+    // A live-fuse read refusal (error, PRI-fault/all-ones word) holds the
+    // move: `CardPath::move_to` notes `0xfd000002` and returns `Refused`;
+    // the hold loop blocks the rung and the card stays at boot. No move
+    // reaches the card.
+    for host in [
+        RecordingHost::refusing(0x214a8, 0xbad0_1234),
+        RecordingHost::refusing(0x214a8, u32::MAX),
+        RecordingHost::erroring(0x214a8),
+    ] {
+        let rom = live_fuse_fixture_rom();
+        let mut session = Session::default();
+        let mut transport = Transport::default();
+        let mut host = host;
+        // SAFETY: all-zero is a valid blank `VoltageTables` (integer fields and `None`
+        // devices); the unstarted session refuses the move after the fuse read.
+        let voltage = unsafe { core::mem::zeroed::<VoltageTables>() };
+        let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+        let outcome = path.move_to(2, 1_594_000, BOOT_UV);
+        assert_eq!(outcome, MoveOutcome::Refused);
+        assert!(host.notes.contains(&(NOTE_GP100_PLAN_MOVE, 0xfd00_0002)));
+        assert_eq!(host.reads, vec![0x214a8]);
+    }
+
+    // Through the hold loop the refusal blocks the rung (`move_outcome` 2),
+    // holds the card at boot and never trips the guard.
+    let rom = live_fuse_fixture_rom();
+    let mut state = plan_state(BOOT_RUNG, false, false);
+    let mut session = Session::default();
+    let mut transport = Transport::default();
+    let mut host = RecordingHost::erroring(0x214a8);
+    // SAFETY: all-zero is a valid blank `VoltageTables`; the path refuses before use.
+    let voltage = unsafe { core::mem::zeroed::<VoltageTables>() };
+    let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+    let view = PlanView {
+        app_clock: AppClock {
+            requested_mhz2: 1594,
+            enabled: true,
+        },
+        cap_mw: None,
+    };
+    let decision = state.tick(view, None, 1_000_000_000, true, false, true, &mut path);
+    assert_eq!(decision.move_outcome, 2);
+    assert_eq!(decision.move_to, 2);
+    assert_eq!(state.hold.held(), BOOT_RUNG as u16);
+    assert!(!state.hold.guard_trip());
+    assert_eq!(state.restore(&mut path), Restore::NotNeeded);
+    drop(path);
+    assert_eq!(host.reads, vec![0x214a8]);
+    // A second tick at the same blocked limit retries no move (and so reads
+    // no further fuse register).
+    let reads = host.reads.len();
+    let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+    let decision = state.tick(view, None, 2_000_000_000, true, false, true, &mut path);
+    assert_eq!(decision.move_outcome, 0);
+    drop(path);
+    assert_eq!(host.reads.len(), reads);
+}
+
+#[test]
+fn live_fuses_success_reads_each_vfe_fuse_register_once() {
+    // The two fuse variables share register `0x214a8`; a successful read
+    // reads that register exactly once (and never a second register) before
+    // the guarded move proceeds. The move itself refuses on the blank test
+    // session, so the read count is the observable.
+    let rom = live_fuse_fixture_rom();
+    let mut session = Session::default();
+    let mut transport = Transport::default();
+    let mut host = RecordingHost {
+        words: vec![(0x214a8, Ok(2))],
+        ..RecordingHost::default()
+    };
+    // SAFETY: all-zero is a valid blank `VoltageTables`; the path refuses before use.
+    let voltage = unsafe { core::mem::zeroed::<VoltageTables>() };
+    let mut path = fuse_card_path(&rom, &mut session, &mut transport, &mut host, &voltage);
+    // The fuse read succeeds, then the move refuses against the blank test
+    // session before any guarded write, leaving `GuardTrip` (known refusal).
+    let outcome = path.move_to(2, 1_594_000, BOOT_UV);
+    assert_eq!(outcome, MoveOutcome::GuardTrip);
+    assert_eq!(host.reads, vec![0x214a8]);
+    assert!(!host.notes.iter().any(|&(_, v)| v == 0xfd00_0002));
+}
+
+fn field_desc(reg_index: u16, lo: u16, hi: u16) -> u16 {
+    (reg_index << 10) | (hi << 5) | lo
+}
+
+/// A ROM whose VFE table carries two `VAR_SENSED_FUSE` variables (value field
+/// `0x07`, proven register `0x214a8`) over the proven field/register tables:
+/// the smallest image `CardPath::move_to` can decode live fuses from.
+fn live_fuse_fixture_rom() -> Vec<u8> {
+    use nv_rs_core::gpu::gp100_perf_tables::VAR_SENSED_FUSE;
+
+    // The proven GP100 fuse map (`gp100_pmu_tables::FUSE`): id, word, register.
+    // Hard-coded here because the kernel crate cannot see the core-private map.
+    const FUSE: [(u8, u32, u32); 7] = [
+        (0x07, 0x0b00, 0x214a8),
+        (0x08, 0x0200, 0x214a0),
+        (0x09, 0x0b00, 0x212d4),
+        (0x0a, 0x0200, 0x214a4),
+        (0x0e, 0x0300, 0x216ec),
+        (0x0f, 0x0504, 0x216ec),
+        (0x0b, 0x1f00, 0x212ac),
+    ];
+
+    fn table(header: &[u8], rows: &[&[u8]]) -> Vec<u8> {
+        let mut out = header.to_vec();
+        for row in rows {
+            out.extend_from_slice(row);
+        }
+        out
+    }
+
+    // A BIT/P v2 image over a 16 KiB buffer (addresses below), mirroring the
+    // core `fixture::Image` layout the VFE parser expects.
+    const BIT: usize = 0x40;
+    const CLOCK: usize = 0x100;
+    const PERF: usize = 0x140;
+    const VIRT: usize = 0x1f0;
+    const DCB: usize = 0x200;
+    let mut rom = vec![0u8; 0x4000];
+    rom[0] = 0x55;
+    rom[1] = 0xaa;
+    rom[0x36..0x38].copy_from_slice(&(DCB as u16).to_le_bytes());
+    let header = [0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 3, 0];
+    rom[BIT..BIT + 12].copy_from_slice(&header);
+    let sum = header.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+    rom[BIT + 11] = 0u8.wrapping_sub(sum);
+    for (index, (id, version, size, ptr)) in [
+        (b'C', 2u8, 0x1cu16, CLOCK),
+        (b'P', 2, 0x9c, PERF),
+        (b'V', 1, 6, VIRT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = BIT + 12 + index * 6;
+        rom[at] = id;
+        rom[at + 1] = version;
+        rom[at + 2..at + 4].copy_from_slice(&size.to_le_bytes());
+        rom[at + 4..at + 6].copy_from_slice(&(ptr as u16).to_le_bytes());
+    }
+    rom[DCB..DCB + 12].copy_from_slice(&[0x41, 0x23, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e, 0, 0]);
+
+    let mut next = 0x400usize;
+    macro_rules! put {
+        ($bytes:expr) => {{
+            let at = next;
+            let bytes = $bytes;
+            rom[at..at + bytes.len()].copy_from_slice(bytes);
+            next = (at + bytes.len() + 0x0f) & !0x0f;
+            at
+        }};
+    }
+
+    let fields: Vec<[u8; 3]> = FUSE
+        .iter()
+        .enumerate()
+        .map(|(index, &(id, word, _))| {
+            let width = (word >> 8) & 0x1f;
+            let lo = (word & 0x1f) as u16;
+            let hi = lo + width as u16 - 1;
+            let desc = field_desc(index as u16, lo, hi);
+            [id, desc as u8, (desc >> 8) as u8]
+        })
+        .collect();
+    let field_rows: Vec<&[u8]> = fields.iter().map(|r| &r[..]).collect();
+    let at = put!(&table(&[0x10, 3, fields.len() as u8], &field_rows));
+    rom[VIRT..VIRT + 4].copy_from_slice(&(at as u32).to_le_bytes());
+
+    let registers: Vec<[u8; 13]> = FUSE
+        .iter()
+        .map(|&(_, _, register)| {
+            let mut row = [0u8; 13];
+            row[0] = 0x34;
+            row[1..5].copy_from_slice(&register.to_le_bytes());
+            row
+        })
+        .collect();
+    let reg_rows: Vec<&[u8]> = registers.iter().map(|r| &r[..]).collect();
+    let at = put!(&table(&[0x10, 13, registers.len() as u8], &reg_rows));
+    rom[VIRT + 2..VIRT + 6].copy_from_slice(&(at as u32).to_le_bytes());
+
+    // Thermal header the VFE parser needs (like the perf-table fixture).
+    let thermal = table(&[0x10, 4, 3, 2], &[&[1, 0, 0], &[0, 0x0b, 0]]);
+    let at = put!(&thermal);
+    rom[PERF + 0x14..PERF + 0x18].copy_from_slice(&(at as u32).to_le_bytes());
+    let channels = table(
+        &[0x10, 9, 5, 3, 0, 1, 0xff, 0xff, 0],
+        &[&[1, 0, 0, 0, 0xc1], &[1, 0, 1, 1, 1], &[0; 5]],
+    );
+    let at = put!(&channels);
+    rom[PERF + 0x48..PERF + 0x4c].copy_from_slice(&(at as u32).to_le_bytes());
+
+    let mut fuse_variable = |value_id: u8, version_id: u8| {
+        let mut record = [0u8; 0x19];
+        record[0] = VAR_SENSED_FUSE;
+        record[9] = value_id;
+        record[10] = version_id;
+        record
+    };
+    // Two fuse variables plus one dummy equation (`ne` must be nonzero).
+    let mut data = vec![0x30, 7, 0x19u8, 2, 0x18, 1, 200];
+    data.extend_from_slice(&fuse_variable(0x07, 0x08));
+    data.extend_from_slice(&fuse_variable(0x07, 0x08));
+    let mut equation = [0u8; 0x18];
+    equation[0] = 1; // EQU_QUADRATIC reading variable 0
+    equation[1] = 0;
+    equation[2] = 0xff;
+    data.extend_from_slice(&equation);
+    let at = put!(&data);
+    rom[PERF + 0x20..PERF + 0x24].copy_from_slice(&(at as u32).to_le_bytes());
+    let _ = next;
+    rom
+}
+
+fn fuse_card_path<'a, H: Host>(
+    rom: &'a [u8],
+    session: &'a mut Session,
+    transport: &'a mut Transport,
+    host: &'a mut H,
+    voltage: &'a VoltageTables,
+) -> CardPath<'a, H> {
+    CardPath {
+        session,
+        transport,
+        host,
+        rom,
+        // SAFETY: `ClockPlan` holds integer fields only, so all-zero is a valid value.
+        clock_plan: unsafe { core::mem::zeroed() },
+        voltage,
+        // SAFETY: `Rails` holds integer voltage device fields only.
+        rails: unsafe { core::mem::zeroed() },
+        // SAFETY: `Boot` holds integer clock and rail arrays only.
+        boot: unsafe { core::mem::zeroed() },
+        temperature: Some(Temperature::from_celsius(25).unwrap()),
+    }
 }
 
 #[test]

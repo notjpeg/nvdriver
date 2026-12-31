@@ -46,7 +46,7 @@ use super::{
         Arrival, Error as MoveError, Firmware, Outcome, Point, Rails, MEASURE_GAP_MS,
         MESSAGE_BYTES, RAILS,
     },
-    gp100_perf_tables::{Pstates, Vfe},
+    gp100_perf_tables::{Pstates, Vfe, MAX_VARIABLES},
     gp100_rail_target::{self, FusePolicy, Refusal as TargetRefusal, Target, Temperature},
     gp100_secure_boot::{Host, PostStart, Session, VoltageGuard},
     gp100_vbios_tables::{Error as VbiosError, Gp100Rom, Gp100Tables, Table},
@@ -670,6 +670,43 @@ pub fn move_card<H: Host>(
         Arrival::FULL,
         validate,
     )
+}
+
+/// [`move_card`] for a caller that parsed the card's tables itself and supplies its own raw
+/// fuse words, typically the live read-only
+/// [`gp100_vfe_fuses::read_live_fuses_into`](super::gp100_vfe_fuses::read_live_fuses_into).
+/// Returns the verified position only; the caller chooses the words and no default is
+/// substituted here. Validation semantics are [`gp100_rail_target::validate_point_raw`]'s.
+#[inline(never)]
+pub fn move_card_fused<H: Host>(
+    session: &mut Session,
+    transport: &mut Transport,
+    host: &mut H,
+    plan: &ClockPlan,
+    voltage: &super::gp100_voltage::VoltageTables,
+    vfe: &Vfe<'_>,
+    rails: &Rails,
+    temperature: Temperature,
+    fuses: &[Option<u32>; MAX_VARIABLES],
+    target: Target,
+    message: &mut [u8; MESSAGE_BYTES],
+) -> Result<Position, Refusal> {
+    readiness_parts(session, transport, TableSetup::None).map_err(Refusal::NotReady)?;
+    let validate = |target: Target| {
+        gp100_rail_target::validate_point_raw(plan, vfe, voltage, rails, temperature, fuses, target)
+    };
+    let result = move_card_with(
+        session,
+        transport,
+        host,
+        plan,
+        rails,
+        target,
+        message,
+        Arrival::PLAN,
+        validate,
+    )?;
+    Ok(result.position())
 }
 
 /// [`move_card`] for a caller that parsed the card's tables itself and uses the VBIOS default

@@ -28,16 +28,14 @@
 //! use-default and version-match semantics remain unproven, so the companion
 //! version field descriptor is proven and validated but not read.
 //!
-//! Kernel integration point (unwired, default-off preserved):
-//! `src/nvidia/kernel/gp100_plan.rs` currently calls
-//! `gp100_rail_target::validate_defaults` in `Plan::new` and
-//! `gp100_clock_move::move_card_defaults` in `CardPath::move_to`. A future
-//! opt-in live path would call [`read_live_fuses`] over a bounded read-only
-//! BAR0 source, store the resulting [`FusePolicy`] on the plan, and pass it to
-//! `gp100_rail_target::validate` and `gp100_clock_move::move_card` (both
-//! already accept a caller-supplied [`FusePolicy`]). No live source, plan
-//! field or caller is added here, so the existing default-off plan and its
-//! tests keep their current behavior.
+//! Kernel integration point: the enabled `gp100_plan` runtime
+//! (`src/nvidia/kernel/gp100_plan.rs`) reads the live fuses with
+//! [`read_live_fuses_into`] over a bounded read-only BAR0 source and validates
+//! with `gp100_rail_target::validate_point_raw`, so no decoded table, policy or
+//! limit table is passed or returned by value on the kernel path. [`decode_fuses`],
+//! [`read_live_fuses`] and [`DecodedFuses`] stay the host-test and checked-live
+//! curve token forms of the same decode; no live source, plan field or caller is
+//! added here, so the default-off plan keeps its current behavior.
 //!
 //! Evidence:
 //! - `[O]` the seven field ids, bitfield words and registers come from the
@@ -300,6 +298,75 @@ pub fn read_live_fuses(
     read32: impl FnMut(u32) -> Result<u32, NvStatus>,
 ) -> Result<FusePolicy, Refusal> {
     decode_fuses(vfe)?.read_policy(read32)
+}
+
+/// Read every `VAR_SENSED_FUSE` variable in `vfe` into `out` in place.
+///
+/// The refusals, the decode-before-read order and the read-once rule are
+/// [`read_live_fuses`]'s, but neither a decoded table nor a [`FusePolicy`] is
+/// materialised: the kernel module reads fuses through this so no large
+/// by-value copy is emitted. The table is decoded in full before any register
+/// is read, and a variable the table does not name is left as `out` had it.
+pub fn read_live_fuses_into(
+    vfe: &Vfe<'_>,
+    mut read32: impl FnMut(u32) -> Result<u32, NvStatus>,
+    out: &mut [Option<u32>; MAX_VARIABLES],
+) -> Result<(), Refusal> {
+    // First pass: refuse the whole table before a register is read.
+    for index in 0..vfe.variable_count() as u8 {
+        let Some(record) = vfe.variable(index) else {
+            continue;
+        };
+        if record[0] != VAR_SENSED_FUSE {
+            continue;
+        }
+        let flags = record[12];
+        if flags & !0x03 != 0 {
+            return Err(Refusal::ReservedFlag { variable: index });
+        }
+        let value_id = record[9];
+        let version_id = record[10];
+        if value_id == version_id {
+            return Err(Refusal::UnprovenFuse {
+                variable: index,
+                field: value_id,
+            });
+        }
+        proven_field(vfe, index, value_id)?;
+        proven_field(vfe, index, version_id)?;
+    }
+    // Second pass: read each distinct value register once and store the field.
+    let mut words = [0u32; MAX_VARIABLES];
+    let mut registers = [0u32; MAX_VARIABLES];
+    let mut cached = 0usize;
+    for index in 0..vfe.variable_count() as u8 {
+        let Some(record) = vfe.variable(index) else {
+            continue;
+        };
+        if record[0] != VAR_SENSED_FUSE {
+            continue;
+        }
+        let field = proven_field(vfe, index, record[9])?;
+        let register = field.register;
+        let mut slot = 0usize;
+        while slot < cached && registers[slot] != register {
+            slot += 1;
+        }
+        let word = if slot < cached {
+            words[slot]
+        } else {
+            let word = read32(register).map_err(|status| Refusal::Read { register, status })?;
+            if is_pri_fault_word(word) {
+                return Err(Refusal::PriFault { register, word });
+            }
+            registers[cached] = register;
+            words[cached] = word;
+            cached += 1;
+            word
+        };
+        out[usize::from(index)] = Some(field.extract(word, record[12] & 2 != 0)?);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

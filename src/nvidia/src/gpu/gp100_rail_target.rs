@@ -24,7 +24,7 @@
 //! from the card's own VBIOS devices and VFE equations. Only the 1..=125 C
 //! temperature window comes from the thermal sensor contract.
 //!
-//! [I] Each rail's target voltage is the `VAR_VOLTAGE` input for that rail's
+//! Each rail's target voltage is the `VAR_VOLTAGE` input for that rail's
 //! limit equations; the master (LOGIC) target voltage is the input for the
 //! policy delta equations. The recorded P100 limits do not depend on voltage,
 //! and the delta maximum is the fused product at the master target.
@@ -219,11 +219,13 @@ fn checked_point(
 pub(crate) fn fill_fuses(inputs: &mut Inputs, vfe: &Vfe<'_>, fuses: &FusePolicy) {
     match fuses {
         FusePolicy::Defaults => inputs.fill_vbios_defaults(vfe),
-        FusePolicy::Raw(words) => {
-            for (index, slot) in inputs.fuses.iter_mut().enumerate() {
-                *slot = words[index].map(FuseInput::Raw);
-            }
-        }
+        FusePolicy::Raw(words) => fill_raw_fuses(inputs, words),
+    }
+}
+
+fn fill_raw_fuses(inputs: &mut Inputs, words: &[Option<u32>; MAX_VARIABLES]) {
+    for (index, slot) in inputs.fuses.iter_mut().enumerate() {
+        *slot = words[index].map(FuseInput::Raw);
     }
 }
 
@@ -284,7 +286,7 @@ pub fn validate_defaults(
     Ok(point)
 }
 
-/// Validate `target` at `temperature` with `fuses` against `voltage`, `vfe`, `rails` and `plan`.
+/// Validate `target` at `temperature` against `fuses` against `voltage`, `vfe`, `rails` and `plan`.
 pub fn validate(
     plan: &ClockPlan,
     vfe: &Vfe<'_>,
@@ -330,6 +332,34 @@ pub fn validate(
     }
 
     Ok(Validated { point, limits })
+}
+
+/// Validate `target` at `temperature` against the live raw fuse `words`, returning only the
+/// validated grid point.
+///
+/// The checks and refusals are [`validate`]'s with [`FusePolicy::Raw`], but the words are
+/// borrowed and neither a [`Limits`] nor a [`Validated`] is materialised, so no large by-value
+/// copy is emitted: the kernel module validates its live fuse read through this.
+/// [`FusePolicy::Defaults`] is never used here and a reached variable left `None` is refused
+/// as `MissingFuse`.
+pub fn validate_point_raw(
+    plan: &ClockPlan,
+    vfe: &Vfe<'_>,
+    voltage: &VoltageTables,
+    rails: &Rails,
+    temperature: Temperature,
+    words: &[Option<u32>; MAX_VARIABLES],
+    target: Target,
+) -> Result<Point, Refusal> {
+    let point = checked_point(plan, voltage, rails, target)?;
+    let mut logic_inputs = Inputs::new(temperature.celsius(), target.rails_uv[0]);
+    fill_raw_fuses(&mut logic_inputs, words);
+    let mut sram_inputs = Inputs::new(temperature.celsius(), target.rails_uv[1]);
+    fill_raw_fuses(&mut sram_inputs, words);
+    check_rail_limits(vfe, voltage, 0, &logic_inputs, target.rails_uv[0])?;
+    check_rail_limits(vfe, voltage, 1, &sram_inputs, target.rails_uv[1])?;
+    check_delta_limits(vfe, voltage, &logic_inputs, target.rails_uv)?;
+    Ok(point)
 }
 
 fn required_limit(
@@ -447,6 +477,65 @@ mod tests {
             target(810_000, rails_uv),
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn gp100_rail_target_raw_point_matches_the_policy_validation() {
+        let image = fixture_image();
+        with_tables(&image, |vfe, voltage| {
+            let rails = rails(voltage, u32::MAX);
+            let plan = p100_plan();
+            // The word fuse 1 needs for the recorded default (value 1.0 raw 2).
+            let mut words = [None; MAX_VARIABLES];
+            words[1] = Some(2);
+            for rails_uv in [HIGH_UV, LOW_UV, [1_075_000, 1_075_000]] {
+                let target = target(810_000, rails_uv);
+                let point =
+                    validate_point_raw(&plan, vfe, voltage, &rails, temp(25), &words, target);
+                assert_eq!(
+                    point,
+                    validate(
+                        &plan,
+                        vfe,
+                        voltage,
+                        &rails,
+                        temp(25),
+                        FusePolicy::Raw(words),
+                        target,
+                    )
+                    .map(|validated| *validated.point()),
+                    "{rails_uv:?}"
+                );
+            }
+            // A reached variable left `None` is refused, never defaulted.
+            assert_eq!(
+                validate_point_raw(
+                    &plan,
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(25),
+                    &[None; MAX_VARIABLES],
+                    target(810_000, HIGH_UV),
+                ),
+                Err(Refusal::Vfe(VfeRefusal::MissingFuse(1)))
+            );
+            // The accepted point is the grid point the plan gives for the clock.
+            assert_eq!(
+                validate_point_raw(
+                    &plan,
+                    vfe,
+                    voltage,
+                    &rails,
+                    temp(25),
+                    &words,
+                    target(810_000, LOW_UV),
+                )
+                .unwrap()
+                .clocks_khz(),
+                [810_000, 1_544_000, 1_544_000, 1_670_000]
+            );
+        });
     }
 
     #[test]
