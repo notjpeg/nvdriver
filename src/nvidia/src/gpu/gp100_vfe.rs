@@ -490,7 +490,6 @@ mod tests {
     use super::super::gp100_vbios_tables::Gp100Rom;
     use super::super::gp100_voltage as volt;
     use super::*;
-    use std::vec::Vec;
 
     const VARIABLE_BYTES: usize = 0x19;
     const EQUATION_BYTES: usize = 0x18;
