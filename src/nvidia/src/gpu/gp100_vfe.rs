@@ -212,7 +212,7 @@ fn round_uv(value: i64) -> i64 {
 }
 
 fn bounded(value: i128) -> Result<i64, Refusal> {
-    if value < -i128::from(LIMIT) || value > i128::from(LIMIT) {
+    if !(-i128::from(LIMIT)..=i128::from(LIMIT)).contains(&value) {
         Err(Refusal::Overflow)
     } else {
         Ok(value as i64)
@@ -557,6 +557,7 @@ mod tests {
         record
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compare(
         variable: u8,
         operator: u8,
@@ -944,10 +945,7 @@ mod tests {
         let mut deep = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut deep, 0x10);
         install_voltage(&mut deep);
-        let mut equations = Vec::new();
-        for equation in base_equations() {
-            equations.push(equation);
-        }
+        let mut equations = base_equations().to_vec();
         let first_deep = equations.len() as u8;
         let mut previous = 1u8;
         for _ in 0..18 {
@@ -973,10 +971,7 @@ mod tests {
         let mut boundary = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut boundary, 0x10);
         install_voltage(&mut boundary);
-        let mut equations = Vec::new();
-        for equation in base_equations() {
-            equations.push(equation);
-        }
+        let mut equations = base_equations().to_vec();
         let mut previous = 1u8;
         for _ in 0..8 {
             equations.push(minmax(
@@ -991,7 +986,10 @@ mod tests {
         }
         install_vfe_with(&mut boundary, &equations);
         with_tables(&boundary, |vfe, _| {
-            assert_eq!(evaluate_uv(vfe, previous, &defaults(vfe, 25)), Ok(1_125_000));
+            assert_eq!(
+                evaluate_uv(vfe, previous, &defaults(vfe, 25)),
+                Ok(1_125_000)
+            );
         });
 
         // Twelve shared MINMAX branches double the work per level and exceed
@@ -999,10 +997,7 @@ mod tests {
         let mut shared = Image::new();
         super::super::gp100_perf_tables::tests::install(&mut shared, 0x10);
         install_voltage(&mut shared);
-        let mut equations = Vec::new();
-        for equation in base_equations() {
-            equations.push(equation);
-        }
+        let mut equations = base_equations().to_vec();
         let mut previous = 1u8;
         for _ in 0..12 {
             equations.push(minmax(
