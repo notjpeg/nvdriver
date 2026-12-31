@@ -34,6 +34,14 @@
 //! caller shuts the retained transport down and stops the PMU; while a restore failed and the
 //! PMU still runs it refuses later opens.
 //!
+//! The hold tick also feeds the thermal ceiling (`gp100_thermal`, NVIDIA's 82 C GPU Slowdown
+//! Temp on the existing die temperature path: three valid readings in a row clamp the target to
+//! the floor rung with a 5 C / 30 s release hysteresis; an invalid/PRI read refuses the move and
+//! holds the ceiling) and, with the default-off `gp100_idle_s` option, the idle drop to rung 0
+//! (405 MHz) when the GR/PFIFO engine look, the RM activity epoch and the board-power reading
+//! show no work, waking on the next activity. Idle and wake use the same checked move at the
+//! measured boot rails and never target above the measured boot rung.
+//!
 //! The plan tick runs one checked move under the RM API lock and the register mutex (serialized
 //! with the board-power poll and GR reset). Its moves and restores use the bounded arrival watch
 //! `Arrival::PLAN` (4.5 s each, about 9 s at worst for a failed move and its restore); during
@@ -52,6 +60,7 @@ use nv_rs_core::gpu::{
     },
     gp100_clock_plan::ClockPlan,
     gp100_clock_tables::{ClockProgram, ClockTables},
+    gp100_idle,
     gp100_operating_point::{Arrival, Rails, MESSAGE_BYTES, RAILS},
     gp100_perf_tables::{Pstates, Thermal, Vfe, MAX_VARIABLES},
     gp100_plan::{
@@ -81,6 +90,14 @@ pub(crate) const NOTE_GP100_PLAN_MOVE: u32 = 0x4c47_002a;
 /// move ran) and `target` is the rung aimed at after the tick, then mean mW (or the held ceiling
 /// rung for `Lost`, `0xffffffff` when none). kind 1 down, 2 up, 3 released, 4 floor, 5 lost.
 pub(crate) const NOTE_GP100_PLAN_GOVERNOR: u32 = 0x4c47_002b;
+/// GP100 thermal ceiling (`4c47002c`), two notes: `(kind << 24) | (celsius << 16) |
+/// (threshold << 8)` where kind 1 engaged, 2 released, 3 invalid/PRI reading refused (`celsius`
+/// `0xff`), then the rung aimed at after the tick (`0xffff` when none).
+pub(crate) const NOTE_GP100_PLAN_THERMAL: u32 = 0x4c47_002c;
+/// GP100 idle drop (`4c47002d`), two notes: `(kind << 24) | (ms & 0x00ff_ffff)` where kind 1
+/// went idle after `ms` quiet, 2 woke after `ms` idle, then the rung aimed at after the tick
+/// (`0xffff` when none).
+pub(crate) const NOTE_GP100_PLAN_IDLE: u32 = 0x4c47_002d;
 
 /// Upper bound of the PROM bytes copied for the P100 plan tables. A table pointing beyond it is
 /// refused as truncated rather than read past the copy.
@@ -130,12 +147,13 @@ fn snapshot_refusal(error: SnapshotError) -> PlanRefusal {
     }
 }
 
-/// The control inputs read from `GpuFacts` for one plan tick: the application clock request and
-/// the active host power cap (`gp100_power_cap::active_cap`).
+/// The control inputs read from `GpuFacts` for one plan tick: the application clock request, the
+/// active host power cap (`gp100_power_cap::active_cap`) and the RM activity epoch for idle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlanView {
     pub app_clock: AppClock,
     pub cap_mw: Option<u32>,
+    pub activity_epoch: u32,
 }
 
 /// The rung table on the heap: the plan's four-clock points, ascending by GPC2CLK.
@@ -149,8 +167,11 @@ pub(crate) struct Plan {
     card: PlanCard,
 }
 
+/// `idle_engines`: the device info has not been read yet.
+const IDLE_ENGINES_UNREAD: u16 = u16::MAX;
+
 /// The state of one plan: the heap rung table, the hold state, the power-cap enable, the
-/// derived-rail opt-in and the board-power poll freshness.
+/// derived-rail opt-in, the board-power poll freshness and the idle look/idle-drop state.
 struct PlanState {
     rungs: Heap<Rungs>,
     rung_count: u8,
@@ -158,6 +179,11 @@ struct PlanState {
     pwr_cap: bool,
     reading_fresh: bool,
     rails_plan: bool,
+    idle_after_ms: u64,
+    /// The engine mask from `NV_PTOP_DEVICE_INFO` (`IDLE_ENGINES_UNREAD` before the first look;
+    /// 0: no engine found or the table could not be read, so idle never engages).
+    idle_engines: u16,
+    activity: gp100_idle::ActivityWatch,
 }
 
 /// The card-side data of one plan: the parsed tables, rails and boot point used to build the
@@ -191,14 +217,18 @@ impl PlanState {
     }
 
     /// One hold tick: updates the poll freshness, refuses without a request when the session or
-    /// retained transport is not ready, then feeds the hold (the governor only on a poll tick)
-    /// and runs at most one checked move over `path`.
+    /// retained transport is not ready, then feeds the hold (the governor only on a poll tick,
+    /// the thermal ceiling every tick, the idle state when opted in) and runs at most one checked
+    /// move over `path`. `temperature_c` is None for an invalid/PRI temperature read; `work` is
+    /// the caller's engine/activity look.
     #[inline(never)]
     fn tick(
         &mut self,
         view: PlanView,
         poll: Option<Option<u32>>,
         now_ns: u64,
+        temperature_c: Option<u32>,
+        work: bool,
         allow_move: bool,
         session_failed: bool,
         transport_ready: bool,
@@ -218,6 +248,8 @@ impl PlanState {
                 move_outcome: 0,
                 target: self.hold.target(),
                 ceiling: self.hold.ceiling(),
+                thermal: None,
+                idle: None,
             };
         }
         let count = usize::from(self.rung_count);
@@ -227,6 +259,8 @@ impl PlanState {
             cap_mw: view.cap_mw,
             reading_mw: poll.flatten(),
             feed_governor: poll.is_some(),
+            temperature_c,
+            work,
             allow_move,
             now_ms: now_ns / 1_000_000,
         };
@@ -254,6 +288,7 @@ impl Plan {
         pwr_cap: bool,
         reading_fresh: bool,
         rails_plan: bool,
+        idle_after_ms: u64,
     ) -> Result<Heap<Self>, PlanRefusal> {
         let gp100rom = Gp100Rom::new(rom).map_err(|_| PlanRefusal::Tables(1))?;
         // SAFETY: `ClockTables`, `Pstates` and `VoltageTables` hold only integer fields and
@@ -328,12 +363,13 @@ impl Plan {
         if validated != *boot.point() {
             return Err(PlanRefusal::Snapshot(6));
         }
-        let hold = Hold::new(
+        let mut hold = Hold::new(
             &rungs.as_ref().slots[..count],
             boot.point().clocks_khz(),
             boot.point().rails_uv(),
         )
         .ok_or(PlanRefusal::Tables(4))?;
+        hold.enable_idle(idle_after_ms);
         // SAFETY: `MaybeUninit` takes any bit pattern.
         let mut slot =
             (unsafe { Heap::<MaybeUninit<Plan>>::zeroed() }).ok_or(PlanRefusal::Memory)?;
@@ -347,6 +383,9 @@ impl Plan {
             core::ptr::addr_of_mut!((*plan).state.pwr_cap).write(pwr_cap);
             core::ptr::addr_of_mut!((*plan).state.reading_fresh).write(reading_fresh);
             core::ptr::addr_of_mut!((*plan).state.rails_plan).write(rails_plan);
+            core::ptr::addr_of_mut!((*plan).state.idle_after_ms).write(idle_after_ms);
+            core::ptr::addr_of_mut!((*plan).state.idle_engines).write(IDLE_ENGINES_UNREAD);
+            core::ptr::addr_of_mut!((*plan).state.activity).write(gp100_idle::ActivityWatch::NEW);
             core::ptr::addr_of_mut!((*plan).card.clock_plan).write(clock_plan);
             core::ptr::addr_of_mut!((*plan).card.gpc_program).write(*clock_plan.gpc_program());
             core::ptr::addr_of_mut!((*plan).card.voltage).write(voltage);
@@ -396,6 +435,12 @@ impl Plan {
         let Plan { state, card } = self;
         let failed = session_failed(session);
         let transport_ready = gp100_clock_move::transport_ready(transport);
+        let temperature_c = temperature.map(|temperature| temperature.celsius() as u32);
+        let work = if !failed && transport_ready && state.idle_after_ms > 0 {
+            idle_look(state, host, view.activity_epoch)
+        } else {
+            true
+        };
         let allow_move = temperature.is_some();
         let mut path = CardPath {
             session,
@@ -414,6 +459,8 @@ impl Plan {
             view,
             poll,
             now_ns,
+            temperature_c,
+            work,
             allow_move,
             failed,
             transport_ready,
@@ -494,6 +541,52 @@ struct CardPath<'a, H: Host> {
     boot: Boot,
     rails_plan: bool,
     temperature: Option<Temperature>,
+}
+
+/// One read-only idle look with `gp100_idle_s` set: the engine mask from
+/// `NV_PTOP_DEVICE_INFO` once, then `NV_PGRAPH_STATUS` (`0x400700`), the GR activity-pending
+/// word (`0x40060c`) and the `NV_PFIFO_ENGINE_STATUS` of every engine, plus a change in the RM
+/// activity epoch. An unreadable table, a failed/PRI/all-ones GR read, bit 0 set in either GR
+/// word, no engine found, any busy/switching/unreadable engine or a changed epoch counts as
+/// work, so the card never drops to rung 0 on an unknown signal. No write is sent.
+#[inline(never)]
+fn idle_look<H: Host>(state: &mut PlanState, host: &mut H, activity_epoch: u32) -> bool {
+    if state.idle_engines == IDLE_ENGINES_UNREAD {
+        let mut mask = 0u16;
+        let mut failed = false;
+        for index in 0..gp100_idle::DEVICE_INFO_WORDS {
+            let offset = gp100_idle::DEVICE_INFO + 4 * index;
+            match host.read32(offset) {
+                Ok(word) => {
+                    if let Some(id) = gp100_idle::engine_id(word) {
+                        mask |= 1 << id;
+                    }
+                }
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        state.idle_engines = if failed { 0 } else { mask };
+    }
+    let mask = state.idle_engines;
+    if mask == 0 {
+        return true;
+    }
+    // Read 0x400700 first so that ENGINE_STATUS is up to date. A failed read, a PRI fault
+    // word or all ones, or bit 0 set counts as work: unknown is never idle.
+    match host.read32(gp100_idle::GR_STATUS) {
+        Ok(word) if !gp100_idle::not_a_value(word) && word & gp100_idle::GR_BUSY == 0 => {}
+        _ => return true,
+    }
+    let gr = host.read32(gp100_idle::GR_ACTIVITY_PENDING).ok();
+    let seen = gp100_idle::look(gr, mask, |id| {
+        let offset = gp100_idle::ENGINE_STATUS + gp100_idle::ENGINE_STATUS_STRIDE * id;
+        host.read32(offset).ok()
+    });
+    let started = state.activity.sample(activity_epoch);
+    !seen.idle() || started
 }
 
 fn session_failed(session: &Session) -> bool {

@@ -44,10 +44,19 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
             self.assertIn(f"static bool {name};\nmodule_param({name}, bool, 0400);", owner)
             self.assertIn(f"MODULE_PARM_DESC({name},", owner)
             self.assertIn(accessor, owner)
+        self.assertIn(
+            "static unsigned int gp100_idle_s;\nmodule_param(gp100_idle_s, uint, 0400);",
+            owner,
+        )
+        self.assertIn("MODULE_PARM_DESC(gp100_idle_s,", owner)
+        self.assertIn(
+            "unsigned int nv_rs_gp100_idle_s(void) { return gp100_idle_s; }", owner
+        )
         header = HEADER.read_text(encoding="utf-8")
         self.assertIn("bool nv_rs_gp100_plan(void);", header)
         self.assertIn("bool nv_rs_gp100_plan_rails(void);", header)
         self.assertIn("bool nv_rs_gp100_pwr_cap(void);", header)
+        self.assertIn("unsigned int nv_rs_gp100_idle_s(void);", header)
 
         # The RM controls that the plan gates stay administrator-only (flags 0x44).
         table = CONTROL_TABLE.read_text(encoding="utf-8")
@@ -62,6 +71,8 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         for name in ("gp100_plan", "gp100_plan_rails", "gp100_pwr_cap"):
             self.assertIn(f"void fixture_{name}_set(bool on)", ffi)
             self.assertIn(f"bool nv_rs_{name}(void) {{ return fixture_{name}; }}", ffi)
+        self.assertIn("void fixture_gp100_idle_s_set(u32 value)", ffi)
+        self.assertIn("u32 nv_rs_gp100_idle_s(void) { return fixture_gp100_idle_s; }", ffi)
         tests = KERNEL_TESTS.read_text(encoding="utf-8")
         self.assertIn("fixture_gp100_plan_set(on: bool)", tests)
         self.assertIn("fixture_gp100_plan_rails_set(on: bool)", tests)
@@ -70,6 +81,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         docs = DOCS.read_text(encoding="utf-8")
         self.assertIn("`gp100_plan=0`", docs)
         self.assertIn("`gp100_plan_rails=0`", docs)
+        self.assertIn("`gp100_idle_s=0`", docs)
         self.assertIn("`gp100_pwr_cap=0`", docs)
         self.assertIn("read-only `0400`", docs)
         self.assertIn("TableSetup::None", docs)
@@ -78,8 +90,9 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         self.assertIn("gp100_plan=1", divergences)
         self.assertIn("gp100_pwr_cap=1", divergences)
         self.assertIn("has_power_governor", divergences)
+        self.assertIn("gp100_idle_s", divergences)
         bringup = BRINGUP.read_text(encoding="utf-8")
-        for note in ("`4c470029`", "`4c47002a`", "`4c47002b`"):
+        for note in ("`4c470029`", "`4c47002a`", "`4c47002b`", "`4c47002c`", "`4c47002d`"):
             self.assertIn(note, bringup)
 
     def test_live_fuses_feed_validation_only_when_plan_enabled(self) -> None:
@@ -237,10 +250,15 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         self.assertIn("transport_ready", plan_kernel)
         self.assertIn("session_failed || !transport_ready", plan_kernel)
         self.assertIn("ready: !session_distrusted && transport_ready && !guard_trip", plan_kernel)
+        self.assertIn("fn idle_look<H: Host>", plan_kernel)
+        self.assertIn("gp100_idle::look(", plan_kernel)
+        self.assertIn("gp100_idle::DEVICE_INFO", plan_kernel)
+        self.assertIn("temperature_c", plan_kernel)
 
         signed = SIGNED_GR.read_text(encoding="utf-8")
         enable = function_body(signed, "    pub(super) fn enable_plan(")
         self.assertIn("crate::gp100_plan::Plan::new(", enable)
+        self.assertIn("idle_after_ms()", enable)
         self.assertIn("transport_ready(transport)", enable)
         self.assertIn(".status(distrusted, transport_ready)", enable)
         tick_fn = function_body(signed, "    pub(super) fn plan_tick(")

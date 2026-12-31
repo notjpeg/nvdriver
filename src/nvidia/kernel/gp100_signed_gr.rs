@@ -55,6 +55,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_plan() -> bool;
     fn nv_rs_gp100_plan_rails() -> bool;
     fn nv_rs_gp100_pwr_cap() -> bool;
+    fn nv_rs_gp100_idle_s() -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -383,6 +384,12 @@ pub(super) fn power_cap_enabled() -> bool {
 pub(super) fn plan_rails_enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_plan_rails() }
+}
+
+/// The idle drop hold time from `gp100_idle_s` (ms; 0: off, above 3600 s: off).
+pub(super) fn idle_after_ms() -> u64 {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    nv_rs_core::gpu::gp100_idle::after_ms(unsafe { nv_rs_gp100_idle_s() })
 }
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
@@ -884,6 +891,7 @@ impl SignedGr {
                 pwr_cap,
                 reading_fresh,
                 rails_plan,
+                idle_after_ms(),
             )
             .map_err(crate::gp100_plan::PlanRefusal::code)?
         };
@@ -1021,8 +1029,9 @@ pub(super) fn inactive_plan_status(
     }
 }
 
-/// Records one plan tick's move and governor decision as bring-up notes and kernel log lines
-/// (`4c47002a`, `4c47002b`). A guard trip, the floor and a lost reading warn.
+/// Records one plan tick's move, governor, thermal ceiling and idle decisions as bring-up notes
+/// and kernel log lines (`4c47002a`..`4c47002d`). A guard trip, the floor, a lost reading, an
+/// engaged thermal ceiling and an invalid temperature warn.
 #[inline(never)]
 fn log_plan_decision(pci: *mut c_void, decision: &nv_rs_core::gpu::gp100_plan::HoldDecision) {
     if decision.move_outcome != 0 {
@@ -1052,28 +1061,80 @@ fn log_plan_decision(pci: *mut c_void, decision: &nv_rs_core::gpu::gp100_plan::H
                 5,
                 ceiling.map_or(u32::MAX, |rung| rung as u32),
             ),
-            Decision::None => return,
+            Decision::None => (0, 0),
         };
-        let head = (kind << 24)
-            | (u32::from(decision.move_from & 0xff) << 16)
-            | (u32::from(decision.target & 0xff) << 8);
-        // SAFETY: `pci` is the live token of the guard; the values are numbers.
-        unsafe {
-            nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, head);
-            nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, mean);
+        if kind != 0 {
+            let head = (kind << 24)
+                | (u32::from(decision.move_from & 0xff) << 16)
+                | (u32::from(decision.target & 0xff) << 8);
+            // SAFETY: `pci` is the live token of the guard; the values are numbers.
+            unsafe {
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, head);
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_GOVERNOR, mean);
+            }
+            match kind {
+                4 => log(
+                    pci,
+                    c"gp100_plan: power cap held at the floor rung; the cap cannot lower it further",
+                    0,
+                ),
+                5 => log(
+                    pci,
+                    c"gp100_plan: board power reading lost; holding the clock ceiling and not raising it",
+                    0,
+                ),
+                _ => {}
+            }
         }
-        match kind {
-            4 => log(
-                pci,
-                c"gp100_plan: power cap held at the floor rung; the cap cannot lower it further",
-                0,
-            ),
-            5 => log(
-                pci,
-                c"gp100_plan: board power reading lost; holding the clock ceiling and not raising it",
-                0,
-            ),
-            _ => {}
+    }
+    if let Some(thermal) = decision.thermal {
+        use nv_rs_core::gpu::gp100_thermal::{Decision, SLOWDOWN_C};
+        let (kind, celsius): (u32, u32) = match thermal {
+            Decision::Engaged { celsius } => (1, celsius),
+            Decision::Released { celsius, .. } => (2, celsius),
+            Decision::Lost => (3, 0xff),
+            Decision::None => (0, 0),
+        };
+        if kind != 0 {
+            let head = (kind << 24)
+                | ((celsius.min(0xff)) << 16)
+                | ((SLOWDOWN_C & 0xff) << 8);
+            let target = u32::from(decision.target);
+            // SAFETY: `pci` is the live token of the guard; the values are numbers.
+            unsafe {
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_THERMAL, head);
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_THERMAL, target);
+            }
+            match kind {
+                1 => log(
+                    pci,
+                    c"gp100_plan: GPU temperature reached the thermal ceiling; holding the floor rung",
+                    -3,
+                ),
+                3 => log(
+                    pci,
+                    c"gp100_plan: temperature reading invalid; moves refused and the thermal ceiling held",
+                    -3,
+                ),
+                _ => {}
+            }
+        }
+    }
+    if let Some(idle) = decision.idle {
+        use nv_rs_core::gpu::gp100_idle::Change;
+        let (kind, ms): (u32, u64) = match idle {
+            Change::WentIdle(ms) => (1, ms),
+            Change::Woke(ms) => (2, ms),
+            Change::None => (0, 0),
+        };
+        if kind != 0 {
+            let head = (kind << 24) | (ms.min(0x00ff_ffffu64) as u32);
+            let target = u32::from(decision.target);
+            // SAFETY: `pci` is the live token of the guard; the values are numbers.
+            unsafe {
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_IDLE, head);
+                nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_IDLE, target);
+            }
         }
     }
 }

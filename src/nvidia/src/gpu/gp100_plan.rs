@@ -32,13 +32,29 @@
 //! live reading only (`Some(mw)` for a fresh `P100Poll::Reading`, `None` for `Retry`, `Stopped`
 //! or no poll). The governor only lowers a ceiling over the plan's rungs, never below
 //! `gp100_app_clock::floor_rung`; a lost reading holds the ceiling and warns, never raises it,
-//! and clearing the cap releases it. No register or voltage is written by this state machine.
+//! and clearing the cap releases it.
+//!
+//! The thermal ceiling ([`gp100_thermal::Ceiling`]) reads the existing die temperature on every
+//! hold tick: three valid readings in a row at or over NVIDIA's 82 C GPU Slowdown Temp clamp
+//! the target to `gp100_app_clock::floor_rung`, held with a 5 C / 30 s release hysteresis. An
+//! invalid or PRI-fault temperature reading refuses the tick's move and neither trips nor
+//! releases the ceiling; the idle drop below the floor still goes while it is held. A refused
+//! move aimed by the thermal ceiling or the idle drop is retried on the next tick instead of
+//! being held for the application clock cooldown (`Blocked`), so the ceiling stays enforced.
+//!
+//! The opt-in idle drop (`gp100_idle_s`, off by default) lowers the target to rung 0 (405 MHz,
+//! the lowest VBIOS plan rung) after that many quiet seconds and raises it on the next activity,
+//! through the same checked move at the measured boot rails. It never targets above the measured
+//! boot rung, because there is no rail-raise path. No register or voltage is written by this
+//! state machine.
 
 use super::{
     gp100_app_clock::{self, AppClock, Blocked, Rung, UpFailures},
     gp100_clock_move::Restore,
     gp100_clock_plan::ClockPlan,
+    gp100_idle::{self, Change as IdleChange, IdleWatch, PowerWatch},
     gp100_power_cap::{Decision, Governor, Input as GovernorInput},
+    gp100_thermal::{self, Ceiling},
 };
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -293,9 +309,14 @@ pub struct HoldInput {
     pub reading_mw: Option<u32>,
     /// Feed the governor on this tick (once per poll tick).
     pub feed_governor: bool,
-    /// A temperature reading is available and a move may be validated at it.
+    /// The live die temperature in whole degrees (None: invalid, PRI-fault or out of range:
+    /// the thermal ceiling leaves its state alone and the tick refuses any move).
+    pub temperature_c: Option<u32>,
+    /// The caller's engine/activity look saw work (false: no engine busy and no activity).
+    pub work: bool,
+    /// A move may be validated at the temperature reading.
     pub allow_move: bool,
-    /// Monotonic milliseconds for the blocked/cooldown state.
+    /// Monotonic milliseconds for the blocked/cooldown state and the thermal/idle timers.
     pub now_ms: u64,
 }
 
@@ -314,6 +335,10 @@ pub struct HoldDecision {
     pub target: u16,
     /// The governor ceiling after this tick (`NO_RUNG`: released).
     pub ceiling: u16,
+    /// The thermal ceiling decision of this tick, if any.
+    pub thermal: Option<gp100_thermal::Decision>,
+    /// The idle state change of this tick, if any.
+    pub idle: Option<IdleChange>,
 }
 
 impl HoldDecision {
@@ -324,6 +349,8 @@ impl HoldDecision {
         move_outcome: 0,
         target: NO_RUNG,
         ceiling: NO_RUNG,
+        thermal: None,
+        idle: None,
     };
 }
 
@@ -337,6 +364,10 @@ pub struct Hold {
     target: u16,
     boot_rails_uv: [u32; 2],
     governor: Governor,
+    thermal: Ceiling,
+    idle: IdleWatch,
+    idle_after_ms: u64,
+    power: PowerWatch,
     up_failures: UpFailures,
     blocked: Option<Blocked>,
     guard_trip: bool,
@@ -355,6 +386,10 @@ impl Hold {
             target: boot_rung as u16,
             boot_rails_uv,
             governor: Governor::NEW,
+            thermal: Ceiling::NEW,
+            idle: IdleWatch::NEW,
+            idle_after_ms: 0,
+            power: PowerWatch::NEW,
             up_failures: UpFailures::NONE,
             blocked: None,
             guard_trip: false,
@@ -394,17 +429,37 @@ impl Hold {
         self.rail_raise = allow;
     }
 
+    /// Opts this hold into the idle drop after `after_ms` quiet milliseconds (0: off).
+    pub fn enable_idle(&mut self, after_ms: u64) {
+        self.idle_after_ms = after_ms;
+    }
+
+    pub const fn idle_after_ms(&self) -> u64 {
+        self.idle_after_ms
+    }
+
+    pub const fn idle(&self) -> bool {
+        self.idle.idle()
+    }
+
+    pub const fn thermal_engaged(&self) -> bool {
+        self.thermal.engaged()
+    }
+
     /// Marks the hold stopped after a session or guard failure found outside a move (for example
     /// `check_in_use`). No further move is sent.
     pub fn trip(&mut self) {
         self.guard_trip = true;
     }
 
-    /// One hold tick: feed the governor on a poll tick, select the rung (`target_rung` over the
-    /// plan's rungs, never below the floor except when the boot rung itself is lower), and run at
-    /// most one checked move when the target differs from the rung held. Without the opt-in
-    /// rail raise, no target is above the measured boot rung: the ceiling is clamped to it
-    /// because only the measured boot rails are held.
+    /// One hold tick: feed the governor on a poll tick, feed the thermal ceiling and the idle
+    /// state (the latter only when idle is opted in), select the rung (`target_rung` over the
+    /// plan's rungs, never below the floor except while idle or when the boot rung itself is
+    /// lower), and run at most one checked move when the target differs from the rung held.
+    /// Without the opt-in rail raise, no target is above the measured boot rung: the ceiling is
+    /// clamped to it because only the measured boot rails are held. An invalid temperature
+    /// refuses the move and does not change the thermal ceiling; board-power activity is taken
+    /// from `reading_mw` on a poll tick.
     pub fn tick(
         &mut self,
         rungs: &[Rung],
@@ -423,6 +478,23 @@ impl Hold {
         let top = rungs.len() - 1;
         let boot = usize::from(self.boot_rung);
         let limit = input.app_clock.limit_khz();
+        let thermal_decision = self.thermal.reading(input.temperature_c, input.now_ms);
+        if thermal_decision != gp100_thermal::Decision::None {
+            decision.thermal = Some(thermal_decision);
+        }
+        let idle_change = if self.idle_after_ms > 0 {
+            let power_work = self
+                .power
+                .sample(input.reading_mw.filter(|_| input.feed_governor));
+            self.idle
+                .sample(input.now_ms, !input.work && !power_work, self.idle_after_ms)
+        } else {
+            IdleChange::None
+        };
+        if idle_change != IdleChange::None {
+            decision.idle = Some(idle_change);
+        }
+        let idle = self.idle.idle();
         self.up_failures.follow(limit);
         self.up_failures.expire(input.now_ms);
         // Without an enabled application clock limit the plan holds its boot rung; the governor
@@ -450,15 +522,21 @@ impl Hold {
             }
         }
         let ceiling = self.governor.apply(base_ceiling);
-        let to = gp100_app_clock::target_rung(rungs, ceiling, limit, false);
+        let ceiling = self.thermal.apply(ceiling, floor);
+        let aim_limit = gp100_idle::target_limit(limit, idle, rungs[0][0]);
+        let to = gp100_app_clock::target_rung(rungs, ceiling, aim_limit, idle);
+        // The thermal ceiling and the idle drop are safety/target drivers, not the application
+        // clock limit: a refused move they aim is retried on the next tick instead of waiting
+        // out the 10-minute `Blocked` cooldown.
+        let safety_driven = idle || self.thermal.engaged();
         self.target = to as u16;
         decision.target = self.target;
         decision.ceiling = self.ceiling();
-        if to == usize::from(self.held) || !input.allow_move {
+        if to == usize::from(self.held) || !input.allow_move || input.temperature_c.is_none() {
             return decision;
         }
         if let Some(blocked) = self.blocked {
-            if !blocked.holds(limit) || blocked.expired(input.now_ms) {
+            if safety_driven || !blocked.holds(limit) || blocked.expired(input.now_ms) {
                 self.blocked = None;
             } else if blocked.blocks(to, limit) {
                 return decision;
@@ -482,11 +560,13 @@ impl Hold {
                 decision.target = self.held;
             }
             MoveOutcome::Refused => {
-                self.blocked = Some(Blocked {
-                    rung: to,
-                    limit,
-                    at_ms: input.now_ms,
-                });
+                if !safety_driven {
+                    self.blocked = Some(Blocked {
+                        rung: to,
+                        limit,
+                        at_ms: input.now_ms,
+                    });
+                }
                 if to > usize::from(from) {
                     self.up_failures.failed_up(floor, to, input.now_ms);
                 }

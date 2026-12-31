@@ -16727,6 +16727,7 @@ pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32, arch: [u32; 3], pci_device
 pub(crate) struct Gp100PlanView {
     pub app_clock: nv_rs_core::gpu::gp100_app_clock::AppClock,
     pub cap_mw: Option<u32>,
+    pub activity_epoch: u32,
 }
 
 /// The `GpuFacts` of the GPU at `pci`, under `nv_rs_rmapi_node_lock`. `None` without a node, a
@@ -16764,6 +16765,7 @@ pub(crate) unsafe fn gp100_plan_view(pci: *mut core::ffi::c_void) -> Option<Gp10
     Some(Gp100PlanView {
         app_clock: facts.gp100_plan.app_clock,
         cap_mw: nv_rs_core::gpu::gp100_power_cap::active_cap(limit_mw, default_mw),
+        activity_epoch: gpu_activity_epoch(gpu_id),
     })
 }
 
