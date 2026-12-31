@@ -41,10 +41,11 @@
 //!   (two VF entries per program), VIN fuse calibration, NAFLL LUT
 //!   constants, VF point generation and the 8 extra bytes of 42-byte
 //!   frequency-controller records are unproven.
-//! - The CLK 0x05 status window is reported as `0xa0220` bytes while the
-//!   replay copy-out used `0x50110` (`0x110 + 2048 * 0xa0`); the latter
-//!   exact extent is not established, so the descriptor keeps the reported
-//!   value and marks it unproven.
+//! - The CLK 0x05 status window descriptor reports `0xa0220` bytes, the
+//!   feature-gated dual-table extent (a second `0x50110` window at
+//!   `+0x50110`), while the single-table replay copy-out used `0x50110`
+//!   (`0x110 + 2048 * 0xa0`) and `slots` counts one table's 2048 slots. The
+//!   descriptor keeps the reported region and marks it unproven.
 //!
 //! Every check is bounds-safe on the parsed tables; a shape this code does
 //! not recognise yields a [`Refusal`], never a panic and never fabricated
@@ -273,9 +274,10 @@ pub static CLK_GROUPS: [GroupDesc; 6] = [
         ],
         oracle: OracleStatus::UnprovenEncoder,
     },
-    // _nv020041rm (0x1aed50); the reported status window is 0xa0220 bytes
-    // while the replay copy-out used 0x50110 (0x110 + 2048 * 0xa0); exact
-    // status extent is unproven [M].
+    // _nv020041rm (0x1aed50); the reported status window is the dual-table
+    // 0xa0220 bytes (second window at +0x50110), while the single-table
+    // replay copy-out used 0x50110 (0x110 + 2048 * 0xa0); slots is per table
+    // and the dual status extent is unproven [M].
     GroupDesc {
         unit: UNIT_CLK,
         class: 0x05,
