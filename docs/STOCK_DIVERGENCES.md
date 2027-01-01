@@ -402,7 +402,7 @@ Existing entries keep their original numbers.
   clock, voltage or table write); a failure stops the survey at once and fails the session closed as for the I2C path.
   The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
-  Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
+  Once the machine goes down (reboot, power off, kexec), a running signed start (`gp100_signed_gr=1` force, or `2` auto on `10de:15f8`) opens no GP100 any more.
   The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
   `runtime_lock`; the start checks it before every firmware step writes, and Bus Master Enable is cleared only
   once the signed start has also finished the activation that follows its firmware steps (or failed and returned)
@@ -426,7 +426,7 @@ Existing entries keep their original numbers.
   `boardobj_group_request`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs` (`check`),
   `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `PostStart`, `VoltageGuard`, `Session::distrusted`,
   `Session::voltage_changed`, `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
-- **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
+- **Status:** open. `gp100_signed_gr=2` (auto, the default) starts it on an exact Tesla P100 PCIe 16 GB (`10de:15f8`) only; `gp100_signed_gr=1` (force) keeps the historical board check on any GP100 (only `15f8` has ever run it), and `gp100_signed_gr=0` (off) never starts (`src/nvidia/kernel/gp100_signed_gr.rs`). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
   be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). If the golden graphics context
   cannot be saved, `activate_legacy` fails closed and the engine is not published.

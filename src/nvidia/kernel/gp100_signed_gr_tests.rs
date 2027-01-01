@@ -17,7 +17,7 @@ use std::collections::HashMap;
 unsafe extern "C" {
     fn fixture_firmware_file_set(slot: u32, name: *const u8, data: *const u8, size: usize);
     safe fn fixture_firmware_held() -> u32;
-    safe fn fixture_gp100_signed_gr_set(on: bool);
+    safe fn fixture_gp100_signed_gr_set(mode: u32);
     safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
@@ -378,7 +378,7 @@ impl Files {
     /// Runs `test` with these files installed, an empty one missing, and with the parameter on.
     pub(crate) fn installed<T>(&self, test: impl FnOnce() -> T) -> T {
         let installed = Restore(|| {
-            fixture_gp100_signed_gr_set(false);
+            fixture_gp100_signed_gr_set(0);
             for slot in 0..3 {
                 // SAFETY: takes the file out.
                 unsafe { fixture_firmware_file_set(slot, ptr::null(), ptr::null(), 0) };
@@ -396,7 +396,7 @@ impl Files {
             unsafe { fixture_firmware_file_set(slot, name.as_ptr().cast(), data, file.len()) };
         }
         let held = fixture_firmware_held();
-        fixture_gp100_signed_gr_set(true);
+        fixture_gp100_signed_gr_set(1);
         let result = test();
         drop(installed);
         assert_eq!(fixture_firmware_held(), held, "a file was not released");
@@ -485,6 +485,29 @@ fn the_pmu_survey_option_is_read_from_the_module_parameter() {
     fixture_gp100_pmu_survey_set(true);
     let _restore = Restore(|| fixture_gp100_pmu_survey_set(false));
     assert!(pmu_survey_enabled());
+}
+
+#[test]
+fn the_signed_gr_mode_is_read_from_the_module_parameter() {
+    use nv_rs_core::gpu::gp100_signed_gr::SignedGrMode;
+    // Fixture default 0 (off): never admits, even on the exact board.
+    assert_eq!(mode(), Some(SignedGrMode::Off));
+    assert!(!SignedGrMode::Off.admits(0x15f8));
+    let cases = [
+        (0u32, SignedGrMode::Off),
+        (1, SignedGrMode::Force),
+        (2, SignedGrMode::Auto),
+    ];
+    for (param, expected) in cases {
+        fixture_gp100_signed_gr_set(param);
+        let _restore = Restore(|| fixture_gp100_signed_gr_set(0));
+        assert_eq!(mode(), Some(expected), "param {param}");
+        assert_eq!(expected.admits(0x15f8), expected != SignedGrMode::Off);
+        assert_eq!(expected.admits(0x15f7), expected == SignedGrMode::Force);
+    }
+    fixture_gp100_signed_gr_set(3);
+    let _restore = Restore(|| fixture_gp100_signed_gr_set(0));
+    assert_eq!(mode(), None, "out-of-range must fail closed");
 }
 
 #[test]
