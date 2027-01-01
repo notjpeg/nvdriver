@@ -30,16 +30,21 @@
 //!   `RMEnableSMECC`, `RMEnableSHMECC` and `RMNoECCFuseCheck` plus the VBIOS gate (config
 //!   `0x2c2`, `0x53c`) decide whether GPU config bytes `0x288..0x2a2` are copied and whether
 //!   the overrides are set. [`Gp100EccOverrides`] takes those derived bytes as inputs.
-//! - nvdriver does not decode the GPU config bytes `0x28a..0x2a2` or child field `0x318`.
-//!   [`read_gp100_ecc_activation`] therefore decodes units only when
+//! - [`Gp100EccConfigBytes`] decodes the six GPU config bytes `0x28b`/`0x28c`/`0x29f`/`0x2a0`/
+//!   `0x2a1`/`0x2a2` into [`Gp100EccOverrides`] as the override/enable and supported bytes
+//!   stock reads. No runtime source supplies those bytes yet: stock's GPU config object is
+//!   filled by `_nv005783rm` from chip/board info, not from a VBIOS token reader, so
+//!   [`read_gp100_ecc_activation`] still decodes units only when
 //!   [`gp100_zero_overrides_exact`] holds (FECS bits 3/7/11 and `0x8cba && 0x8cbb` set, so
 //!   zero overrides match stock); otherwise the unit state is unknown (`None`) rather than
 //!   guessed, while the independent `0xc0e10108` mask still answers from `0x9a050c` bit 4 and
-//!   the hardwired `FB+0x1332`. The supported bytes `0x28c`/`0x2a0`/`0x2a2` remain unknown;
-//!   the `0x2080012f` reply uses the observed `0x0001_0101` word for enabled GP100 records, and
-//!   only the recorded Tesla P100 PCIe 16 GB (`10de:15f8`) falls back to the observed five
-//!   records when the decode is unknown but ECC is on and the VBIOS gate is open.
-//! - Child object field `0x318` semantics are unknown.
+//!   the hardwired `FB+0x1332`. The `0x2080012f` reply uses the observed `0x0001_0101` word for
+//!   enabled GP100 records, and only the recorded Tesla P100 PCIe 16 GB (`10de:15f8`) falls
+//!   back to the observed five records when the decode is unknown but ECC is on and the VBIOS
+//!   gate is open.
+//! - Child object field `0x318` semantics are unknown; [`Gp100EccOverrides::child_318_bit0`] is
+//!   still supplied by callers, and an override decode whose FECS flags leave unit 1 dependent
+//!   on it stays unknown.
 //! - The formulas are static; the runtime values on a P100 were not captured in this slice and
 //!   no live BAR0 access happens here.
 //! - [`read_gp100_ecc_activation`] retries each failed or PRI-fault read once, like
@@ -98,6 +103,43 @@ pub struct Gp100EccOverrides {
     pub virtual_gpu: bool,
 }
 
+/// The six GPU config bytes `0x28b`/`0x28c`/`0x29f`/`0x2a0`/`0x2a1`/`0x2a2` that stock's
+/// ECC config object holds after `_nv044618rm` copies the source bytes (`0x28c`, `0x2a0`,
+/// `0x2a2`) into the override bytes (`0x28b`, `0x29f`, `0x2a1`). A byte enables its field when
+/// non-zero, as stock tests `!= 0` on each char.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gp100EccConfigBytes {
+    /// GPU config byte `0x28b`: unit 3 override when FECS bit 3 is clear.
+    pub config_28b: u8,
+    /// GPU config byte `0x28c`: unit 3 record supported byte.
+    pub config_28c: u8,
+    /// GPU config byte `0x29f`: unit 7 override when FECS bit 7 is clear.
+    pub config_29f: u8,
+    /// GPU config byte `0x2a0`: unit 7 record supported byte.
+    pub config_2a0: u8,
+    /// GPU config byte `0x2a1`: unit 8 override when FECS bit 11 is clear.
+    pub config_2a1: u8,
+    /// GPU config byte `0x2a2`: unit 8 record supported byte.
+    pub config_2a2: u8,
+}
+
+impl Gp100EccConfigBytes {
+    /// Decodes the six bytes into [`Gp100EccOverrides`]; child field `0x318` and `virtual_gpu`
+    /// stay at their defaults.
+    pub const fn overrides(self) -> Gp100EccOverrides {
+        Gp100EccOverrides {
+            unit3_override_28b: self.config_28b != 0,
+            unit7_override_29f: self.config_29f != 0,
+            unit8_override_2a1: self.config_2a1 != 0,
+            unit3_supported_28c: self.config_28c != 0,
+            unit7_supported_2a0: self.config_2a0 != 0,
+            unit8_supported_2a2: self.config_2a2 != 0,
+            child_318_bit0: false,
+            virtual_gpu: false,
+        }
+    }
+}
+
 /// The unit enable/supported state and `0xc0e10108` mask derived by stock's GP100 paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gp100EccDecoded {
@@ -137,8 +179,9 @@ pub struct Gp100EccDecoded {
 /// and the independent `0xc0e10108` mask (`FB+0x1330` / hardwired `FB+0x1332`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gp100EccState {
-    /// Unit 0/1/3/7/8 decode. `None` when the FECS word leaves a unit dependent on the
-    /// unavailable GPU config override bytes `0x28b`/`0x29f`/`0x2a1` or child field `0x318`.
+    /// Unit 0/1/3/7/8 decode. `None` when no config override input is available and the FECS
+    /// word leaves a unit dependent on GPU config bytes `0x28b`/`0x29f`/`0x2a1`, or when the
+    /// FECS word leaves unit 1 dependent on the unknown child field `0x318`.
     pub decoded: Option<Gp100EccDecoded>,
     /// `0xc0e10108` mask: bit 0 `FB+0x1330`, bit 1 `FB+0x1332`.
     pub enabled_mask: u32,
@@ -152,9 +195,14 @@ pub struct Gp100EccState {
 /// the unit enables are exact without those inputs. Unit 0 never depends on the child field.
 pub fn gp100_zero_overrides_exact(fecs: u32) -> bool {
     let bit = |b: u32| (fecs >> b) & 1 != 0;
-    let flag_8cba = bit(15) || bit(19);
-    let flag_8cbb = bit(19) && bit(16);
-    bit(3) && bit(7) && bit(11) && flag_8cba && flag_8cbb
+    bit(3) && bit(7) && bit(11) && gp100_child_field_exact(fecs)
+}
+
+/// Whether unit 1's child field `0x318` does not affect the decode because `FB+0x8cba &&
+/// FB+0x8cbb` holds.
+fn gp100_child_field_exact(fecs: u32) -> bool {
+    let bit = |b: u32| (fecs >> b) & 1 != 0;
+    (bit(15) || bit(19)) && (bit(19) && bit(16))
 }
 
 /// Reads `0x409658`, `0x9a0470` and `0x9a050c` for GP100 runtime activation, retrying each
@@ -176,9 +224,24 @@ pub fn read_gp100_ecc_activation(
 /// caller already read it for `ecc_enabled` (the legacy activation path reads that register
 /// first). A missing or faulted `control` falls back to the same two-try read.
 pub fn read_gp100_ecc_activation_with_control(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    virtual_gpu: bool,
+    control: Option<u32>,
+) -> Option<Gp100EccState> {
+    read_gp100_ecc_activation_with_overrides(rd32, virtual_gpu, control, None)
+}
+
+/// As [`read_gp100_ecc_activation_with_control`], with caller-supplied GPU config overrides
+/// decoded from [`Gp100EccConfigBytes`]. `overrides` is `None` when the config bytes are
+/// unreadable: the decode then stays exact-zero-only via [`gp100_zero_overrides_exact`].
+/// With config overrides, the unit enables no longer depend on FECS bits 3/7/11, but unit 1
+/// still depends on the unknown child field `0x318` unless `0x8cba && 0x8cbb` holds, so the
+/// decoded state stays `None` when that check fails.
+pub fn read_gp100_ecc_activation_with_overrides(
     mut rd32: impl FnMut(u64) -> Option<u32>,
     virtual_gpu: bool,
     control: Option<u32>,
+    overrides: Option<Gp100EccOverrides>,
 ) -> Option<Gp100EccState> {
     let mut read = |addr: u64| -> Option<u32> {
         for _ in 0..2 {
@@ -202,11 +265,15 @@ pub fn read_gp100_ecc_activation_with_control(
         true,
         Gp100EccOverrides {
             virtual_gpu,
-            ..Gp100EccOverrides::default()
+            ..overrides.unwrap_or_default()
         },
     );
+    let exact = match overrides {
+        Some(_) => gp100_child_field_exact(fecs),
+        None => gp100_zero_overrides_exact(fecs),
+    };
     Some(Gp100EccState {
-        decoded: gp100_zero_overrides_exact(fecs).then_some(decoded),
+        decoded: exact.then_some(decoded),
         enabled_mask: decoded.mask_0xc0e1_0108,
     })
 }
@@ -502,6 +569,121 @@ mod tests {
         assert!(d.unit3_supported);
         assert!(!d.unit7_supported);
         assert!(d.unit8_supported);
+    }
+
+    #[test]
+    fn config_bytes_decode_every_override_and_supported_field() {
+        for bits in 0u8..64 {
+            let cfg = Gp100EccConfigBytes {
+                config_28b: bits & 1,
+                config_28c: (bits >> 1) & 1,
+                config_29f: (bits >> 2) & 1,
+                config_2a0: (bits >> 3) & 1,
+                config_2a1: (bits >> 4) & 1,
+                config_2a2: (bits >> 5) & 1,
+            };
+            let ov = cfg.overrides();
+            assert_eq!(ov.unit3_override_28b, bits & 1 != 0, "{bits:#04x}");
+            assert_eq!(ov.unit3_supported_28c, (bits >> 1) & 1 != 0, "{bits:#04x}");
+            assert_eq!(ov.unit7_override_29f, (bits >> 2) & 1 != 0, "{bits:#04x}");
+            assert_eq!(ov.unit7_supported_2a0, (bits >> 3) & 1 != 0, "{bits:#04x}");
+            assert_eq!(ov.unit8_override_2a1, (bits >> 4) & 1 != 0, "{bits:#04x}");
+            assert_eq!(ov.unit8_supported_2a2, (bits >> 5) & 1 != 0, "{bits:#04x}");
+            assert!(!ov.child_318_bit0);
+            assert!(!ov.virtual_gpu);
+            let d = gp100_ecc_decode(0x0009_8000, 1, 0, false, true, ov);
+            assert_eq!(d.unit3_enabled, ov.unit3_override_28b);
+            assert_eq!(d.unit7_enabled, ov.unit7_override_29f);
+            assert_eq!(d.unit8_enabled, ov.unit8_override_2a1);
+            assert_eq!(d.unit3_supported, ov.unit3_supported_28c);
+            assert_eq!(d.unit7_supported, ov.unit7_supported_2a0);
+            assert_eq!(d.unit8_supported, ov.unit8_supported_2a2);
+        }
+    }
+
+    #[test]
+    fn activation_with_config_overrides_decodes_units_without_fecs_primary_bits() {
+        let fecs = 0x0009_8000;
+        let overrides = Gp100EccConfigBytes {
+            config_28b: 1,
+            config_28c: 1,
+            config_29f: 1,
+            config_2a0: 1,
+            config_2a1: 1,
+            config_2a2: 1,
+        }
+        .overrides();
+        let state = read_gp100_ecc_activation_with_overrides(
+            |a| {
+                Some(match a {
+                    FECS_ECC_READOUT => fecs,
+                    FBPA_ECC_STATE => 1,
+                    FBPA_ECC_CONTROL => 0x10,
+                    _ => 0,
+                })
+            },
+            false,
+            None,
+            Some(overrides),
+        )
+        .expect("valid words decode");
+        let d = state
+            .decoded
+            .expect("config overrides make the decode exact");
+        assert!(d.unit3_enabled && d.unit7_enabled && d.unit8_enabled);
+        assert!(d.unit3_supported && d.unit7_supported && d.unit8_supported);
+        assert_eq!(state.enabled_mask, 3);
+    }
+
+    #[test]
+    fn activation_with_config_overrides_stays_unknown_without_child_318_exactness() {
+        let overrides = Gp100EccConfigBytes {
+            config_28b: 1,
+            config_28c: 1,
+            config_29f: 1,
+            config_2a0: 1,
+            config_2a1: 1,
+            config_2a2: 1,
+        }
+        .overrides();
+        // 0x0009_8000 sets FECS bits 15,16,19; bit 16 alone without 19 leaves 0x8cbb clear.
+        let fecs = 0x0008_0000;
+        let state = read_gp100_ecc_activation_with_overrides(
+            |a| {
+                Some(match a {
+                    FECS_ECC_READOUT => fecs,
+                    FBPA_ECC_STATE => 1,
+                    FBPA_ECC_CONTROL => 0x10,
+                    _ => 0,
+                })
+            },
+            false,
+            None,
+            Some(overrides),
+        )
+        .expect("valid words still answer the FB mask");
+        assert!(state.decoded.is_none());
+        assert_eq!(state.enabled_mask, 3);
+    }
+
+    #[test]
+    fn activation_without_config_overrides_keeps_unknown_fallback() {
+        let state = read_gp100_ecc_activation_with_overrides(
+            |a| {
+                Some(match a {
+                    FECS_ECC_READOUT => 0x0009_8000,
+                    FBPA_ECC_STATE => 1,
+                    FBPA_ECC_CONTROL => 0x10,
+                    _ => 0,
+                })
+            },
+            false,
+            None,
+            None,
+        )
+        .expect("valid words still answer the FB mask");
+        assert!(state.decoded.is_none());
+        assert_eq!(state.enabled_mask, 3);
     }
 
     #[test]
