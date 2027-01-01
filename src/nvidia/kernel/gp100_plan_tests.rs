@@ -1,5 +1,9 @@
 use super::*;
 use core::ffi::c_void;
+
+unsafe extern "C" {
+    safe fn fixture_gp100_plan_set(mode: u32);
+}
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gp100_app_clock;
 use nv_rs_core::gpu::gp100_power_cap::{Decision, WINDOW};
@@ -488,8 +492,9 @@ fn a_plan_tick_and_restore_wire_the_session_and_transport_checks() {
 #[test]
 fn a_disabled_or_unstarted_plan_reads_no_fuse_registers() {
     // The disabled-plan path never builds a plan (`start_gp100_plan` gates on
-    // `plan_enabled()`), and an unstarted test plan refuses in `Plan::tick`
-    // before `CardPath::move_to` reads a single fuse register.
+    // `mode.admits(pci_device)`, and `enable_plan` re-checks `plan_enabled()`), and an
+    // unstarted test plan refuses in `Plan::tick` before `CardPath::move_to` reads a
+    // single fuse register.
     let mut plan = Plan::from_test_state(plan_state(BOOT_RUNG, true, false)).unwrap();
     let plan = plan.get();
     let rom = [0u8; 4];
@@ -617,13 +622,13 @@ fn live_fuse_fixture_rom() -> Vec<u8> {
     // The proven GP100 fuse map (`gp100_pmu_tables::FUSE`): id, word, register.
     // Hard-coded here because the kernel crate cannot see the core-private map.
     const FUSE: [(u8, u32, u32); 7] = [
-        (0x07, 0x0b00, 0x214a8),
-        (0x08, 0x0200, 0x214a0),
-        (0x09, 0x0b00, 0x212d4),
-        (0x0a, 0x0200, 0x214a4),
+        (0x07, 0x0c00, 0x214a8),
+        (0x08, 0x0300, 0x214a0),
+        (0x09, 0x0c00, 0x212d4),
+        (0x0a, 0x0300, 0x214a4),
         (0x0e, 0x0300, 0x216ec),
         (0x0f, 0x0504, 0x216ec),
-        (0x0b, 0x1f00, 0x212ac),
+        (0x0b, 0x2000, 0x212ac),
     ];
 
     fn table(header: &[u8], rows: &[&[u8]]) -> Vec<u8> {
@@ -680,7 +685,7 @@ fn live_fuse_fixture_rom() -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(index, &(id, word, _))| {
-            let width = (word >> 8) & 0x1f;
+            let width = (word >> 8) & 0xff;
             let lo = (word & 0x1f) as u16;
             let hi = lo + width as u16 - 1;
             let desc = field_desc(index as u16, lo, hi);
@@ -1058,4 +1063,24 @@ fn plan_state_and_hold_stay_small() {
     // local in `Plan::new` and is copied into `PlanState`.
     assert!(core::mem::size_of::<Hold>() <= 256);
     assert!(core::mem::size_of::<PlanState>() <= 320);
+}
+
+#[test]
+fn the_plan_mode_is_read_from_the_module_parameter() {
+    use crate::gp100_signed_gr::tests::Restore;
+    use nv_rs_core::gpu::gp100_plan::PlanMode;
+
+    assert_eq!(mode(), Some(PlanMode::Off));
+    let restore = Restore(|| fixture_gp100_plan_set(0));
+    let cases = [(0u32, PlanMode::Off), (1, PlanMode::Force), (2, PlanMode::Auto)];
+    for (param, expected) in cases {
+        fixture_gp100_plan_set(param);
+        assert_eq!(mode(), Some(expected), "param {param}");
+        assert_eq!(expected.admits(0x15f8), expected != PlanMode::Off);
+        assert!(!expected.admits(0x15f7), "param {param}");
+    }
+    fixture_gp100_plan_set(3);
+    assert_eq!(mode(), None, "out-of-range must fail closed");
+    drop(restore);
+    assert_eq!(mode(), Some(PlanMode::Off));
 }
