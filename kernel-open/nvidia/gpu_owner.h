@@ -45,7 +45,7 @@ bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 unsigned int nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
-bool nv_rs_gp100_signed_gr(void);
+unsigned int nv_rs_gp100_signed_gr(void);
 bool nv_rs_gp100_pmu_i2c(void);
 bool nv_rs_gp100_pmu_survey(void);
 bool nv_rs_gp100_plan(void);
@@ -58,7 +58,7 @@ unsigned int nv_rs_gp100_cilp(void);
  * expected, 3 a voltage register did not read, 4 the last stop did not put the card back. Nothing but
  * loading the module again clears it. */
 u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
-/* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
+/* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr on (1 force, or 2 auto on 15f8) when
  * the machine goes down. */
 int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 unsigned int nv_rs_gp100_events(void);

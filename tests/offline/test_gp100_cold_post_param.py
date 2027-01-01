@@ -148,7 +148,7 @@ class Gp100ColdPostParamTests(unittest.TestCase):
         self.assertIn("gp100_cold_post_mode.admits(pci_device)", adapter)
         # No signed-GR / plan defaults touched in this slice.
         owner = OWNER.read_text(encoding="utf-8")
-        self.assertIn("static bool gp100_signed_gr;", owner)
+        self.assertIn("static unsigned int gp100_signed_gr = 2;", owner)
         self.assertIn("static bool gp100_plan;", owner)
         # devinit kernel fn reports Posted.
         devinit = DEVINIT.read_text(encoding="utf-8")

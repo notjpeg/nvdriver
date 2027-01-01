@@ -375,21 +375,51 @@ static unsigned int gp100_cold_fb = 7;
 module_param(gp100_cold_fb, uint, 0400);
 MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right after gp100_cold_post POSTed the card in this load: set the memory-controller (FBPA) words NVIDIA's driver sets at every start and this driver otherwise never does (report 36). Bit mask: 1 = 0x9a0584 &= ~0x11000000 then 0x10ecc0 = ~0 (as nouveau gp100_ram_init), 2 = 0x9a0450 &= ~6, 4 = the 0x9a0388/0x9a0474..0x9a048c block, 0x80 = read and log only. No clock or voltage register. Every FBPA copy is read first and must hold a value NVIDIA's driver was seen to read; any doubt writes nothing. Measured on two cards: without group 2 a cold-started card runs its memory at 8/9 of the speed (477 against 537 GB/s). 0 = off (default: 7, all three groups, the state NVIDIA's driver sets)");
 unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
-static bool gp100_signed_gr;
-module_param(gp100_signed_gr, bool, 0400);
-MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04 and saving a golden graphics context so channels can run (default: 0)");
-bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+/* It was a bool, so the bare name and the letters of a bool still work (1/0 as before); the new
+ * value 2 is auto. Only 0, 1 and 2 themselves are taken, or an old setting could turn on more than
+ * it did (the sleep_save_vram rule). */
+static unsigned int gp100_signed_gr = 2;
+static int nv_rs_gp100_signed_gr_set(const char *val, const struct kernel_param *kp)
+{
+    unsigned int mode = 1;
+
+    if (val && isdigit(*val)) {
+        mode = *val - '0';
+        if (mode > 2 || (val[1] && strcmp(val + 1, "\n")))
+            return -EINVAL;
+    } else if (val) {
+        bool on;
+        int error = kstrtobool(val, &on);
+
+        if (error)
+            return error;
+        if (on)
+            mode = 1;
+        else
+            mode = 0;
+    }
+    WRITE_ONCE(*(unsigned int *)kp->arg, mode);
+    return 0;
+}
+static const struct kernel_param_ops nv_rs_gp100_signed_gr_ops = {
+    .flags = KERNEL_PARAM_OPS_FL_NOARG,
+    .set = nv_rs_gp100_signed_gr_set,
+    .get = param_get_uint,
+};
+module_param_cb(gp100_signed_gr, &nv_rs_gp100_signed_gr_ops, &gp100_signed_gr, 0400);
+MODULE_PARM_DESC(gp100_signed_gr, "Start FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04 and save a golden graphics context so channels can run: 2 = auto (default), start only an exact Tesla P100 PCIe 16 GB (10de:15f8), every other board starts without it; 1 = force, the historical opt-in check on any GP100 (only 10de:15f8 has ever run it); 0 = off, never start (explicit opt-out); the bare name and y/on mean 1 and n/off mean 0 as with a bool, any other value is refused at load");
+unsigned int nv_rs_gp100_signed_gr(void) { return READ_ONCE(gp100_signed_gr); }
 static bool gp100_pmu_i2c;
 module_param(gp100_pmu_i2c, bool, 0400);
-MODULE_PARM_DESC(gp100_pmu_i2c, "Opt in to reading Tesla P100 (10de:15f8) board power through the running signed PMU firmware's read-only RM_PMU_UNIT_I2C unit channel (needs gp100_signed_gr=1; read-only, no clock or voltage writes, no CPU I2C fallback; default: 0)");
+MODULE_PARM_DESC(gp100_pmu_i2c, "Opt in to reading Tesla P100 (10de:15f8) board power through the running signed PMU firmware's read-only RM_PMU_UNIT_I2C unit channel (needs a running signed start: gp100_signed_gr=1, or auto=2 on 10de:15f8; read-only, no clock or voltage writes, no CPU I2C fallback; default: 0)");
 bool nv_rs_gp100_pmu_i2c(void) { return gp100_pmu_i2c; }
 static bool gp100_pmu_survey;
 module_param(gp100_pmu_survey, bool, 0400);
-MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs gp100_signed_gr=1; no clock, voltage or table writes; default: 0)");
+MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs a running signed start: gp100_signed_gr=1, or auto=2 on 10de:15f8; no clock, voltage or table writes; default: 0)");
 bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
 static bool gp100_plan;
 module_param(gp100_plan, bool, 0400);
-MODULE_PARM_DESC(gp100_plan, "Opt in to the Tesla P100 (10de:15f8) application clock plan over the running signed PMU session and its guarded P100 clock/voltage move path (needs gp100_signed_gr=1; direct VOLT/CLK RPC path only, no unproven VOLT/THERM/CLK board-table upload; by default holds the measured boot rail voltages and never moves above the measured boot rung (no rail-raise path), while the gp100_plan_rails=1 opt-in may target a higher rung with proven derived rails and refuses fail-closed otherwise; bounded 4.5 s arrival watch per move; not validated on hardware yet; default: 0)");
+MODULE_PARM_DESC(gp100_plan, "Opt in to the Tesla P100 (10de:15f8) application clock plan over the running signed PMU session and its guarded P100 clock/voltage move path (needs a running signed start: gp100_signed_gr=1, or auto=2 on 10de:15f8; direct VOLT/CLK RPC path only, no unproven VOLT/THERM/CLK board-table upload; by default holds the measured boot rail voltages and never moves above the measured boot rung (no rail-raise path), while the gp100_plan_rails=1 opt-in may target a higher rung with proven derived rails and refuses fail-closed otherwise; bounded 4.5 s arrival watch per move; not validated on hardware yet; default: 0)");
 bool nv_rs_gp100_plan(void) { return gp100_plan; }
 static bool gp100_plan_rails;
 module_param(gp100_plan_rails, bool, 0400);
@@ -397,11 +427,11 @@ MODULE_PARM_DESC(gp100_plan_rails, "Opt in to derived per-rung rail targets for 
 bool nv_rs_gp100_plan_rails(void) { return gp100_plan_rails; }
 static bool gp100_pwr_cap;
 module_param(gp100_pwr_cap, bool, 0400);
-MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power cap governor (needs gp100_plan=1, gp100_signed_gr=1, a live board-power poll reading and the guarded move path; enforces -pl as a clock-rung ceiling never below the floor rung, never writes a power-limit or voltage register; default: 0)");
+MODULE_PARM_DESC(gp100_pwr_cap, "Opt in to the Tesla P100 (10de:15f8) host power cap governor (needs gp100_plan=1, a running signed start (gp100_signed_gr=1 or auto=2 on 10de:15f8), a live board-power poll reading and the guarded move path; enforces -pl as a clock-rung ceiling never below the floor rung, never writes a power-limit or voltage register; default: 0)");
 bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 static unsigned int gp100_idle_s;
 module_param(gp100_idle_s, uint, 0400);
-MODULE_PARM_DESC(gp100_idle_s, "Opt in to Tesla P100 (10de:15f8) idle clocks under the application clock plan (needs gp100_plan=1, gp100_signed_gr=1 and the guarded move path): seconds without work (GR/PFIFO engine status, RM activity/allocations and a rising board-power reading) before the plan moves the card to the lowest VBIOS plan rung (405 MHz, rung 0) through the plan's existing checked move at the measured boot rail voltages and never above the measured boot rung while gp100_plan_rails=0, and on the derived rails proven for the target rung with gp100_plan_rails=1, and back to the plan's rung as soon as work is seen; 0 = off; above 3600 = off; no new clock or voltage path (default: 0)");
+MODULE_PARM_DESC(gp100_idle_s, "Opt in to Tesla P100 (10de:15f8) idle clocks under the application clock plan (needs gp100_plan=1, a running signed start (gp100_signed_gr=1 or auto=2 on 10de:15f8) and the guarded move path): seconds without work (GR/PFIFO engine status, RM activity/allocations and a rising board-power reading) before the plan moves the card to the lowest VBIOS plan rung (405 MHz, rung 0) through the plan's existing checked move at the measured boot rail voltages and never above the measured boot rung while gp100_plan_rails=0, and on the derived rails proven for the target rung with gp100_plan_rails=1, and back to the plan's rung as soon as work is seen; 0 = off; above 3600 = off; no new clock or voltage path (default: 0)");
 unsigned int nv_rs_gp100_idle_s(void) { return gp100_idle_s; }
 static unsigned int gp100_cilp;
 module_param(gp100_cilp, uint, 0400);
@@ -424,7 +454,7 @@ int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
     if (!dev || (to_pci_dev(dev)->device & 0xfff0) != 0x15f0)
         return 0;
     /* Programs can still run then, after nv_rs_shutdown() too, and nobody would stop the firmware again. */
-    if (gp100_signed_gr && nv_rs_going_down()) {
+    if (gp100_signed_gr != 0 && nv_rs_going_down()) {
         dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, the machine goes down\n");
         return -ESHUTDOWN;
     }
