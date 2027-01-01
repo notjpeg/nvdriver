@@ -1,5 +1,6 @@
-//! Opt-in Tesla P100 application clock plan and host power cap runtime (`gp100_plan`,
-//! `gp100_pwr_cap`; both default off).
+//! Tesla P100 application clock plan and host power cap runtime (`gp100_plan` tri-state: `2`
+//! auto, the default, on an exact `10de:15f8` only; `1` force the historical opt-in check; `0`
+//! off; `gp100_pwr_cap` default off).
 //!
 //! The runtime side of [`nv_rs_core::gpu::gp100_plan`]: it holds the card's own VBIOS tables
 //! parsed from a bounded PROM copy, reads the boot point through the signed session's read-only
@@ -7,7 +8,8 @@
 //! Readiness uses the direct VOLT/CLK RPC path (`TableSetup::None`) and refuses any caller that
 //! would need the unproven VOLT/THERM/CLK board-table encoders (`TableSetup::Required`).
 //!
-//! An enabled plan (`gp100_plan=1`) validates its boot point and every move target against the
+//! An enabled plan (`gp100_plan` on: `2` auto on exact `10de:15f8` by default, or `1` force)
+//! validates its boot point and every move target against the
 //! card's live [`gp100_vfe_fuses`] read ([`gp100_vfe_fuses::read_live_fuses_into`]): each
 //! distinct fuse value register named by the VFE `VAR_SENSED_FUSE` variables is read once
 //! through the checked host `read32` (the proven GP100 fuse map in `gp100_pmu_tables::FUSE`,
@@ -77,6 +79,17 @@ use nv_rs_core::gpu::{
     pmu_fbq::Transport,
     thermal_power::{temperature_register, DieSensor},
 };
+
+unsafe extern "C" {
+    fn nv_rs_gp100_plan() -> u32;
+}
+
+/// The module parameter `gp100_plan` as a mode (`2` auto, `1` force, `0` off); `None` for any
+/// out-of-range value, which the caller must refuse fail-closed.
+pub(crate) fn mode() -> Option<nv_rs_core::gpu::gp100_plan::PlanMode> {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    nv_rs_core::gpu::gp100_plan::PlanMode::from_param(unsafe { nv_rs_gp100_plan() })
+}
 
 /// GP100 plan activation result (`4c470029`): `0` ready; high byte `01` VBIOS tables/plan
 /// refused, `02` guarded move readiness refused, `03` boot snapshot/point refused, `04` PROM

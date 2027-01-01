@@ -22,7 +22,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
     safe fn fixture_gp100_pmu_survey_set(on: bool);
-    safe fn fixture_gp100_plan_set(on: bool);
+    safe fn fixture_gp100_plan_set(mode: u32);
     safe fn fixture_gp100_plan_rails_set(on: bool);
     safe fn fixture_gp100_pwr_cap_set(on: bool);
     safe fn fixture_gp100_idle_s_set(value: u32);
@@ -516,9 +516,14 @@ fn the_plan_and_power_cap_options_are_read_from_the_module_parameters() {
     assert!(!plan_rails_enabled());
     assert!(!power_cap_enabled());
     assert_eq!(idle_after_ms(), 0);
-    fixture_gp100_plan_set(true);
-    let _restore_plan = Restore(|| fixture_gp100_plan_set(false));
+    fixture_gp100_plan_set(2);
+    let _restore_plan = Restore(|| fixture_gp100_plan_set(0));
     assert!(plan_enabled());
+    // Tri-state: 1 force and 2 auto on; 0 off and any out-of-range value fail closed.
+    for (param, expected) in [(0u32, false), (3, false), (1, true), (2, true)] {
+        fixture_gp100_plan_set(param);
+        assert_eq!(plan_enabled(), expected, "mode {param}");
+    }
     assert!(!plan_rails_enabled());
     assert!(!power_cap_enabled());
     fixture_gp100_plan_rails_set(true);
@@ -629,8 +634,8 @@ fn a_plan_without_the_opt_in_is_not_held_and_keeps_the_transport_and_session() {
         assert_eq!(error, 0x0500);
         assert!(!gr.plan_active());
         // Parameter on with no VBIOS tables in a zero ROM: refused before any request.
-        fixture_gp100_plan_set(true);
-        let restore = Restore(|| fixture_gp100_plan_set(false));
+        fixture_gp100_plan_set(2);
+        let restore = Restore(|| fixture_gp100_plan_set(0));
         let rom = HeapBuf::alloc(64).unwrap();
         let error = gr.enable_plan(rom, &mut host, None, false).err().unwrap();
         assert_eq!(error, crate::gp100_plan::PlanRefusal::Temperature.code());

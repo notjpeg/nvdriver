@@ -1,7 +1,10 @@
 //! GP100 (Tesla P100): the application clock plan state, its control surface and the host hold
 //! loop over the signed session's move path (`gp100_clock_move`).
 //!
-//! The control surface is default off and fails closed (`gp100_plan=0`):
+//! The control surface fails closed: the plan holds only when `gp100_plan` is on and admits
+//! this board (`2` auto, the default, admits only an exact Tesla P100 PCIe 16 GB `10de:15f8`;
+//! `1` force keeps the historical check, which also admits only `10de:15f8`; `0` off never holds
+//! the plan):
 //! - `0x2080e0a6` (`-ac` / `-rac` application clock set): only when the plan holds, through
 //!   [`gp100_app_clock::read_set`] (length, vpstate 0 mask, nonzero, membership in the recorded
 //!   frequency list); the request is stored only on success;
@@ -10,13 +13,14 @@
 //!   holds, and keeps the static GP100 reply otherwise;
 //! - `0x2080901a` (frequency list) is the existing recorded board reply, unchanged.
 //!
-//! Readiness is not a chip test. [`State::plan_ready`] needs the opt-in parameter, a running
+//! Readiness is not a chip test. [`State::plan_ready`] needs the parameter on, a running
 //! signed session whose retained transport and guarded move path are ready, the card's parsed
 //! VBIOS tables, the boot point held on one of the plan's rungs and no session/guard distrust.
 //! A caller that needs the unproven VOLT/THERM/CLK board-table encoders is refused by
 //! `gp100_clock_move::readiness` (`TableSetup::Required`); only the direct RPC path
 //! (`TableSetup::None`) is used. Hardware validation has not been done on a P100 with this path:
-//! `gp100_plan=1` is the explicit opt-in gate until it is.
+//! `gp100_plan` on (`2` auto on exact `10de:15f8` by default, or `1` force) is the explicit gate
+//! until it is.
 //!
 //! Moves change only the plan's four-clock rung and validate every target with
 //! `gp100_rail_target`. With `gp100_plan_rails=0` (default) a move holds the measured boot rail
@@ -67,12 +71,51 @@ use nv_rs_abi::NvStatus;
 pub const NO_RUNG: u16 = u16::MAX;
 /// Most rungs a plan can have: the recorded `0x2080901a` frequency list.
 pub const MAX_RUNGS: usize = gp100_app_clock::FREQUENCIES.len();
+/// Tesla P100 PCIe 16 GB PCI device id (`10de:15f8`); the only board the plan has ever run
+/// on and the only one the auto and force modes admit.
+pub const P100_DEVICE_ID: u16 = 0x15f8;
+
+/// Module parameter `gp100_plan`: `2` auto (default), `1` force (the historical opt-in),
+/// `0` off. Any other value is refused at module load / start (fail closed), never treated
+/// as on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanMode {
+    /// `gp100_plan=0`: never hold the plan; the controls keep their refusals.
+    Off,
+    /// `gp100_plan=1` (force, the historical opt-in): run the historical board check; only the
+    /// exact `10de:15f8` board has ever run the plan.
+    Force,
+    /// `gp100_plan=2` (default, unset): hold the plan only on an exact `10de:15f8` when the
+    /// signed session, parsed VBIOS tables and guarded move path are ready; every other board
+    /// is untouched and stays exactly as with `Off`.
+    Auto,
+}
+
+impl PlanMode {
+    pub const fn from_param(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Off),
+            1 => Some(Self::Force),
+            2 => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// True when this open should consider the plan at all. `Off` never; `Force` and `Auto`
+    /// only for the exact `10de:15f8` board (the historical board check).
+    pub const fn admits(self, pci_device: u16) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Force | Self::Auto => pci_device == P100_DEVICE_ID,
+        }
+    }
+}
 
 /// The runtime-owned part of the plan state, written by the kernel runtime from `GpuFacts`
 /// through `rmapi_node` (`gp100_plan_view` / `update_gp100_plan_status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeStatus {
-    /// The `gp100_plan` module parameter is on.
+    /// The `gp100_plan` module parameter is on and admits this board.
     pub enabled: bool,
     /// The signed session, retained transport, parsed VBIOS tables and guarded move path are
     /// ready (and `TableSetup::None` is the only table path used).
@@ -111,7 +154,7 @@ impl RuntimeStatus {
 /// The plan and application clock state held in `GpuFacts` for one GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
-    /// The `gp100_plan` module parameter is on.
+    /// The `gp100_plan` module parameter is on and admits this board.
     pub enabled: bool,
     /// The kernel's guarded move readiness predicate holds.
     pub ready: bool,

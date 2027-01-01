@@ -27,8 +27,9 @@
 //! The caller restores the boot point with [`MoveResult::restore_boot`] (or
 //! [`restore_card_boot`] after several moves) and checks [`MoveResult::may_stop`] before it shuts
 //! the transport down and calls [`gp100_secure_boot::stop`]; while `may_stop` is false the
-//! transport and session stay alive and the PMU is not stopped. The opt-in kernel plan
-//! (`gp100_plan=1`) is the caller: it runs one checked move per hold tick and restores the
+//! transport and session stay alive and the PMU is not stopped. The kernel plan (`gp100_plan`
+//! on: `2` auto on exact `10de:15f8` by default, or `1` force) is the caller: it runs one checked
+//! move per hold tick and restores the
 //! session's boot point at teardown. Its moves and restores use the bounded arrival watch
 //! [`Arrival::PLAN`] (4.5 s each, about 9 s at worst for a failed move and its restore while the
 //! RM API lock and register mutex are held, instead of 16 s with the full 8 s watch); the

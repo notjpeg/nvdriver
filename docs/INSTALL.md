@@ -491,6 +491,8 @@ The driver asks for the pack when it starts the card. If it had already started 
 
 With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
 
+By default (`gp100_plan=2`, auto) an exact Tesla P100 PCIe 16 GB (`10de:15f8`) whose signed session is running also holds a P100 application clock plan, so `0x2080e0a6` and `0x2080e086` answer instead of `NOT_SUPPORTED` once the card's VBIOS tables and guarded move path are ready; pass `gp100_plan=0` to turn it off, or `gp100_plan=1` for the historical opt-in.
+
 **To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
 
 ```sh

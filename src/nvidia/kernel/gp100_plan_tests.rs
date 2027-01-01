@@ -1,5 +1,9 @@
 use super::*;
 use core::ffi::c_void;
+
+unsafe extern "C" {
+    safe fn fixture_gp100_plan_set(mode: u32);
+}
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gp100_app_clock;
 use nv_rs_core::gpu::gp100_power_cap::{Decision, WINDOW};
@@ -488,8 +492,9 @@ fn a_plan_tick_and_restore_wire_the_session_and_transport_checks() {
 #[test]
 fn a_disabled_or_unstarted_plan_reads_no_fuse_registers() {
     // The disabled-plan path never builds a plan (`start_gp100_plan` gates on
-    // `plan_enabled()`), and an unstarted test plan refuses in `Plan::tick`
-    // before `CardPath::move_to` reads a single fuse register.
+    // `mode.admits(pci_device)`, and `enable_plan` re-checks `plan_enabled()`), and an
+    // unstarted test plan refuses in `Plan::tick` before `CardPath::move_to` reads a
+    // single fuse register.
     let mut plan = Plan::from_test_state(plan_state(BOOT_RUNG, true, false)).unwrap();
     let plan = plan.get();
     let rom = [0u8; 4];
@@ -1058,4 +1063,24 @@ fn plan_state_and_hold_stay_small() {
     // local in `Plan::new` and is copied into `PlanState`.
     assert!(core::mem::size_of::<Hold>() <= 256);
     assert!(core::mem::size_of::<PlanState>() <= 320);
+}
+
+#[test]
+fn the_plan_mode_is_read_from_the_module_parameter() {
+    use crate::gp100_signed_gr::tests::Restore;
+    use nv_rs_core::gpu::gp100_plan::PlanMode;
+
+    assert_eq!(mode(), Some(PlanMode::Off));
+    let restore = Restore(|| fixture_gp100_plan_set(0));
+    let cases = [(0u32, PlanMode::Off), (1, PlanMode::Force), (2, PlanMode::Auto)];
+    for (param, expected) in cases {
+        fixture_gp100_plan_set(param);
+        assert_eq!(mode(), Some(expected), "param {param}");
+        assert_eq!(expected.admits(0x15f8), expected != PlanMode::Off);
+        assert!(!expected.admits(0x15f7), "param {param}");
+    }
+    fixture_gp100_plan_set(3);
+    assert_eq!(mode(), None, "out-of-range must fail closed");
+    drop(restore);
+    assert_eq!(mode(), Some(PlanMode::Off));
 }
