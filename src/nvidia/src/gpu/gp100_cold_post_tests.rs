@@ -812,6 +812,61 @@ fn a_refused_open_says_whether_the_power_must_be_cut() {
 }
 
 #[test]
+fn cold_post_mode_from_param_is_tri_state_and_fail_closed() {
+    assert_eq!(ColdPostMode::from_param(0), Some(ColdPostMode::Off));
+    assert_eq!(ColdPostMode::from_param(1), Some(ColdPostMode::Force));
+    assert_eq!(ColdPostMode::from_param(2), Some(ColdPostMode::Auto));
+    for value in [3u32, 4, u32::MAX] {
+        assert_eq!(ColdPostMode::from_param(value), None, "{value:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
+    assert!(!ColdPostMode::Off.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f7));
+    assert!(ColdPostMode::Force.admits(0x15f9));
+    assert!(ColdPostMode::Auto.admits(0x15f8));
+    for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
+        assert!(!ColdPostMode::Auto.admits(device), "{device:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_acr_pmu_reset_covers_force_and_the_auto_board() {
+    assert!(!ColdPostMode::Off.resets_pmu_before_acr(0x15f8));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f8));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f7));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(0x15f8));
+    for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
+        assert!(
+            !ColdPostMode::Auto.resets_pmu_before_acr(device),
+            "{device:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_the_retry() {
+    // The first open cold POSTs the card and leaves PRE_OS running on the PMU, then fails
+    // before the ACR upload. The next open reads the card as warm and writes nothing, so the
+    // reset cannot be decided by what this open posted: in auto it follows from the board,
+    // which also covers a module reload after the failed open.
+    let mut m = Model::cold();
+    let mut latch = FakeLatch::default();
+    assert!(matches!(
+        run(&mut m, &mut latch),
+        Ok(Outcome::Posted { .. })
+    ));
+    m.writes.clear();
+    assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
+    assert!(m.writes.is_empty());
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
+    assert!(!ColdPostMode::Off.resets_pmu_before_acr(P100_DEVICE_ID));
+}
+
+#[test]
 fn allowlists_exclude_the_fbpa_broadcast_window() {
     for register in [0x009a_0000, 0x009a_02f0, 0x009a_065c, 0x009a_0ffc] {
         assert!(!read_allowed(register));

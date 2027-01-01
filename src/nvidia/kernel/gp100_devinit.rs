@@ -1,6 +1,8 @@
 //! Cold POST ("cold devinit") of a Tesla P100 (GP100) for the GP100 runtime: the kernel side
-//! of `nv_rs_core::gpu::gp100_cold_post`. Only reached when the module parameter
-//! `gp100_cold_post` is set; with it off the runtime never calls into this file.
+//! of `nv_rs_core::gpu::gp100_cold_post`. Reached only when `gp100_cold_post` admits this
+//! board (`2` auto: exact `10de:15f8` only, `1` force: any GP100); with `0` (off) the runtime
+//! never calls into this file. The classify inside still refuses anything not in the exact
+//! power-on state, so an admitted call that cannot post fails closed exactly as the old opt-in.
 //!
 //! This file supplies the register access (under the caller's BAR0 lock), the PMU reset
 //! (`gp100_pmu_reset::reset_pmu`, Nouveau `gm200_flcn_disable` + `gm200_flcn_enable`),
@@ -70,7 +72,8 @@ impl FbIo for KernelIo<'_> {
 }
 
 /// Run the cold POST if the card is cold, do nothing if it is warm, refuse otherwise.
-/// Called from the GP100 runtime branch before `read_usable_bytes`, under the BAR0 lock.
+/// Called from the GP100 runtime branch before `read_usable_bytes`, under the BAR0 lock;
+/// the caller has already applied `gp100_cold_post` (auto admits `10de:15f8` only).
 #[inline(never)]
 pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let pci = guard.pci_token();
