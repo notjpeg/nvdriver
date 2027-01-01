@@ -6903,7 +6903,9 @@ fn refresh_legacy_ecc_state(
 /// failed/PRI read; `control` is an already-read valid `0x9a050c` word (from
 /// `refresh_ecc_enabled_with` on the legacy path) that the decode reuses. A word that still
 /// fails, is all-ones or a PRI fault word stores `None` (fail closed); `disable_ecc=1` leaves the
-/// state unknown like the GV100 units.
+/// state unknown like the GV100 units. The GPU config bytes come from the read-only chip
+/// constant provider ([`nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes::for_chip`]); a
+/// chip it does not model keeps `None` (fail closed).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_gp100_ecc_state_with(
     facts: &mut GpuFacts,
@@ -6912,19 +6914,25 @@ fn refresh_gp100_ecc_state_with(
     report_disabled: bool,
     control: Option<u32>,
 ) {
+    let [architecture, implementation, _] = facts.arch();
+    let overrides = nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes::for_chip(
+        architecture,
+        implementation,
+    )
+    .map(nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes::overrides);
     refresh_gp100_ecc_state_with_overrides(
         facts,
         read,
         virtual_gpu,
         report_disabled,
         control,
-        None,
+        overrides,
     );
 }
 
 /// [`refresh_gp100_ecc_state_with`], with caller-supplied GPU config overrides decoded from
 /// [`nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes`]. `overrides` stays `None` when
-/// those bytes are unreadable (fail closed, exact-zero decode only).
+/// the provider has no bytes for the chip (fail closed, exact-zero decode only).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_gp100_ecc_state_with_overrides(
     facts: &mut GpuFacts,
@@ -7688,7 +7696,20 @@ fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
         let state = facts.gp100_ecc.expect("valid reads decode");
         assert!(state.decoded.is_some());
         assert_eq!(state.enabled_mask, 3);
-        // Synthetic GPU config bytes supply the unit 3/7/8 enables when FECS bits 3/7/11 are clear.
+        // FECS bits 3/7/11 clear with bits 15/16/19 set: the GP100 chip constants make the
+        // unit 3/7/8 decode exact through the activation provider.
+        refresh_gp100_ecc_state_with(
+            facts,
+            read(Some(0x0009_8000), Some(1), Some(0x10)),
+            false,
+            false,
+            None,
+        );
+        let state = facts.gp100_ecc.expect("GP100 config bytes decode");
+        let d = state.decoded.expect("GP100 config bytes make the unit decode exact");
+        assert!(d.unit3_enabled && d.unit7_enabled && d.unit8_enabled);
+        assert!(d.unit3_supported && d.unit7_supported && d.unit8_supported);
+        // A synthetic GPU config byte set also supplies the unit 3/7/8 enables.
         let config_overrides = nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes {
             config_28b: 1,
             config_28c: 1,
@@ -7710,7 +7731,7 @@ fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
         let d = state.decoded.expect("overrides make the unit decode exact");
         assert!(d.unit3_enabled && d.unit7_enabled && d.unit8_enabled);
         assert!(d.unit3_supported && d.unit7_supported && d.unit8_supported);
-        // An unreadable config byte set (`None`) keeps the same FECS word fail-closed.
+        // An unavailable provider path (`None`) keeps the same FECS word fail-closed.
         refresh_gp100_ecc_state_with_overrides(
             facts,
             read(Some(0x0009_8000), Some(1), Some(0x10)),

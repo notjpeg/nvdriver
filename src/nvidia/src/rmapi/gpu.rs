@@ -21062,10 +21062,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // GP100 (`_nv031075rm`, units 0/1/3/7/8 at offsets 0x00, 0x28, 0x78,
                     // 0x118, 0x140): stock 580.178.04 flags those five records on the Tesla
                     // P100 PCIe 16 GB with ECC on [O]; the enabled set follows the activation
-                    // decode. Supported bytes 0x28c/0x2a0/0x2a2 are not decoded here, so an
-                    // enabled record uses the observed 0x0001_0101 word. The recorded 15f8
-                    // board keeps the observed five-record reply when the decode is unknown
-                    // but ECC is on and the VBIOS gate is open.
+                    // decode. The supported bytes 0x28c/0x2a0/0x2a2 come from the GP100 chip
+                    // config provider, and an enabled record keeps the observed
+                    // 0x0001_0101 word. The recorded 15f8 board keeps the observed
+                    // five-record reply when the decode is unknown but ECC is on and the
+                    // VBIOS gate is open.
                     if let Some(decoded) = gpu.gp100_ecc_decoded() {
                         for (off, enabled) in [
                             (0x00usize, decoded.unit0_enabled),

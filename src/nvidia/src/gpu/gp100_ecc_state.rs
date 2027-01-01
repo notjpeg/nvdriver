@@ -31,17 +31,19 @@
 //!   `0x2c2`, `0x53c`) decide whether GPU config bytes `0x288..0x2a2` are copied and whether
 //!   the overrides are set. [`Gp100EccOverrides`] takes those derived bytes as inputs.
 //! - [`Gp100EccConfigBytes`] decodes the six GPU config bytes `0x28b`/`0x28c`/`0x29f`/`0x2a0`/
-//!   `0x2a1`/`0x2a2` into [`Gp100EccOverrides`] as the override/enable and supported bytes
-//!   stock reads. No runtime source supplies those bytes yet: stock's GPU config object is
-//!   filled by `_nv005783rm` from chip/board info, not from a VBIOS token reader, so
-//!   [`read_gp100_ecc_activation`] still decodes units only when
-//!   [`gp100_zero_overrides_exact`] holds (FECS bits 3/7/11 and `0x8cba && 0x8cbb` set, so
-//!   zero overrides match stock); otherwise the unit state is unknown (`None`) rather than
-//!   guessed, while the independent `0xc0e10108` mask still answers from `0x9a050c` bit 4 and
-//!   the hardwired `FB+0x1332`. The `0x2080012f` reply uses the observed `0x0001_0101` word for
-//!   enabled GP100 records, and only the recorded Tesla P100 PCIe 16 GB (`10de:15f8`) falls
-//!   back to the observed five records when the decode is unknown but ECC is on and the VBIOS
-//!   gate is open.
+//!   `0x2a1`/`0x2a2` into [`Gp100EccOverrides`]. Stock's GraphicsManager property binder
+//!   `_nv005783rm` selects the source bytes from the chip HAL selector: GP100's selector
+//!   `0x1d` sets `0x28c`/`0x2a0`/`0x2a2`, and `_nv044618rm` copies them into the override
+//!   bytes `0x28b`/`0x29f`/`0x2a1`. These are per-chip constants, not VBIOS or fuse data;
+//!   [`Gp100EccConfigBytes::for_chip`] is the read-only provider and returns `None` for chips
+//!   whose bytes are not modelled. With the GP100 bytes, [`read_gp100_ecc_activation`] still
+//!   needs `0x8cba && 0x8cbb` for unit 1 because child field `0x318` is unknown, and without
+//!   the bytes it keeps the exact-zero rule ([`gp100_zero_overrides_exact`]); otherwise the
+//!   unit state is unknown (`None`) rather than guessed, while the independent `0xc0e10108`
+//!   mask still answers from `0x9a050c` bit 4 and the hardwired `FB+0x1332`. The `0x2080012f`
+//!   reply uses the observed `0x0001_0101` word for enabled GP100 records, and only the
+//!   recorded Tesla P100 PCIe 16 GB (`10de:15f8`) falls back to the observed five records
+//!   when the decode is unknown but ECC is on and the VBIOS gate is open.
 //! - Child object field `0x318` semantics are unknown; [`Gp100EccOverrides::child_318_bit0`] is
 //!   still supplied by callers, and an override decode whose FECS flags leave unit 1 dependent
 //!   on it stays unknown.
@@ -124,6 +126,25 @@ pub struct Gp100EccConfigBytes {
 }
 
 impl Gp100EccConfigBytes {
+    /// The GPU config bytes for a chip, from the static GraphicsManager HAL properties that
+    /// `_nv005783rm` selects by chip HAL selector. GP100 (`0x130:0`, selector `0x1d`) has
+    /// `0x28c`/`0x2a0`/`0x2a2` set and the remaining modelled bytes clear; `_nv044618rm` copies
+    /// the three source bytes into `0x28b`/`0x29f`/`0x2a1`, so all six are set. Returns `None`
+    /// for a chip whose bytes are not modelled (fail closed).
+    pub const fn for_chip(architecture: u32, implementation: u32) -> Option<Self> {
+        match (architecture, implementation) {
+            (0x130, 0) => Some(Self {
+                config_28b: 1,
+                config_28c: 1,
+                config_29f: 1,
+                config_2a0: 1,
+                config_2a1: 1,
+                config_2a2: 1,
+            }),
+            _ => None,
+        }
+    }
+
     /// Decodes the six bytes into [`Gp100EccOverrides`]; child field `0x318` and `virtual_gpu`
     /// stay at their defaults.
     pub const fn overrides(self) -> Gp100EccOverrides {
@@ -602,17 +623,51 @@ mod tests {
     }
 
     #[test]
+    fn gp100_config_bytes_provider_matches_the_static_chip_properties() {
+        let bytes = Gp100EccConfigBytes::for_chip(0x130, 0).expect("GP100 has GPU config bytes");
+        assert_eq!(
+            bytes,
+            Gp100EccConfigBytes {
+                config_28b: 1,
+                config_28c: 1,
+                config_29f: 1,
+                config_2a0: 1,
+                config_2a1: 1,
+                config_2a2: 1,
+            }
+        );
+        assert_eq!(
+            bytes.overrides(),
+            Gp100EccOverrides {
+                unit3_override_28b: true,
+                unit7_override_29f: true,
+                unit8_override_2a1: true,
+                unit3_supported_28c: true,
+                unit7_supported_2a0: true,
+                unit8_supported_2a2: true,
+                child_318_bit0: false,
+                virtual_gpu: false,
+            }
+        );
+        // Every chip other than GP100 returns None so callers keep the exact-zero
+        // decode instead of guessing unmodelled GPU config bytes.
+        for (architecture, implementation) in
+            [(0x130, 2), (0x130, 4), (0x130, 6), (0x140, 0), (0, 0)]
+        {
+            assert_eq!(
+                Gp100EccConfigBytes::for_chip(architecture, implementation),
+                None,
+                "{architecture:#x}/{implementation:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn activation_with_config_overrides_decodes_units_without_fecs_primary_bits() {
         let fecs = 0x0009_8000;
-        let overrides = Gp100EccConfigBytes {
-            config_28b: 1,
-            config_28c: 1,
-            config_29f: 1,
-            config_2a0: 1,
-            config_2a1: 1,
-            config_2a2: 1,
-        }
-        .overrides();
+        let overrides = Gp100EccConfigBytes::for_chip(0x130, 0)
+            .expect("GP100 has GPU config bytes")
+            .overrides();
         let state = read_gp100_ecc_activation_with_overrides(
             |a| {
                 Some(match a {
