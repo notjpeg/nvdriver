@@ -812,6 +812,37 @@ fn a_refused_open_says_whether_the_power_must_be_cut() {
 }
 
 #[test]
+fn cold_post_mode_from_param_is_tri_state_and_fail_closed() {
+    assert_eq!(ColdPostMode::from_param(0), Some(ColdPostMode::Off));
+    assert_eq!(ColdPostMode::from_param(1), Some(ColdPostMode::Force));
+    assert_eq!(ColdPostMode::from_param(2), Some(ColdPostMode::Auto));
+    for value in [3u32, 4, u32::MAX] {
+        assert_eq!(ColdPostMode::from_param(value), None, "{value:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
+    assert!(!ColdPostMode::Off.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f8));
+    assert!(ColdPostMode::Force.admits(0x15f7));
+    assert!(ColdPostMode::Force.admits(0x15f9));
+    assert!(ColdPostMode::Auto.admits(0x15f8));
+    for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
+        assert!(!ColdPostMode::Auto.admits(device), "{device:#x}");
+    }
+}
+
+#[test]
+fn cold_post_mode_acr_pmu_reset_needs_force_or_actual_post_in_auto() {
+    assert!(!ColdPostMode::Off.resets_pmu_before_acr(true));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(false));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(true));
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(false));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(true));
+}
+
+#[test]
 fn allowlists_exclude_the_fbpa_broadcast_window() {
     for register in [0x009a_0000, 0x009a_02f0, 0x009a_065c, 0x009a_0ffc] {
         assert!(!read_allowed(register));

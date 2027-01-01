@@ -1,6 +1,8 @@
 //! Cold POST ("cold devinit") of a Tesla P100 (GP100) for the GP100 runtime: the kernel side
-//! of `nv_rs_core::gpu::gp100_cold_post`. Only reached when the module parameter
-//! `gp100_cold_post` is set; with it off the runtime never calls into this file.
+//! of `nv_rs_core::gpu::gp100_cold_post`. Reached only when `gp100_cold_post` admits this
+//! board (`2` auto: exact `10de:15f8` only, `1` force: any GP100); with `0` (off) the runtime
+//! never calls into this file. The classify inside still refuses anything not in the exact
+//! power-on state, so an admitted call that cannot post fails closed exactly as the old opt-in.
 //!
 //! This file supplies the register access (under the caller's BAR0 lock), the PMU reset
 //! (`gp100_pmu_reset::reset_pmu`, Nouveau `gm200_flcn_disable` + `gm200_flcn_enable`),
@@ -70,9 +72,11 @@ impl FbIo for KernelIo<'_> {
 }
 
 /// Run the cold POST if the card is cold, do nothing if it is warm, refuse otherwise.
-/// Called from the GP100 runtime branch before `read_usable_bytes`, under the BAR0 lock.
+/// Called from the GP100 runtime branch before `read_usable_bytes`, under the BAR0 lock;
+/// the caller has already applied `gp100_cold_post` (auto admits `10de:15f8` only).
+/// Returns whether this call actually `Posted` the card (for the ACR PMU reset in auto).
 #[inline(never)]
-pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     let pci = guard.pci_token();
     let mut latch = match guard.probe_inputs() {
         Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device()),
@@ -90,14 +94,14 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let rom = buffer.as_mut().map(|b| b.as_mut_slice());
     let mut io = KernelIo { guard, pci };
     match cold::post_if_cold(&mut io, rom, &mut latch) {
-        Ok(Outcome::Warm) => Ok(()),
+        Ok(Outcome::Warm) => Ok(false),
         Ok(Outcome::Posted { .. }) => {
             // gp100_cold_fb (default 7, 0 = off): the FBPA words NVIDIA's driver sets at every
             // start, on a card we POSTed ourselves only. Its result is in notes 0x4c47_0440..;
             // a refusal leaves the card as POSTed and the start goes on.
             // SAFETY: `nv_rs_gp100_cold_fb` reads a scalar C module parameter with no pointers.
             let _ = cold_fb::apply(&mut io, unsafe { nv_rs_gp100_cold_fb() });
-            Ok(())
+            Ok(true)
         }
         Err(refusal) => {
             // SAFETY: `pci` is the live token of `guard`, the text is static and NUL-terminated.
@@ -269,7 +273,7 @@ mod tests {
         }
 
         gpu.with_locked_registers(|guard| {
-            assert_eq!(post_if_cold(guard), Ok(()));
+            assert_eq!(post_if_cold(guard), Ok(false));
         });
         assert_mmio_writes(0);
         assert!(log_lines().is_empty());

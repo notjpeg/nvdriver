@@ -42,7 +42,7 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
-bool nv_rs_gp100_cold_post(void);
+unsigned int nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
 bool nv_rs_gp100_pmu_i2c(void);
