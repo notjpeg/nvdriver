@@ -38,7 +38,9 @@
 //! GPC/TPC-bounded (`_nv033002rm` gives the TPC count of a GPC). Units 8 and 9 go to
 //! `_nv044862rm`, which gates unit 8 on the unit 1 record (`FB+0x1820`) and unit 9 on the unit 0
 //! record (`FB+0x17f8`), answering `NV_ERR_NOT_SUPPORTED` when the record is disabled. All other
-//! units that reach `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`.
+//! units that reach `_nv031951rm` answer `NV_ERR_INVALID_ARGUMENT`. This crate does not apply
+//! that record gate: `gp100_ecc_place` answers `NOT_SUPPORTED` for units 8/9 in both record
+//! states, because the enabled case is also unmodelled (see Follow-ups).
 //!
 //! Follow-ups for `0x2080b402` outside this slice:
 //! - Unit 8/9 also check FB-method location/sublocation bounds (`FB+0xb10`, `0xb28`, `0xb30`,
@@ -211,11 +213,12 @@ pub fn read_gp100_ecc_state_with_overrides(
 
 /// GP100 `0x2080b402` place rule for the units `_nv031951rm` and `_nv044862rm` handle.
 ///
-/// `decoded` is unused for units 8/9 (their FB bounds are unmodelled). `gr` is the active
-/// GPC/TPC floorsweeping; without it no graphics place exists. Returns `OK` when the place
-/// exists, `NOT_SUPPORTED` (`0x56`) for a disabled unit 8 or 9 and for an enabled unit 8 or 9
-/// whose FB-method bounds are not modelled here, and `INVALID_ARGUMENT` (`0x1f`)
-/// for an unsupported unit or an out-of-range graphics location/sublocation.
+/// `decoded` is unused: units 8/9 answer `NOT_SUPPORTED` (`0x56`) whatever the record state.
+/// Stock gates them on the unit 1/0 records, but an enabled record still needs the unmodelled
+/// FB-method bounds, so the record gate is not applied here and does not change the answer.
+/// `gr` is the active GPC/TPC floorsweeping; without it no graphics place exists. Returns `OK`
+/// when the place exists and `INVALID_ARGUMENT` (`0x1f`) for an unsupported unit or an
+/// out-of-range graphics location/sublocation.
 pub fn gp100_ecc_place(
     _decoded: &Gp100EccDecoded,
     gr: Option<&GrFloorsweeping>,
@@ -231,9 +234,8 @@ pub fn gp100_ecc_place(
                     .get(loc as usize)
                     .is_some_and(|tpcs| subloc < tpcs.count_ones())
         }),
-        // Units 8/9: `_nv044862rm` also checks FB-method bounds and reads records;
-        // not modelled here, so neither a disabled nor an enabled record validates
-        // the place.
+        // Units 8/9: `_nv044862rm` gates on the records and checks FB-method bounds;
+        // the bounds are not modelled here, so the place is never validated.
         8 | 9 => return status::NOT_SUPPORTED,
         _ => false,
     };
@@ -536,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn place_units_8_and_9_gate_on_unit1_and_unit0_records() {
+    fn place_units_8_and_9_are_not_supported_with_or_without_records() {
         let gr = GrFloorsweeping {
             gpc_mask: 0x3f,
             tpc_masks: [0x7f; 8],
@@ -553,7 +555,7 @@ mod tests {
 
         // fecs 0x98000 with 0x9a0470 bit 0 enables units 0 and 1. Enabled records do
         // not validate the place: units 8/9 are NOT_SUPPORTED until the FB-method
-        // bounds are modelled, for any coordinates (CR finding on this PR).
+        // bounds are modelled, for any coordinates.
         let enabled = gp100_ecc_decode(0x0009_8000, 1, 0, false, false, overrides());
         assert!(enabled.unit0_enabled && enabled.unit1_enabled);
         for (unit, loc, subloc) in [(8, 0, 0), (9, 0, 0), (8, 0, u32::MAX), (9, 0, u32::MAX)] {
