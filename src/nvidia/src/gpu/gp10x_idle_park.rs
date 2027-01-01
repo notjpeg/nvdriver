@@ -182,8 +182,9 @@ impl IdleParkGovernor {
             let was_parked = self.mode == IdleParkMode::Parked;
             self.mode = IdleParkMode::Active;
             self.idle_ns = 0;
-            self.have_sample = true;
-            self.last_sample_ns = now_ns;
+            // No activity was sampled while disabled, so the first enabled tick
+            // must not count the disabled time as idle.
+            self.have_sample = false;
             return if was_parked {
                 self.transitions = self.transitions.saturating_add(1);
                 IdleParkAction::Wake
@@ -500,6 +501,28 @@ mod tests {
         assert!(!gov.is_parked());
         assert_eq!(gov.idle_ns(), 0);
         assert_eq!(gov.transitions(), 2);
+    }
+
+    #[test]
+    fn disabled_time_is_not_counted_as_idle_after_re_enable() {
+        let mut gov = IdleParkGovernor::new();
+        let mut now = 0u64;
+        assert_eq!(gov.tick(now, true, 5, true), IdleParkAction::None);
+        // Disabled for 10 s while the GPU may be busy: no sample, no idle time.
+        now += 10_000_000_000;
+        assert_eq!(gov.tick(now, false, 5, true), IdleParkAction::None);
+        assert_eq!(gov.last_sample_ns(), None);
+        // The first enabled quiet tick only starts the window.
+        now += TICK_NS;
+        assert_eq!(gov.tick(now, true, 5, false), IdleParkAction::None);
+        assert_eq!(gov.idle_ns(), 0);
+        assert!(!gov.is_parked());
+        for _ in 0..24 {
+            now += TICK_NS;
+            assert_eq!(gov.tick(now, true, 5, false), IdleParkAction::None);
+        }
+        now += TICK_NS;
+        assert_eq!(gov.tick(now, true, 5, false), IdleParkAction::Park);
     }
 
     #[test]
