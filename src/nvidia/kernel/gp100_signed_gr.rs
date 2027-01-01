@@ -1,7 +1,8 @@
-//! Opt-in start of a GP100's graphics engine with signed firmware (module parameter
-//! `gp100_signed_gr`, default 0).
+//! Start of a GP100's graphics engine with signed firmware (module parameter
+//! `gp100_signed_gr`: `2` auto on exact `10de:15f8` by default, `1` force, `0` off).
 //!
-//! The pre-GSP path asks FECS for a context size without ever starting it. With the parameter on,
+//! The pre-GSP path asks FECS for a context size without ever starting it. When the mode admits
+//! this board (see `nv_rs_core::gpu::gp100_signed_gr::SignedGrMode`),
 //! [`start`] runs `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a
 //! region of video memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the
 //! other two out of it. [`retire`] releases that region again, without which no other driver can
@@ -49,7 +50,7 @@ use nv_rs_core::gpu::{
 use nv_rs_core::le::idx;
 
 unsafe extern "C" {
-    fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_signed_gr() -> u32;
     fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_pmu_survey() -> bool;
     fn nv_rs_gp100_plan() -> bool;
@@ -343,10 +344,11 @@ fn compare_checksums(pack: &Pack<'_>) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Whether the module parameter `gp100_signed_gr` is on.
-pub(super) fn enabled() -> bool {
+/// The module parameter `gp100_signed_gr` as a mode (`2` auto, `1` force, `0` off);
+/// `None` for any out-of-range value, which the caller must refuse fail-closed.
+pub(super) fn mode() -> Option<nv_rs_core::gpu::gp100_signed_gr::SignedGrMode> {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
-    unsafe { nv_rs_gp100_signed_gr() }
+    nv_rs_core::gpu::gp100_signed_gr::SignedGrMode::from_param(unsafe { nv_rs_gp100_signed_gr() })
 }
 
 /// Whether the module parameter `gp100_pmu_i2c` is on. Only a running signed GP100 session
@@ -394,9 +396,10 @@ pub(super) fn idle_after_ms() -> u64 {
 
 /// Whether the start may run on the board with PCI device id `device`: only the Tesla P100 PCIe
 /// 16 GB has run it. The 12 GB and SXM2 boards have the same chip. On any other board it says so in
-/// the log, and the caller takes the path of the parameter's value 0.
+/// the log, and the caller takes the path of the parameter's value 0. Callers in auto mode admit
+/// only `15f8` already (`SignedGrMode::admits`); this keeps the force-mode log and gate.
 pub(super) fn board_tested(pci: *mut c_void, device: u16) -> bool {
-    let tested = device == 0x15f8;
+    let tested = device == nv_rs_core::gpu::gp100_signed_gr::P100_DEVICE_ID;
     if !tested {
         let what = c"gp100_signed_gr: not tested on this board, starting without it";
         log(pci, what, -95);

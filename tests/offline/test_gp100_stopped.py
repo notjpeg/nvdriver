@@ -31,7 +31,7 @@ struct pci_dev { struct device dev; unsigned short device; };
 struct nv_rs_pci { struct pci_dev *pdev; };
 
 static enum system_states system_state = SYSTEM_RUNNING;
-static bool gp100_signed_gr;
+static unsigned int gp100_signed_gr;
 static u32 reason, asked;
 static char line[256];
 static struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->pdev->dev; }
@@ -58,9 +58,9 @@ int main(void)
     }
     /* With the signed firmware none opens once the machine goes down. A sleep is not that. */
     for (reason = 0, system_state = SYSTEM_RUNNING; system_state <= SYSTEM_SUSPEND; system_state++) {
-        gp100_signed_gr = false;
+        gp100_signed_gr = 0;
         assert(!nv_rs_gp100_check_stopped(&pci));
-        gp100_signed_gr = true;
+        gp100_signed_gr = 1;
         if (system_state == SYSTEM_RUNNING || system_state == SYSTEM_SUSPEND) {
             assert(!nv_rs_gp100_check_stopped(&pci));
             continue;

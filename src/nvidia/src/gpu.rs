@@ -131,6 +131,7 @@ pub mod gp100_rail_target;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
 pub mod gp100_secure_boot;
+pub mod gp100_signed_gr;
 pub mod gp100_thermal;
 pub mod gp100_vbios_devinit;
 #[cfg(test)]

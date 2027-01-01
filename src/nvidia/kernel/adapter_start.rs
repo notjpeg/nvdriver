@@ -3316,13 +3316,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let gp100_posted_this_load = false;
     #[cfg(not(nv_rs_edu_guest))]
     let mut gp100_posted_this_load = false;
-    // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
-    // same reason; a missing or damaged file fails the open, and so does another memory clock. A
-    // board nobody has tested it on starts as without the parameter.
+    // `gp100_signed_gr` tri-state, read once here (0400, fixed at load on the real module; the
+    // value cannot drift mid-open): 2 auto (default; exact `10de:15f8` only, every other board
+    // starts without it, no firmware request), 1 force (the historical check; `board_tested`
+    // still admits only `15f8` and logs on any other board), 0 off. An out-of-range value fails
+    // closed before any signed-start decision. The firmware of an admitted start is requested
+    // here for the same reason; a missing or damaged file fails the open, and so does another
+    // memory clock.
+    #[cfg(not(nv_rs_edu_guest))]
+    let gp100_signed_gr_mode = if profile.id == ChipId::Gp100 {
+        crate::gp100_signed_gr::mode().ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::gp100_signed_gr::SignedGrMode::Off
+    };
     #[cfg(not(nv_rs_edu_guest))]
     let mut signed = if runtime
         && profile.id == ChipId::Gp100
-        && crate::gp100_signed_gr::enabled()
+        && gp100_signed_gr_mode.admits(lease.device()?)
         && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
     {
         let pack = legacy_fw.as_ref().map_err(|error| error.errno());
