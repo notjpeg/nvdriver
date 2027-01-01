@@ -337,6 +337,8 @@ pub enum Refusal {
     VoltDeviceCount(u8),
     /// A voltage rail index is not P100's LOGIC 0 / SRAM 1.
     VoltRailIndex(u8),
+    /// A rail entry's caller-supplied device mask is zero or names a disabled device slot.
+    VoltRailDevMask(u32),
     /// A split-rail domain has no voltage device.
     VoltDeviceDomain(u8),
     /// A domain's voltage device kind is not P100's (LOGIC type 1, SRAM PSV 2).
@@ -405,6 +407,7 @@ impl Refusal {
             Self::VoltHal(_) => "voltage rail domain HAL is not split-rail HAL 1",
             Self::VoltDeviceCount(_) => "voltage table does not enable two P100 devices",
             Self::VoltRailIndex(_) => "voltage rail index is not P100's LOGIC 0 / SRAM 1",
+            Self::VoltRailDevMask(_) => "rail device mask is zero or names a disabled device slot",
             Self::VoltDeviceDomain(_) => "split-rail voltage domain has no device",
             Self::VoltDeviceKind { .. } => {
                 "voltage device kind is not P100 LOGIC type 1 / SRAM PSV type 2"

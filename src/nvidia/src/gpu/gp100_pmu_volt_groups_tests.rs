@@ -635,6 +635,24 @@ fn rail_domain_mapping_refuses_unmapped_domain() {
     assert!(!Refusal::VoltRailIndex(7).reason().is_empty());
 }
 
+#[test]
+fn rail_entry_refuses_zero_or_disabled_device_mask_bits() {
+    let image = full_p100_image(42);
+    let tables = parse(&image);
+    let rail = tables.voltage.rails()[0];
+    // Validated P100 device slots are bits 0 and 1; 0 or any bit past them is refused.
+    for mask in [0u32, 0x4, 0x8, 0x1_0000] {
+        let mut out = [SENTINEL; VOLT_RAIL_ENTRY_BYTES];
+        assert_eq!(
+            emit_volt_rail_entry(&tables, &rail, mask, LayoutProvenance::TEMPLATE, &mut out),
+            Err(Refusal::VoltRailDevMask(mask)),
+            "mask {mask:#x}"
+        );
+        assert_unchanged(&out);
+    }
+    assert!(!Refusal::VoltRailDevMask(0).reason().is_empty());
+}
+
 // ------------------------------------------------------------------ policy
 
 #[test]
@@ -751,8 +769,10 @@ fn clk_entry_payloads_refuse_geometry_only() {
 
 #[test]
 fn oracle_harness_fails_closed_when_capture_absent() {
-    let Ok(dir) = std::env::var("P100_PM_CAPTURE_DIR") else {
-        println!("skipped: P100_PM_CAPTURE_DIR not set (fail-closed, no oracle)");
+    let Ok(dir) = std::env::var("NV_RS_P100_PM_CAPTURE_DIR")
+        .or_else(|_| std::env::var("P100_PM_CAPTURE_DIR"))
+    else {
+        println!("skipped: NV_RS_P100_PM_CAPTURE_DIR not set (fail-closed, no oracle)");
         return;
     };
     // Present: load the three VOLT windows and assert exact lengths. On

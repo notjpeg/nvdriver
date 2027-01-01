@@ -38,9 +38,12 @@
 //! added here, so the default-off plan keeps its current behavior.
 //!
 //! Evidence:
-//! - `[O]` the seven field ids, bitfield words and registers come from the
-//!   existing GP100 fuse map (`gp100_pmu_tables::FUSE`), matched against the
-//!   reference P100 VBIOS super-surface and VFIELD tables.
+//! - `[A]` the seven field ids, bitfield words and registers come from the
+//!   GP100 fuse map (`gp100_pmu_tables::FUSE`); the five ids the reference
+//!   P100 VBIOS uses (0x07..0x0b) match its VFIELD tables with the inclusive
+//!   `stop - start + 1` width stock `_nv000354rm` extracts. The 0x0e/0x0f
+//!   entries are the GV100 map values, kept fail-closed against any ROM
+//!   VFIELD descriptor that disagrees.
 //! - `[A]` VFE 3.x fuse variables carry two VFIELD ids: the value field at
 //!   record byte 9 and the companion version field at byte 10, with the
 //!   signed flag in byte 12 bit 1; the VBIOS default raw word is not a live
