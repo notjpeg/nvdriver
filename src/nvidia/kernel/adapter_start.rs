@@ -4033,6 +4033,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
+    // `gp100_plan` tri-state, checked before any work on a GP100 (0400, fixed at load on the
+    // real module; the value cannot drift mid-open): 2 auto (default; exact `10de:15f8` only),
+    // 1 force (the historical `15f8` check), 0 off. An out-of-range value fails the open closed
+    // before any firmware request, signed start or runtime activation; the start site reads the
+    // same immutable value again without a `?` that could skip teardown.
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp100 {
+        crate::gp100_plan::mode().ok_or(-22)?;
+    }
+
     // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
     // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
     // and firmware route) is not ported. Refuse before touching BAR0 or
@@ -4787,13 +4797,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 // (`gp100_pmu_survey`); off, no request is sent.
                 #[cfg(not(nv_rs_edu_guest))]
                 start_gp100_pmu_survey(lease, pci, &mut signed);
-                // Opt-in P100 application clock plan and host power cap (`gp100_plan` /
-                // `gp100_pwr_cap`); off or not ready, nothing is moved and the controls stay
-                // NOT_SUPPORTED. Starts after the signed session and its read-only probes.
+                // P100 application clock plan and host power cap (`gp100_plan` / `gp100_pwr_cap`);
+                // off, another board or not ready, nothing is moved and the controls stay
+                // NOT_SUPPORTED. Starts after the signed session and its read-only probes; the
+                // mode was validated at open entry, so an invalid value never reaches here.
                 let initial_pmu_fresh = gp100_pmu_power.as_ref().is_some_and(|p| p.last.is_some());
                 #[cfg(not(nv_rs_edu_guest))]
-                let gp100_plan_started =
-                    start_gp100_plan(lease, pci, pci_device, &mut signed, initial_pmu_fresh);
+                let gp100_plan_started = start_gp100_plan(
+                    lease,
+                    pci,
+                    pci_device,
+                    if profile.id == ChipId::Gp100 {
+                        crate::gp100_plan::mode()
+                            .unwrap_or(nv_rs_core::gpu::gp100_plan::PlanMode::Off)
+                    } else {
+                        nv_rs_core::gpu::gp100_plan::PlanMode::Off
+                    },
+                    &mut signed,
+                    initial_pmu_fresh,
+                );
                 #[cfg(nv_rs_edu_guest)]
                 let gp100_plan_started = false;
                 let mut gp100_plan_next_ns = crate::clock::LinuxClock.monotonic_ns()
@@ -5302,23 +5324,25 @@ fn start_gp100_pmu_survey(
     }
 }
 
-/// Starts the opt-in P100 clock plan when `gp100_plan` is on, the board is the recorded Tesla
-/// P100 PCIe 16 GB (`10de:15f8`), a signed session runs, the card's VBIOS tables parse and the
-/// guarded move path is ready (`TableSetup::None` direct RPC path). Always publishes the runtime
-/// status to `GpuFacts` (off or refused: `ready` false, so the controls and `has_power_governor`
-/// stay refused). A refusal is recorded as note `4c470029` and does not fail the open; no write
-/// is sent and no register or PMU state changes.
+/// Starts the P100 clock plan when `gp100_plan` admits the board (`2` auto: exact Tesla P100
+/// PCIe 16 GB `10de:15f8` only; `1` force: the historical `15f8` check; `0` off: never), a signed
+/// session runs, the card's VBIOS tables parse and the guarded move path is ready
+/// (`TableSetup::None` direct RPC path). Always publishes the runtime status to `GpuFacts` (off
+/// or refused: `ready` false, so the controls and `has_power_governor` stay refused). A refusal
+/// is recorded as note `4c470029` and does not fail the open; no write is sent and no register or
+/// PMU state changes.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn start_gp100_plan(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     pci_device: u16,
+    mode: nv_rs_core::gpu::gp100_plan::PlanMode,
     signed: &mut Option<SignedSlot>,
     reading_fresh: bool,
 ) -> bool {
-    let enabled = crate::gp100_signed_gr::plan_enabled();
     let pwr_cap = crate::gp100_signed_gr::power_cap_enabled();
+    let enabled = mode.admits(pci_device);
     let refused = |code: u32| {
         // SAFETY: the lease keeps `pci` live for the call; the value is a number.
         unsafe { nv_rs_bringup_note(pci, crate::gp100_plan::NOTE_GP100_PLAN_START, code) };
@@ -5334,7 +5358,7 @@ fn start_gp100_plan(
         };
         false
     };
-    if !enabled || pci_device != 0x15f8 {
+    if !enabled {
         // Parameter off or another board: no plan and no request; only the off status is
         // published.
         // SAFETY: the lease keeps `pci` live; the status is plain values.

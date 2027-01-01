@@ -146,10 +146,10 @@ class Gp100ColdPostParamTests(unittest.TestCase):
         self.assertIn("cold_post.resets_pmu_before_acr(posted_this_load)", adapter)
         # VRAM hint: admitted boards suppress the hint (already tried), others name it.
         self.assertIn("gp100_cold_post_mode.admits(pci_device)", adapter)
-        # No signed-GR / plan defaults touched in this slice.
+        # signed-GR stays auto on 15f8; gp100_plan is tri-state auto on 15f8.
         owner = OWNER.read_text(encoding="utf-8")
         self.assertIn("static unsigned int gp100_signed_gr = 2;", owner)
-        self.assertIn("static bool gp100_plan;", owner)
+        self.assertIn("static unsigned int gp100_plan = 2;", owner)
         # devinit kernel fn reports Posted.
         devinit = DEVINIT.read_text(encoding="utf-8")
         self.assertIn("pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<bool, i32>", devinit)

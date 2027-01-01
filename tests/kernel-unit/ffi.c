@@ -2813,9 +2813,9 @@ bool nv_rs_gp100_pmu_i2c(void) { return fixture_gp100_pmu_i2c; }
 static bool fixture_gp100_pmu_survey;
 void fixture_gp100_pmu_survey_set(bool on) { fixture_gp100_pmu_survey = on; }
 bool nv_rs_gp100_pmu_survey(void) { return fixture_gp100_pmu_survey; }
-static bool fixture_gp100_plan;
-void fixture_gp100_plan_set(bool on) { fixture_gp100_plan = on; }
-bool nv_rs_gp100_plan(void) { return fixture_gp100_plan; }
+static unsigned int fixture_gp100_plan;
+void fixture_gp100_plan_set(unsigned int mode) { fixture_gp100_plan = mode; }
+unsigned int nv_rs_gp100_plan(void) { return fixture_gp100_plan; }
 static bool fixture_gp100_plan_rails;
 void fixture_gp100_plan_rails_set(bool on) { fixture_gp100_plan_rails = on; }
 bool nv_rs_gp100_plan_rails(void) { return fixture_gp100_plan_rails; }

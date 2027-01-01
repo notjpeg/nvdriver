@@ -456,13 +456,16 @@ Existing entries keep their original numbers.
   graphics context before channels are offered; a failed save fails the activation. The CPU does not read the board's
   power sensor then; with `gp100_pmu_i2c=1` the running session reads board power through the post-start read-only I2C
   receive requests once a second and clears live power on stop or teardown. With
-  `gp100_plan=1` it holds the application clock plan over the guarded move path (direct VOLT/CLK RPCs only; by default the measured boot rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each move proves the card's GPC master program from the live fuse words and derives the validated target rails for the target rung at the live temperature, so a rung above boot can be targeted and any fuse, proof or validation failure refuses the move fail-closed without falling back to the boot rails; bounded 4.5 s arrival watch per move or restore, not yet hardware-validated), clamps the target to the floor rung while the existing die temperature stays at or over NVIDIA's 82 °C GPU Slowdown Temp with a 5 °C / 30 s release hysteresis (invalid/PRI reads refuse the move and hold the ceiling), and with `gp100_idle_s=1..3600` may drop to rung 0 (405 MHz) after that many quiet seconds and wake on activity through the same checked move, while the signed session, retained transport and parsed VBIOS tables are ready, and clears the plan state on runtime deactivation; with `gp100_pwr_cap=1` it accepts `0x2080e61e` only with a fresh board-power reading; otherwise the `NOT_SUPPORTED` refusals of SD-155/SD-158 stand. With `gp100_pmu_survey=1` it also sends
+  `gp100_plan` on (`2` auto, the default, on an exact `10de:15f8` only; `1` force keeps the historical
+  `15f8` check; `0` off) it holds the application clock plan over the guarded move path (direct VOLT/CLK RPCs only; by default the measured boot rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each move proves the card's GPC master program from the live fuse words and derives the validated target rails for the target rung at the live temperature, so a rung above boot can be targeted and any fuse, proof or validation failure refuses the move fail-closed without falling back to the boot rails; bounded 4.5 s arrival watch per move or restore, not yet hardware-validated), clamps the target to the floor rung while the existing die temperature stays at or over NVIDIA's 82 °C GPU Slowdown Temp with a 5 °C / 30 s release hysteresis (invalid/PRI reads refuse the move and hold the ceiling), and with `gp100_idle_s=1..3600` may drop to rung 0 (405 MHz) after that many quiet seconds and wake on activity through the same checked move, while the signed session, retained transport and parsed VBIOS tables are ready, and clears the plan state on runtime deactivation; with `gp100_pwr_cap=1` it accepts `0x2080e61e` only with a fresh board-power reading; otherwise the `NOT_SUPPORTED` refusals of SD-155/SD-158 stand. With `gp100_pmu_survey=1` it also sends
   one read-only `VOLT_RAIL_GET_VOLTAGE` request for each rail and one `CLK_MEASURE` request for each of the four report
   clock domains once at runtime start, through the same post-start allowlist (no SET, no `VOLT_LOAD` or `CLK_LOAD`, no
   clock, voltage or table write); a failure stops the survey at once and fails the session closed as for the I2C path.
   The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
-  Once the machine goes down (reboot, power off, kexec), a running signed start (`gp100_signed_gr=1` force, or `2` auto on `10de:15f8`) opens no GP100 any more.
+  Once the machine goes down (reboot, power off, kexec), any nonzero `gp100_signed_gr` (1 force or 2 auto) makes
+  `nv_rs_gp100_check_stopped` refuse the open of every GP100 board (`15f0..15ff`), not only an exact `15f8`; with
+  `gp100_signed_gr=0` the open is unchanged.
   The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
   `runtime_lock`; the start checks it before every firmware step writes, and Bus Master Enable is cleared only
   once the signed start has also finished the activation that follows its firmware steps (or failed and returned)
@@ -470,7 +473,8 @@ Existing entries keep their original numbers.
   session. A bounded runtime stop clears the cancellation once it owns `runtime_lock` and its stop request has
   been posted, while a stop still waiting on `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. The write mode has no live caller except the opt-in `gp100_plan` path below, no validated P100
+  damage the card. The write mode has no live caller except the `gp100_plan` path below (auto on an exact
+  `10de:15f8` by default, or forced), no validated P100
   clock/voltage/thermal table encoders and no hardware run of a move or restore yet. No unload image for GP100 is known in 580.178.04. No channel has been
   validated on hardware behind this start, nor another memory clock. The firmware may use the sensor's I2C bus. The
   region has one place here, at the end of the video memory, and whether that is good would only show after it is
@@ -5217,8 +5221,8 @@ Existing entries keep their original numbers.
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.
 - **nvdriver:** without GSP-RM only the runtime engine of GV100 holds the GPU to the limit, and on a Tesla P100 PCIe 16 GB
-  (`10de:15f8`) only the opt-in host power cap (`gp100_plan=1 gp100_pwr_cap=1`) with a fresh board-power reading
-  (SD-262). On Maxwell, Pascal (except that opt-in) and Xavier, and on GV100 while no engine runs
+  (`10de:15f8`) only the opt-in host power cap (`gp100_pwr_cap=1` with the plan on: `gp100_plan=2` auto on `10de:15f8`
+  by default, or `gp100_plan=1` force) with a fresh board-power reading (SD-262). On Maxwell, Pascal (except that opt-in) and Xavier, and on GV100 while no engine runs
   (`runtime_engines=0`), every limit and the reset (`0xffffffff`) get `NOT_SUPPORTED` (0x56), also outside the range. A
   refused request does not change the limit that the queries report.
 - **Why:** an OK told the user of a limit that nothing enforced.
@@ -5228,7 +5232,8 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::has_power_governor`, comment `stock divergence SD-155`),
   `src/nvidia/src/gpu/gp100_plan.rs` (`State::power_governor_ready`).
 - **Status:** open. Add a chip to `has_power_governor` when it gets a governor; the Tesla P100 opt-in host power cap is
-  behind `gp100_plan=1 gp100_pwr_cap=1` and not yet hardware-validated.
+  behind `gp100_pwr_cap=1` with the plan on (`gp100_plan=2` auto on `10de:15f8` by default, or `gp100_plan=1`) and not
+  yet hardware-validated.
 
 ### SD-163: power policy replies of a board without a limit or without a decoded table
 
@@ -5645,20 +5650,22 @@ Existing entries keep their original numbers.
   On Tesla P40/P4 (`VbiosTeslaClocks`) all nine domains are decoded directly from VBIOS Clock Programming Table 1.0
   (`BIT 'C'` v2 `+0x0c`), answering NAFLL 2x grids and discrete table entries while returning `NOT_SUPPORTED` for fixed
   domains (`5`, `6`) and `INVALID_ARGUMENT` for indices `>= 9`; boards without a decoded table keep `NOT_SUPPORTED`.
-  `0x2080e0a6` gives `NOT_SUPPORTED` on GV100 and Tesla P40/P4, and on a Tesla P100 except behind the opt-in
-  `gp100_plan=1` when the plan is ready (SD-262); `0x2080e086` is refused the same way outside that opt-in.
+  `0x2080e0a6` gives `NOT_SUPPORTED` on GV100 and Tesla P40/P4, and on a Tesla P100 except when the plan is on
+  (`gp100_plan=2` auto on `10de:15f8` by default, or `gp100_plan=1` force) and ready (SD-262); `0x2080e086` is refused
+  the same way outside that plan.
 - **Why:** all nine GV100 images that we have (V100, Titan V, Quadro GV100) hold the same four values. `0x20809019`
   gives the clock domains of a V100 on every GV100 board, so position 8 has the V100 answer too. No program was found
   that asks for it. The P100 steps were recorded on two boards, with the same answer; only position 0 was asked for.
-  Without `gp100_plan` nothing in nvdriver applies an application clock, so OK would be false; the P100 opt-in reports OK
+  Without `gp100_plan` nothing in nvdriver applies an application clock, so OK would be false; the P100 plan reports OK
   only while the signed session, VBIOS tables, boot rung and guarded move path hold.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d SUPPORTED_CLOCKS` differs from stock on a GV100 board or a P100 with
-  other clock programs, or `nvidia-smi -ac` or `-rac` says that this is not supported on a V100, or on a P100 without
-  `gp100_plan=1`.
+  other clock programs, or `nvidia-smi -ac` or `-rac` says that this is not supported on a V100, or on a P100 with
+  `gp100_plan=0`.
 - **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`,
   `src/nvidia/src/gpu/gp100_plan.rs`, `src/nvidia/src/gpu/gp100_app_clock.rs`.
-- **Status:** open. The P100 opt-in plan (`gp100_plan=1`) is not yet hardware-validated.
+- **Status:** open. The P100 plan (`gp100_plan=2` auto on `10de:15f8` by default, or `gp100_plan=1` force) is not yet
+  hardware-validated.
 
 ### SD-236: GV100 A8 reports the ROM limit in both programmable clock fields
 

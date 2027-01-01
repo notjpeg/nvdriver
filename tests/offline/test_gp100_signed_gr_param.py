@@ -142,9 +142,9 @@ class Gp100SignedGrParamTests(unittest.TestCase):
         kernel = KERNEL.read_text(encoding="utf-8")
         self.assertIn("pub(super) fn mode() -> Option<nv_rs_core::gpu::gp100_signed_gr::SignedGrMode>", kernel)
         self.assertIn("device == nv_rs_core::gpu::gp100_signed_gr::P100_DEVICE_ID", kernel)
-        # No plan/rails/power defaults touched in this slice.
+        # rails/power cap stay default off (the plan's own default is tri-state).
         owner = OWNER.read_text(encoding="utf-8")
-        self.assertIn("static bool gp100_plan;", owner)
+        self.assertIn("static unsigned int gp100_plan = 2;", owner)
         self.assertIn("static bool gp100_plan_rails;", owner)
         self.assertIn("static bool gp100_pwr_cap;", owner)
 

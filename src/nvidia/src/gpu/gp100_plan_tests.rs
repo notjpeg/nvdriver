@@ -1489,3 +1489,30 @@ fn idle_is_off_by_default_and_the_power_cap_ignores_the_idle_rung() {
     assert!(hold.idle());
     assert_eq!(hold.held(), 0);
 }
+
+#[test]
+fn plan_mode_from_param_is_tri_state_and_fail_closed() {
+    assert_eq!(PlanMode::from_param(0), Some(PlanMode::Off));
+    assert_eq!(PlanMode::from_param(1), Some(PlanMode::Force));
+    assert_eq!(PlanMode::from_param(2), Some(PlanMode::Auto));
+    for value in [3u32, 4, u32::MAX] {
+        assert_eq!(PlanMode::from_param(value), None, "{value:#x}");
+    }
+}
+
+#[test]
+fn plan_mode_admits_only_exact_p100_pcie_16gb() {
+    use crate::gpu::gp100_board_ids::Board;
+
+    assert_eq!(P100_DEVICE_ID, Board::Pcie16Gb.pci_device_id());
+    assert!(!PlanMode::Off.admits(P100_DEVICE_ID));
+    assert!(PlanMode::Force.admits(P100_DEVICE_ID));
+    assert!(PlanMode::Force.admits(0x15f8));
+    assert!(PlanMode::Auto.admits(P100_DEVICE_ID));
+    assert!(PlanMode::Auto.admits(0x15f8));
+    for device in [0x15f7u16, 0x15f9, 0x15f0, 0x1b06, 0] {
+        assert!(!PlanMode::Auto.admits(device), "{device:#x}");
+        assert!(!PlanMode::Force.admits(device), "{device:#x}");
+        assert!(!PlanMode::Off.admits(device), "{device:#x}");
+    }
+}

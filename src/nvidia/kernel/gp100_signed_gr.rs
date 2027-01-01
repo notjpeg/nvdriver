@@ -53,7 +53,6 @@ unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> u32;
     fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_pmu_survey() -> bool;
-    fn nv_rs_gp100_plan() -> bool;
     fn nv_rs_gp100_plan_rails() -> bool;
     fn nv_rs_gp100_pwr_cap() -> bool;
     fn nv_rs_gp100_idle_s() -> u32;
@@ -365,12 +364,18 @@ pub(super) fn pmu_survey_enabled() -> bool {
     unsafe { nv_rs_gp100_pmu_survey() }
 }
 
-/// Whether the module parameter `gp100_plan` is on. Only a running signed GP100 session with
-/// the retained write session, parsed VBIOS tables and guarded move path holds a plan; without
-/// them the option changes nothing and the controls stay `NOT_SUPPORTED`.
+/// Whether the module parameter `gp100_plan` is on (`1` force or `2` auto; `0` off and any
+/// out-of-range value fail closed). Only a running signed GP100 session whose board the mode
+/// admits, with the retained write session, parsed VBIOS tables and guarded move path, holds a
+/// plan; without them the option changes nothing and the controls stay `NOT_SUPPORTED`.
 pub(super) fn plan_enabled() -> bool {
-    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
-    unsafe { nv_rs_gp100_plan() }
+    matches!(
+        crate::gp100_plan::mode(),
+        Some(
+            nv_rs_core::gpu::gp100_plan::PlanMode::Force
+                | nv_rs_core::gpu::gp100_plan::PlanMode::Auto
+        )
+    )
 }
 
 /// Whether the module parameter `gp100_pwr_cap` is on. Only a ready plan with a fresh board
@@ -718,7 +723,7 @@ struct PmuSession {
     power: BoardPower,
     /// The bounded VBIOS PROM copy for `gp100_plan` (`None` when the plan is off or not ready).
     plan_rom: Option<HeapBuf>,
-    /// The opt-in P100 clock plan and host power cap hold state.
+    /// The default-auto P100 clock plan and opt-in host power cap hold state.
     plan: Option<Heap<crate::gp100_plan::Plan>>,
 }
 
@@ -860,7 +865,7 @@ impl SignedGr {
         gp100_pmu_survey::survey_post_start(&mut post, host)
     }
 
-    /// Enables the opt-in P100 clock plan over the running signed session: parses the card's
+    /// Enables the P100 clock plan over the running signed session: parses the card's
     /// own VBIOS tables from `rom`, checks the guarded move readiness (`TableSetup::None`), reads
     /// the boot point through the read-only post-start handle and validates it against the
     /// card's voltage/VFE tables at `temperature`. Sends no write. On refusal nothing is kept and
@@ -1505,7 +1510,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, mut gr: SignedGr) -> Result
         mut pmu,
         ..
     } = gr;
-    // The opt-in plan restores its boot point through the guarded write session before the
+    // The default-auto plan restores its boot point through the guarded write session before the
     // retained transport is shut down and the start is stopped. While a restore failed or was
     // not verified and the PMU still runs, the PMU is not stopped and the card is refused.
     let plan = pmu.get().plan.take();
