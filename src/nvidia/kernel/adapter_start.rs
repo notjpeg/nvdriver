@@ -3709,14 +3709,15 @@ fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter)
 
 /// One poll of the board power by the runtime worker, published as live telemetry: through the LS
 /// PMU when its `session` is up, else by the CPU's own I2C. A GM107 without a sensor has the GPU's
-/// own `counter` for it. `first` is the poll at startup. With `signed_gr` the CPU leaves its I2C
-/// port alone (see [`poll_cpu_board_power`]).
+/// own `counter` for it. `FIRST` selects the poll at startup; it is a const parameter so its
+/// value takes no stack slot at the call site in the start function. With `signed_gr` the CPU
+/// leaves its I2C port alone (see [`poll_cpu_board_power`]).
 ///
 /// Returns the published power in mW. `None`: nothing was published, because the RM API lock was
 /// busy. The reading stays in this frame, so the caller's frame does not hold it.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn poll_and_publish_board_power(
+fn poll_and_publish_board_power<const FIRST: bool>(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
@@ -3724,11 +3725,10 @@ fn poll_and_publish_board_power(
     sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     counter: Option<&mut nv_rs_core::gpu::ba_power::Meter>,
-    first: bool,
 ) -> Option<Option<u32>> {
     let pci = lease.pci_token();
     let power = match (*sensor, session) {
-        (None, _) if first => {
+        (None, _) if FIRST => {
             // SAFETY: the lease keeps its PCI token live for the call.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000) };
             // The counter has its first value at the next poll.
@@ -3737,7 +3737,7 @@ fn poll_and_publish_board_power(
         (None, _) => counter
             .and_then(|meter| poll_ba_power(lease, meter))
             .map(Into::into),
-        (Some(cfg), Some(session)) if first => {
+        (Some(cfg), Some(session)) if FIRST => {
             let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
             let power = session
                 .poll_ina3221(lease, cfg)
@@ -3757,10 +3757,10 @@ fn poll_and_publish_board_power(
             || session.poll_ina3221(lease, cfg),
         )?
         .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
-        (Some(_), None) => poll_cpu_board_power(lease, chip, signed_gr, sensor, topology, first),
+        (Some(_), None) => poll_cpu_board_power(lease, chip, signed_gr, sensor, topology, FIRST),
     };
     // SAFETY: the lease keeps its PCI handle live for the call.
-    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, first) };
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, FIRST) };
     Some(power.map(|p| p.mw))
 }
 
@@ -3992,6 +3992,18 @@ where
             Err(errno)
         }
     }
+}
+
+/// Invalidates live telemetry in its own frame so the call's stack arguments stay out of
+/// [`boot_maxwell_pascal_pre_gsp_inner`].
+///
+/// # Safety
+/// `pci` is a live PCI handle and the caller does not hold the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn invalidate_live_telemetry(pci: *mut core::ffi::c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true) };
 }
 
 #[inline(never)]
@@ -4684,7 +4696,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 } else {
                     None
                 };
-                let init_power_mw = poll_and_publish_board_power(
+                let init_power_mw = poll_and_publish_board_power::<true>(
                     lease,
                     profile.id,
                     signed.as_ref().and_then(|slot| slot.as_ref().running()),
@@ -4692,7 +4704,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     &mut legacy_ina3221,
                     power_topology.as_ref(),
                     ba_power.as_mut().map(BaPowerMeter::get_mut),
-                    true,
                 )
                 .flatten();
                 #[cfg(not(nv_rs_edu_guest))]
@@ -4806,7 +4817,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
-                                if let Some(_power_mw) = poll_and_publish_board_power(
+                                if let Some(_power_mw) = poll_and_publish_board_power::<false>(
                                     lease,
                                     profile.id,
                                     signed.as_ref().and_then(|slot| slot.as_ref().running()),
@@ -4814,7 +4825,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     &mut legacy_ina3221,
                                     power_topology.as_ref(),
                                     ba_power.as_mut().map(BaPowerMeter::get_mut),
-                                    false,
                                 ) {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
@@ -4857,7 +4867,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(start) = gp104_mclk_start.as_ref() {
-                    gp104_mclk_check_end(pci, lease, start);
+                    gp104_mclk_check_end(pci, lease, start.as_ref());
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
@@ -4902,7 +4912,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            invalidate_live_telemetry(pci);
             #[cfg(not(nv_rs_edu_guest))]
             crate::rmapi_node::reset_live_energy_mj(nv_rs_pci_gpu_id(pci));
             if pascal_ecc_mask != 0 {
@@ -6449,12 +6459,13 @@ fn gm107_gddr5_has_pending_candidate(
 /// parses the VBIOS Memory Clock Table and notes the P0-switch verdict
 /// (`gp104_mclk_check::preflight`). Writes no register. Returns the snapshot for the
 /// teardown comparison, or `None` when the check is off or could not read the card.
+/// The snapshot lives on the heap, so the start function's stack frame keeps its size.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gp104_mclk_check_start(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-) -> Option<nv_rs_core::gpu::gp104_mclk_check::Snapshot> {
+) -> Option<crate::ga10x_gsp::Heap<nv_rs_core::gpu::gp104_mclk_check::Snapshot>> {
     use nv_rs_core::gpu::gp104_mclk_check::{self as check, Mode};
     // SAFETY: reads a module parameter; no preconditions.
     match Mode::from_param(unsafe { nv_rs_gp104_mclk_p0() }) {
@@ -6517,7 +6528,13 @@ fn gp104_mclk_check_start(
         nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RANGE, range);
         nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, verdict);
     }
-    Some(snap)
+    // SAFETY: `Snapshot` is a plain group of integers and integer arrays, so all-zero bytes are
+    // a valid value; the read snapshot overwrites it right away.
+    let mut slot = unsafe {
+        crate::ga10x_gsp::Heap::<nv_rs_core::gpu::gp104_mclk_check::Snapshot>::zeroed()
+    }?;
+    *slot.get() = snap;
+    Some(slot)
 }
 
 /// Parses the PROM VBIOS Memory Clock Table and runs the preflight. Kept out of line so
