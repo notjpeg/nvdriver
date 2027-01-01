@@ -202,16 +202,21 @@ const EXT_DEV_VERSION: u8 = 0x40;
 const EXT_DEV_MIN_HEADER_BYTES: usize = 4;
 const EXT_DEV_ENTRY_BYTES: usize = 4;
 
-/// GP100 fuse id -> (bitfield word = width << 8 | shift, register). [O] only
-/// the ids the reference VBIOS uses; an unknown id refuses the group.
+/// GP100 fuse id -> (bitfield word = width << 8 | shift, register). [A]
+/// The five ids used by the reference P100 VBIOS 86.00.41.00.06
+/// (0x07..0x0b) match its VFIELD 1.0 descriptors with an inclusive bit
+/// range (`stop - start + 1`), the same width stock `_nv000354rm` extracts.
+/// 0x0e/0x0f are carried from the GV100 map for other fuse-variable tables;
+/// when a ROM names them, `vfe()` still requires its VFIELD descriptor to
+/// agree. An unknown id refuses the group.
 const FUSE: [(u8, u32, u32); 7] = [
-    (0x07, 0x0b00, 0x214a8),
-    (0x08, 0x0200, 0x214a0),
-    (0x09, 0x0b00, 0x212d4),
-    (0x0a, 0x0200, 0x214a4),
+    (0x07, 0x0c00, 0x214a8),
+    (0x08, 0x0300, 0x214a0),
+    (0x09, 0x0c00, 0x212d4),
+    (0x0a, 0x0300, 0x214a4),
     (0x0e, 0x0300, 0x216ec),
     (0x0f, 0x0504, 0x216ec),
-    (0x0b, 0x1f00, 0x212ac),
+    (0x0b, 0x2000, 0x212ac),
 ];
 
 fn fuse(id: u8) -> Option<(u32, u32)> {

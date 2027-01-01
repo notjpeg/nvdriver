@@ -317,7 +317,7 @@ impl Image {
         self.put(VFIELD_FIELDS, &[0x10, 3, FUSE.len() as u8]);
         self.put(VFIELD_REGS, &[0x10, 13, FUSE.len() as u8]);
         for (i, &(id, word, register)) in FUSE.iter().enumerate() {
-            let width = (word >> 8) & 0x1f;
+            let width = (word >> 8) & 0xff;
             let start = word & 0x1f;
             let stop = start + width - 1;
             let desc = ((i as u16) << 10) | ((stop as u16) << 5) | start as u16;
@@ -748,11 +748,11 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
     assert_eq!((buf[e2 + 0x15c], buf[e2 + 0x15d]), (0x07, 0x08));
     assert_eq!(u32_at(&buf, e2 + 0x160), 1);
     assert_eq!(u32_at(&buf, e2 + 0x164), 1);
-    assert_eq!(u32_at(&buf, e2 + 0x168), 0x0b00);
+    assert_eq!(u32_at(&buf, e2 + 0x168), 0x0c00);
     assert_eq!(u32_at(&buf, e2 + 0x16c), 0x214a8);
     assert_eq!(u32_at(&buf, e2 + 0x1a0), 1);
     assert_eq!(u32_at(&buf, e2 + 0x1a4), 1);
-    assert_eq!(u32_at(&buf, e2 + 0x1a8), 0x0200);
+    assert_eq!(u32_at(&buf, e2 + 0x1a8), 0x0300);
     assert_eq!(u32_at(&buf, e2 + 0x1ac), 0x214a0);
     // Dependencies past 64 bits: eq0, 3, 4, 67..70 set; 67..70 are in the high word.
     assert_eq!(u16_at(&buf, e2 + 0x0c), 0xC4);
@@ -762,9 +762,9 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
     // Variable 3 has no default-use flag; its fuse ids are 0x09/0x0a.
     let e3 = 0x30 + 3 * 0x1e0;
     assert_eq!((buf[e3 + 0x144], buf[e3 + 0x14c]), (0, 0));
-    assert_eq!(u32_at(&buf, e3 + 0x168), 0x0b00);
+    assert_eq!(u32_at(&buf, e3 + 0x168), 0x0c00);
     assert_eq!(u32_at(&buf, e3 + 0x16c), 0x212d4);
-    assert_eq!(u32_at(&buf, e3 + 0x1a8), 0x0200);
+    assert_eq!(u32_at(&buf, e3 + 0x1a8), 0x0300);
     assert_eq!(u32_at(&buf, e3 + 0x1ac), 0x214a4);
 
     // Variable 4 exercises the shared register 0x216ec with its width/shift words.
@@ -776,7 +776,7 @@ fn vfe_var_group_encodes_types_dependencies_and_fuses() {
 
     // Variable 5 uses fuse id 0x0b.
     let e5 = 0x30 + 5 * 0x1e0;
-    assert_eq!(u32_at(&buf, e5 + 0x168), 0x1f00);
+    assert_eq!(u32_at(&buf, e5 + 0x168), 0x2000);
     assert_eq!(u32_at(&buf, e5 + 0x16c), 0x212ac);
 
     // Variables 6 and 7 are products: no dependency/equation masks are written.
@@ -1544,7 +1544,7 @@ fn vfe_refuses_rom_vfield_descriptor_mismatches() {
     let mut bad = base.rom.clone();
     let field = VFIELD_FIELDS + 3;
     assert_eq!(bad[field], 0x07);
-    w16(&mut bad, field + 1, 9 << 5); // bit range stop 10 -> 9
+    w16(&mut bad, field + 1, 9 << 5); // bit range stop 11 -> 9
     let vb = Vbios::new(&bad, BIT as u32, bad.len() as u32, 0).unwrap();
     assert!(emit(&vb, 2, &mut |_, _| {}).is_none());
     assert!(emit(&vb, 3, &mut |_, _| {}).is_none());
@@ -1975,20 +1975,43 @@ fn real_rom_fixture_lookup_returns_none_without_home() {
     assert!(read_real_rom_in(None, "0a").is_none());
 }
 
+/// Groups that emit from the reference P100 VBIOS 86.00.41.00.06.
+/// The remaining three PERF/PMGR groups use P100 VBIOS entry types these
+/// encoders do not establish yet and must refuse (fail closed):
+/// class 0x26 power equations (entry type 3), class 0x27 power sensors
+/// (internal sensor type 2), class 0x29 power policies (entry types
+/// 0x01/0x10/0x15/0x2a). Extending them needs a recorded PMU super-surface
+/// or stock serializer evidence for each entry type.
+const REAL_ROM_EMITS: [u8; 6] = [0x1c, 0x1b, 0x19, 0x1a, 0x2a, 0x28];
+const REAL_ROM_REFUSES: [u8; 3] = [0x26, 0x27, 0x29];
+
 fn check_real_rom(card: &str, rom: &[u8]) {
     let bit = super::super::rom_bit::locate_validated(rom).expect("validated BIT header") as u32;
     let vb = Vbios::new(rom, bit, 0, 0).unwrap_or_else(|| panic!("{card}: no P v2 token"));
-    for (index, group) in GROUPS.iter().enumerate() {
+    for &class in &REAL_ROM_EMITS {
+        let index = GROUPS
+            .iter()
+            .position(|group| group.class == class)
+            .unwrap_or_else(|| panic!("{card}: class {class:02x} not in GROUPS"));
+        let group = GROUPS[index];
         let mut buf = vec![0u8; group.region as usize];
         assert!(
             emit(&vb, index, &mut |at, byte| buf[at as usize] = byte).is_some(),
-            "{card}: class {:02x} refused",
-            group.class
+            "{card}: class {class:02x} refused"
         );
         assert!(
             buf.iter().any(|&byte| byte != 0),
-            "{card}: class {:02x} empty",
-            group.class
+            "{card}: class {class:02x} empty"
+        );
+    }
+    for &class in &REAL_ROM_REFUSES {
+        let index = GROUPS
+            .iter()
+            .position(|group| group.class == class)
+            .unwrap_or_else(|| panic!("{card}: class {class:02x} not in GROUPS"));
+        assert!(
+            emit(&vb, index, &mut |_, _| {}).is_none(),
+            "{card}: class {class:02x} must stay refused until its P100 entry types are proven"
         );
     }
     assert!(pwr_device_status_shape(&vb).is_some(), "{card}");
@@ -2014,8 +2037,14 @@ fn check_real_rom(card: &str, rom: &[u8]) {
         );
         checked += 1;
     }
-    assert!(checked >= 6, "{card}: only {checked} fuse fields matched");
-    println!("{card}: nine GP100 PMU groups emit from the real VBIOS");
+    // The reference P100 VBIOS exposes five of the seven mapped ids; 0x0e/0x0f
+    // belong to other fuse-variable tables.
+    assert!(checked >= 5, "{card}: only {checked} fuse fields matched");
+    println!(
+        "{card}: {} GP100 PMU groups emit, {} stay refused, fuse descriptors match the real VBIOS",
+        REAL_ROM_EMITS.len(),
+        REAL_ROM_REFUSES.len()
+    );
 }
 
 #[test]
