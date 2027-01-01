@@ -32,12 +32,12 @@ where
     let mut image = Image::new();
     install(&mut image, 0x10);
 
-    // Rebuild all seven proven descriptors from the shared map.
+    // Rebuild all seven descriptors from the shared GP100 fuse map.
     let fields: Vec<[u8; 3]> = super::super::gp100_pmu_tables::FUSE
         .iter()
         .enumerate()
         .map(|(index, &(id, word, _))| {
-            let width = (word >> 8) & 0x1f;
+            let width = (word >> 8) & 0xff;
             let lo = (word & 0x1f) as u16;
             let hi = lo + width as u16 - 1;
             let desc = vfield_desc(index as u16, lo, hi);
@@ -149,10 +149,10 @@ fn gp100_vfe_fuses_decodes_reads_and_caches_registers() {
         let decoded = decode_fuses(vfe).unwrap();
         assert_eq!(decoded.count(), 3);
         let v1 = decoded.variable(1).unwrap();
-        assert_eq!(v1.value, FuseField::checked(0x07, 0x0b00, 0x214a8).unwrap());
+        assert_eq!(v1.value, FuseField::checked(0x07, 0x0c00, 0x214a8).unwrap());
         assert_eq!(
             v1.version,
-            FuseField::checked(0x08, 0x0200, 0x214a0).unwrap()
+            FuseField::checked(0x08, 0x0300, 0x214a0).unwrap()
         );
         assert!(!v1.signed);
         let v2 = decoded.variable(2).unwrap();
@@ -165,8 +165,8 @@ fn gp100_vfe_fuses_decodes_reads_and_caches_registers() {
         let policy = read_live_fuses(vfe, |register| {
             reads.push(register);
             Ok(match register {
-                0x214a8 => 3,                 // 0x07 width 11 -> 3
-                0x212ac => 5,                 // 0x0b width 31 -> 5
+                0x214a8 => 3,                 // 0x07 width 12 -> 3
+                0x212ac => 5,                 // 0x0b width 32 -> 5
                 0x216ec => 0b1110 | (5 << 4), // 0x0f bits 7:4 -> 5
                 other => panic!("unexpected register {other:#x}"),
             })
@@ -294,8 +294,8 @@ fn gp100_vfe_fuses_refuses_reserved_flags_and_extracts_use_default() {
 
 #[test]
 fn gp100_vfe_fuses_refuses_vfield_mismatch() {
-    // Narrow the ROM descriptor for field 0x07 from width 11 to width 10:
-    // start 0, stop 10 -> 9. vfe_offset not needed: patch by scanning is
+    // Narrow the ROM descriptor for field 0x07 from width 12 to width 10:
+    // start 0, stop 11 -> 9. vfe_offset not needed: patch by scanning is
     // brittle, so patch through the returned VFE offset instead.
     let rom = make_image(vec![fuse_variable(0x07, 0x08, 0)], |rom, vfe_at| {
         let _ = vfe_at;
@@ -527,4 +527,54 @@ fn gp100_vfe_fuses_variable_offset_helper_is_consistent() {
     let at = variable_offset(0x1000, 1);
     assert_eq!(at, 0x1000 + 7 + VARIABLE_BYTES);
     assert!(!rom.is_empty());
+}
+
+#[test]
+fn gp100_vfe_fuses_real_rom_vfield_descriptors_match_the_map_when_fixture_present() {
+    use super::super::gp100_perf_tables::Thermal;
+    use super::super::gp100_vbios_tables::Gp100Rom;
+
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(home).join("nvdriver-test/vbios/gp100-0a.rom");
+    let rom = match std::fs::read(&path) {
+        Ok(rom) => rom,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::println!("skipped: gp100_vfe_fuses_real_rom: gp100-0a.rom not found");
+            return;
+        }
+        Err(err) => panic!("read {}: {err}", path.display()),
+    };
+    let image = Gp100Rom::new(&rom).unwrap();
+    let thermal = Thermal::from_rom(&image).unwrap();
+    let vfe = Vfe::from_rom(&image, &thermal).unwrap();
+    let decoded = decode_fuses(&vfe).unwrap();
+    assert_eq!(decoded.count(), 3);
+    let expect = |index: u8, value: (u8, u32, u32), version: (u8, u32, u32)| {
+        let variable = decoded.variable(index).unwrap();
+        assert_eq!(variable.index, index);
+        assert_eq!(
+            (
+                variable.value.id,
+                variable.value.word,
+                variable.value.register
+            ),
+            value,
+            "variable {index} value field"
+        );
+        assert_eq!(
+            (
+                variable.version.id,
+                variable.version.word,
+                variable.version.register
+            ),
+            version,
+            "variable {index} version field"
+        );
+        assert!(!variable.signed, "variable {index} signed flag");
+    };
+    expect(0, (0x07, 0x0c00, 0x214a8), (0x08, 0x0300, 0x214a0));
+    expect(6, (0x09, 0x0c00, 0x212d4), (0x0a, 0x0300, 0x214a4));
+    expect(7, (0x0b, 0x2000, 0x212ac), (0x0a, 0x0300, 0x214a4));
 }

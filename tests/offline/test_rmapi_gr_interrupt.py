@@ -88,6 +88,7 @@ struct LiveEngine {
     runtime_gen: u64,
     arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
+    cilp_fecs_intr1: u32,
 }
 
 #[derive(Default)]
@@ -103,12 +104,45 @@ impl PgraphExceptionSummary {
 }
 
 mod nv_rs_core {
+    pub mod gpu {
+        pub mod pascal_cilp {
+            pub const PGRAPH_INTR_FECS_ERROR: u32 = 1 << 19;
+            pub const FECS_HOST_INT_STATUS: u32 = 0x40_9c18;
+            pub const FECS_HOST_INT_CLEAR: u32 = 0x40_9c20;
+            pub const NOTE_CILP_FECS_INTR1: u32 = 0x4349_0014;
+
+            pub fn fecs_intr1_clear(gr_intr: u32, host_status: u32) -> Option<u32> {
+                if super::super::super::is_pri_fault_word(gr_intr)
+                    || super::super::super::is_pri_fault_word(host_status)
+                    || gr_intr & PGRAPH_INTR_FECS_ERROR == 0
+                    || host_status & 0x2 == 0
+                {
+                    None
+                } else {
+                    Some(0x2)
+                }
+            }
+
+            pub fn gr_bits_after_intr1(gr_intr: u32, host_status: u32) -> u32 {
+                if !super::super::super::is_pri_fault_word(gr_intr)
+                    && !super::super::super::is_pri_fault_word(host_status)
+                    && host_status == 0x2
+                {
+                    gr_intr & !PGRAPH_INTR_FECS_ERROR
+                } else {
+                    gr_intr
+                }
+            }
+        }
+    }
     pub mod rmapi {
         pub mod channel {
             pub fn restarts() -> u64 { 0 }
         }
     }
 }
+
+unsafe fn nv_rs_bringup_note(_: *mut Pci, _: u32, _: u32) {}
 
 unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
 unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
@@ -145,6 +179,12 @@ impl LiveEngine {
 
     fn queue_gv100_non_replayable_mmu_fault(&self) {}
 
+    // CILP stays off here (it needs the signed-GR state); the FECS clear hook is
+    // extracted so the service path compiles and keeps its MMIO accesses unchanged.
+    fn gp100_cilp_on(&self) -> bool {
+        false
+    }
+
     /* ENGINE_METHODS */
 }
 
@@ -157,6 +197,7 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        cilp_fecs_intr1: 0,
     }
     .service_interrupts();
     pci.accesses
@@ -202,6 +243,7 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        cilp_fecs_intr1: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::RetryableIoError);
     let writes: Vec<_> = pci.accesses.iter().copied().filter(|&(op, _, _)| op == 'w').collect();
@@ -218,6 +260,7 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
+        cilp_fecs_intr1: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::Complete);
     assert!(!eng.pgraph_fifo_restore_pending);
@@ -238,6 +281,7 @@ fn budget_exhaustion_returns_budget_exhausted() {
         runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
+        cilp_fecs_intr1: 0,
     };
     assert_eq!(eng.service_interrupts_outcome(None), PfifoPollOutcome::BudgetExhausted);
 }
@@ -251,7 +295,7 @@ class GrInterruptServiceTests(unittest.TestCase):
         methods = re.findall(
             r"^    (?:pub(?:\(crate\))? )?fn (?:pci_read32_checked|pci_write32_checked|"
             r"read_pci_checked|read_pri_register|restore_pgraph_fifo_access|"
-            r"service_interrupts_outcome|service_interrupts)\(.*?^    \}",
+            r"clear_gp100_cilp_intr1|service_interrupts_outcome|service_interrupts)\(.*?^    \}",
             live, re.MULTILINE | re.DOTALL,
         )
         reader = re.search(

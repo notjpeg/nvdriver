@@ -58,13 +58,13 @@
 //! Missing evidence that would lift the `[U]` refusals: one stock
 //! VOLT_DEVICE SET window (0x810), one VOLT_RAIL SET window (0xa20) and one
 //! VOLT_POLICY SET window (0x410) per P100 image, plus PMU-side type
-//! acceptance evidence. The env-gated oracle test (`P100_PM_CAPTURE_DIR`)
-//! loads those windows, asserts the exact lengths 0x810/0xa20/0x410 and
-//! diffs the device header, the proven rail header, the PSV device entry
-//! and the LOGIC rail entry on both controller strides (34 and 42); it
-//! fails closed (skips cleanly) when the directory is absent. A byte-exact
-//! capture is still required before any `[U]` word becomes `TEMPLATE`
-//! output.
+//! acceptance evidence. The env-gated oracle test (`NV_RS_P100_PM_CAPTURE_DIR`,
+//! legacy `P100_PM_CAPTURE_DIR`) loads those windows, asserts the exact
+//! lengths 0x810/0xa20/0x410 and diffs the device header, the proven rail
+//! header, the PSV device entry and the LOGIC rail entry on both controller
+//! strides (34 and 42); it fails closed (skips cleanly) when the directory is
+//! absent. A byte-exact capture is still required before any `[U]` word
+//! becomes `TEMPLATE` output.
 
 use super::gp100_pmu_volt_therm_clk::{
     group, validate_p100_pmu_clock_tables, Refusal, ValidatedP100, UNIT_CLK, UNIT_VOLT,
@@ -426,7 +426,10 @@ pub fn emit_volt_rail_entry(
     provenance: LayoutProvenance,
     out: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
 ) -> Result<(), Refusal> {
-    let _validated = validate(tables)?;
+    let validated = validate(tables)?;
+    if dev_mask == 0 || dev_mask & !validated.volt.device_mask != 0 {
+        return Err(Refusal::VoltRailDevMask(dev_mask));
+    }
     let domain = rail_domain_of(tables, rail)?;
     if domain == VoltDomain::Sram && !provenance.is_proven() {
         return Err(Refusal::UnprovenEncoder {

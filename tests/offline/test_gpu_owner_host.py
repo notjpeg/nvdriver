@@ -409,9 +409,36 @@ MOCK_MODULEPARAM_H = """\
 
 struct kernel_param;
 struct kernel_param_ops {
+    unsigned int flags;
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
 };
+#define KERNEL_PARAM_OPS_FL_NOARG 1u
+static inline int kstrtobool(const char *s, bool *res)
+{
+    if (!s)
+        return -EINVAL;
+    switch (s[0]) {
+    case 'y': case 'Y': case 't': case 'T': case '1':
+        *res = true;
+        return 0;
+    case 'n': case 'N': case 'f': case 'F': case '0':
+        *res = false;
+        return 0;
+    case 'o': case 'O':
+        if (s[1] == 'n' || s[1] == 'N') {
+            *res = true;
+            return 0;
+        }
+        if (s[1] == 'f' || s[1] == 'F') {
+            *res = false;
+            return 0;
+        }
+        return -EINVAL;
+    default:
+        return -EINVAL;
+    }
+}
 struct kparam_string {
     unsigned int maxlen;
     char *string;
@@ -588,6 +615,13 @@ bool mock_in_atomic(void);
 MOCK_EMPTY_H = """\
 #ifndef _MOCK_EMPTY_H
 #define _MOCK_EMPTY_H
+#endif
+"""
+
+MOCK_CTYPE_H = """\
+#ifndef _MOCK_LINUX_CTYPE_H
+#define _MOCK_LINUX_CTYPE_H
+#define isdigit(c) ((unsigned int)((c) - '0') < 10u)
 #endif
 """
 
@@ -2064,6 +2098,7 @@ class GpuOwnerHostTests(unittest.TestCase):
                 "interrupt.h": MOCK_INTERRUPT_H,
                 "preempt.h": MOCK_EMPTY_H,
                 "version.h": MOCK_EMPTY_H,
+                "ctype.h": MOCK_CTYPE_H,
             }
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
