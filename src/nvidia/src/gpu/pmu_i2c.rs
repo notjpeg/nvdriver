@@ -1,8 +1,8 @@
 //! PMU `RM_PMU_UNIT_I2C` (`0x01`) FBQ RPC encoding matching 580.178.04 `_nv013725rm` (`0x9b04f0`)
 //! and `_nv013723rm` (`0x9afd20`).
 use super::gp100_power_sensor::{
-    allowed_pointer, board_mw, bus_reg, shunt_reg, Layout, Reading, DIE_ID_INA3221, MFG_ID_TI,
-    REG_DIE_ID, REG_MFG_ID,
+    allowed_pointer, board_mw, bus_reg, config_converts, shunt_reg, Layout, Reading,
+    DIE_ID_INA3221, MFG_ID_TI, REG_CONFIG, REG_DIE_ID, REG_MFG_ID,
 };
 use super::pmgr_i2c::{ina3221_read_board_power_with, I2cError, Ina3221Reading};
 use super::pmu_fbq::{self, Queue, Transport};
@@ -126,13 +126,14 @@ pub struct P100BoardPower {
 /// (`gp100_power_sensor::parse_layout`). Both board inputs must name the same sensor; a
 /// split-sensor layout is refused with [`I2cError::InvalidSample`] before any RPC so every sensor
 /// whose voltage registers are read has its identity checked. Only the INA3221 registers of the
-/// two board inputs are read; unlike the 3-channel sum of [`ina3221_read_board_power_fxp8_8`]
-/// this does not include the unused third input of the sensor, and it adds the topology's 400 mA
-/// offset.
+/// two board inputs are read, after the configuration register shows both inputs converting
+/// (`config_converts`); unlike the 3-channel sum of [`ina3221_read_board_power_fxp8_8`] this does
+/// not include the unused third input of the sensor, and it adds the topology's 400 mA offset.
 ///
 /// Read-only: every register pointer is in [`allowed_pointer`] (the board-input registers are
-/// checked before each read; the two ID registers are constants), and a register reading back
-/// as `0xffff` (the INA3221 voltage words always have three low zero bits) is rejected as
+/// checked before each read; the two ID registers and the configuration register are constants),
+/// and nothing is written. A register reading back as `0xffff` (the INA3221 voltage words always
+/// have three low zero bits) or a configuration that does not convert both inputs is rejected as
 /// [`I2cError::InvalidSample`].
 pub fn p100_read_board_power<S: pmu_fbq::Io>(
     io: &mut S,
@@ -150,7 +151,8 @@ pub fn p100_read_board_power<S: pmu_fbq::Io>(
 }
 
 /// [`p100_read_board_power`] over a caller-supplied register reader: `read` is called for each
-/// of the six read-only registers, in the same order.
+/// of the seven read-only registers (the two IDs, the configuration preflight, then the four
+/// board-input registers), in the same order.
 pub fn p100_read_board_power_with<R>(
     read: &mut R,
     layout: &Layout,
@@ -171,9 +173,12 @@ where
     }
     let mfg_id = read(port, primary, REG_MFG_ID, speed_khz)?;
     let die_id = read(port, primary, REG_DIE_ID, speed_khz)?;
+    // Configuration preflight (read only): a sensor left in power-down mode keeps its last
+    // conversion values, so the board inputs are read only when both are converting.
+    let config = read(port, primary, REG_CONFIG, speed_khz)?;
     let mut inputs = [Reading::default(); 2];
     for (k, input) in layout.board.iter().enumerate() {
-        if input.input > 2 {
+        if input.input > 2 || !config_converts(config, input.input) {
             return Err(I2cError::InvalidSample);
         }
         let sensor = layout
@@ -244,7 +249,8 @@ pub const fn i2c_error_code(error: I2cError) -> u32 {
 
 /// Stateful P100 board power reader over an active LS PMU `RM_PMU_UNIT_I2C` session.
 ///
-/// One call reads the primary sensor's two IDs and the four board-input registers (six RPCs). A
+/// One call reads the primary sensor's two IDs, its configuration and the four board-input
+/// registers (seven RPCs). A
 /// NACK, a wrong identity or an implausible reading is retried up to [`P100_MAX_SENSOR_FAILURES`]
 /// times in a row; a timeout, a firmware bus error or a failed transport stops polling at once, so
 /// an unsupported I2C unit or a wedged PMU never keeps a slow request in the once-a-second wake.
@@ -950,6 +956,9 @@ mod tests {
             .is_none());
     }
 
+    /// Continuous shunt and bus conversion (mode 7) with inputs 0 to 2 enabled.
+    const P100_CONVERTING_CONFIG: u16 = 0x7127;
+
     fn p100_layout() -> Layout {
         use super::super::gp100_power_sensor::{Input, Sensor};
         Layout {
@@ -982,6 +991,8 @@ mod tests {
         match reg {
             REG_MFG_ID => MFG_ID_TI,
             REG_DIE_ID => DIE_ID_INA3221,
+            // Configuration: continuous shunt and bus conversion, inputs 0 to 2 enabled.
+            REG_CONFIG => P100_CONVERTING_CONFIG,
             // Input 0: 10 shunt steps (80 raw), 1542 bus steps (12.336 V).
             0x01 => 10 << 3,
             0x02 => 1542 << 3,
@@ -996,6 +1007,7 @@ mod tests {
         match reg {
             REG_MFG_ID => MFG_ID_TI,
             REG_DIE_ID => DIE_ID_INA3221,
+            REG_CONFIG => P100_CONVERTING_CONFIG,
             0x01 | 0x05 => 10 << 3,
             0x02 => (3300 / 8) << 3,
             0x06 => 1541 << 3,
@@ -1014,6 +1026,7 @@ mod tests {
         match reg {
             REG_MFG_ID => MFG_ID_TI,
             REG_DIE_ID => DIE_ID_INA3221,
+            REG_CONFIG => P100_CONVERTING_CONFIG,
             // 0xffff has the three low INA3221 voltage zero bits set: never a conversion.
             0x01 | 0x02 | 0x05 | 0x06 => 0xffff,
             _ => 0,
@@ -1028,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn p100_board_power_reads_six_registers_with_the_580_rx_queue_framing() {
+    fn p100_board_power_reads_seven_registers_with_the_580_rx_queue_framing() {
         let layout = p100_layout();
         let (mut io, mut transport) = ready_p100_mock();
         assert_eq!(P100_I2C_SPEED_KHZ, 100);
@@ -1052,8 +1065,8 @@ mod tests {
         );
         let total = reading.total_mw.unwrap();
         assert!(total.abs_diff(34_025) <= 2, "{total}");
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x01, 0x02, 0x05, 0x06]);
-        assert_eq!(io.requests.len(), 6);
+        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(io.requests.len(), 7);
         // flags = 0x0f | (1 << 5) | 0x100 | 0x600 (100 kHz) | (2 << 12) = 0x272f
         for (&reg, request) in io.seen_regs.iter().zip(io.requests.iter()) {
             let mut expected = encode_rx_reg16(2, 0x40, reg, 100);
@@ -1082,13 +1095,13 @@ mod tests {
         io.custom_reply = Some(p100_bad_bus_reply);
         let reading = p100_read_board_power(&mut io, &mut transport, &layout, 100).unwrap();
         assert_eq!(reading.total_mw, None);
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
     }
 
     #[test]
     fn p100_board_power_follows_the_layout_sensor_address() {
-        // Both inputs on the second sensor: IDs and voltage registers all come from 0x82, still
-        // in the six-RPC path.
+        // Both inputs on the second sensor: IDs, configuration and voltage registers all come
+        // from 0x82, still in the seven-RPC path.
         let mut layout = p100_layout();
         layout.board[0].sensor = 1;
         layout.board[1].sensor = 1;
@@ -1098,8 +1111,8 @@ mod tests {
         let reading = p100_read_board_power(&mut io, &mut transport, &layout, 100).unwrap();
         let total = reading.total_mw.unwrap();
         assert!(total.abs_diff(60_654) <= 2, "{total}");
-        assert_eq!(io.requests.len(), 6);
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(io.requests.len(), 7);
+        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
         for request in &io.requests {
             assert_eq!(u16::from_le_bytes([request[0x10], request[0x11]]), 0x82);
         }
@@ -1128,7 +1141,7 @@ mod tests {
             Err(I2cError::InvalidSample)
         );
         // The failed input stops the sample after its first bad register.
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x01]);
+        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01]);
 
         // A board input naming sensor 2 is refused before any RPC.
         let (mut io, mut transport) = ready_p100_mock();
@@ -1149,12 +1162,28 @@ mod tests {
                 Err(I2cError::InvalidSample),
                 "input={input}"
             );
-            assert_eq!(io.seen_regs, std::vec![0xfe, 0xff]);
+            assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00]);
         }
     }
 
     #[test]
-    fn p100_read_board_power_with_reads_the_six_registers_and_stops_on_an_error() {
+    fn p100_board_power_refuses_a_sensor_not_converting_before_any_board_read() {
+        // Power-down mode (mode 0) keeps the last conversion values: never read them.
+        let layout = p100_layout();
+        let (mut io, mut transport) = ready_p100_mock();
+        io.custom_reply = Some(|reg| match reg {
+            REG_CONFIG => 0x7120,
+            _ => p100_idle_reply(reg),
+        });
+        assert_eq!(
+            p100_read_board_power(&mut io, &mut transport, &layout, 100),
+            Err(I2cError::InvalidSample)
+        );
+        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00]);
+    }
+
+    #[test]
+    fn p100_read_board_power_with_reads_the_seven_registers_and_stops_on_an_error() {
         let layout = p100_layout();
         let mut seen = std::vec::Vec::new();
         let reading = p100_read_board_power_with(
@@ -1174,6 +1203,7 @@ mod tests {
             std::vec![
                 (2, 0x40, 0xfe, 100),
                 (2, 0x40, 0xff, 100),
+                (2, 0x40, 0x00, 100),
                 (2, 0x40, 0x01, 100),
                 (2, 0x40, 0x02, 100),
                 (2, 0x40, 0x05, 100),
@@ -1197,7 +1227,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, I2cError::Timeout);
-        assert_eq!(seen, std::vec![0xfe, 0xff, 0x01, 0x02, 0x05]);
+        assert_eq!(seen, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05]);
     }
 
     #[test]
@@ -1337,7 +1367,7 @@ mod tests {
         );
         assert_eq!(poller.last_error(), None);
         assert_eq!(poller.last_mw(), None);
-        assert_eq!(io.requests.len(), 18);
+        assert_eq!(io.requests.len(), 21);
 
         let (mut io, mut transport) = ready_p100_mock();
         io.custom_reply = Some(p100_bad_bus_reply);
@@ -1356,7 +1386,7 @@ mod tests {
         );
         assert_eq!(poller.last_error(), None);
         assert_eq!(poller.last_mw(), None);
-        assert_eq!(io.requests.len(), 18);
+        assert_eq!(io.requests.len(), 21);
     }
 
     #[test]
@@ -1383,7 +1413,7 @@ mod tests {
             (0, 3, 3)
         );
         assert_eq!(poller.last_mw(), None);
-        assert_eq!(io.requests.len(), 9);
+        assert_eq!(io.requests.len(), 12);
     }
 
     #[test]
