@@ -20,6 +20,7 @@
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
+#include <linux/ctype.h>
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
