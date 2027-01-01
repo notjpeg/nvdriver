@@ -7547,6 +7547,11 @@ mod pm_verify_tests {
             unsafe { nv_rs_test_link_caps_arm(false) };
             nv_rs_test_pci_gpu_id_set(u32::MAX);
         });
+        // The live power and energy slots are process-wide; give this GPU's slot back on exit
+        // (also on a panic) so another test that claims the same GPU ID starts empty.
+        let _release_power_slot = crate::gp100_signed_gr::tests::Restore(|| {
+            crate::rmapi_node::nv_rs_rmapi_gpu_release_power_slot(gpu_id);
+        });
         let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, 0x15f8);
         let pci = gpu.pci;
         crate::rmapi_node::reset_live_energy_mj(gpu_id);
