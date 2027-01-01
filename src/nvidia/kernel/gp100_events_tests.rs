@@ -354,6 +354,37 @@ fn effective_enable_msi_gate_excludes_runtime_msi_request() {
 }
 
 #[test]
+fn runtime_msi_claim_requires_an_enabled_event_bit_and_enable_msi() {
+    let f = TestFixture::new(17, 0);
+    // SAFETY: single-threaded fixture configuration with static NUL-terminated strings.
+    unsafe {
+        fixture_gp100_events_set(0);
+        assert!(!claims_runtime_msi(f.pci));
+        fixture_gp100_events_set(mode::NONSTALL);
+        assert!(claims_runtime_msi(f.pci));
+        fixture_gp100_events_set(mode::GR_STALL);
+        assert!(claims_runtime_msi(f.pci));
+        fixture_registry_msi_options(0, core::ptr::null(), core::ptr::null());
+        assert!(!claims_runtime_msi(f.pci));
+        fixture_registry_msi_options(1, c"EnableMSI=0".as_ptr(), core::ptr::null());
+        assert!(!claims_runtime_msi(f.pci));
+        fixture_registry_msi_options(
+            1,
+            core::ptr::null(),
+            c"pci=0:0.0;EnableMSI=0".as_ptr(),
+        );
+        assert!(!claims_runtime_msi(f.pci));
+        fixture_registry_msi_options(
+            1,
+            c"EnableMSI=1".as_ptr(),
+            c"pci=0:0.0;EnableMSI=1".as_ptr(),
+        );
+        assert!(claims_runtime_msi(f.pci));
+        assert!(!claims_runtime_msi(core::ptr::null_mut()));
+    }
+}
+
+#[test]
 fn prepare_or_arm_failure_restores_the_prior_pmc_enables() {
     const OWNED_STALL: u32 = (1 << 12) | ns::PFIFO_STALL_BIT;
     const OWNED_NONSTALL: u32 = (1 << 12) | (1 << 22) | (1 << 5) | (1 << 6);

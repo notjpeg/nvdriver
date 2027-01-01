@@ -4149,6 +4149,22 @@ where
     }
 }
 
+/// Registers the Pascal cold PCI IRQ owner unless the GP100 events module will own the GPU's
+/// single MSI vector for this activation (`gp100_events::start` requests it after
+/// `activate_legacy_runtime`). Two owners cannot both enable MSI on the same function: Linux
+/// warns when MSI is already enabled and refuses the second allocation with -EINVAL.
+#[cfg(not(nv_rs_edu_guest))]
+fn pascal_cold_irq_registration_required(
+    profile_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    pci: *mut core::ffi::c_void,
+) -> bool {
+    if !profile_id.is_pascal() {
+        return false;
+    }
+    !(profile_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+        && crate::gp100_events::claims_runtime_msi(pci))
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -4672,7 +4688,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe {
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
-            // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
+            // and `XVE_EOI` `0x88704` with GV100; a GP100 whose events module claims MSI
+            // skips it, see `pascal_cold_irq_registration_required`) before
+            // `activate_legacy_runtime()`
             // runs. `ColdRegistration::register_with_slot` verifies all PMC enable
             // banks (including `PMC_BIT_HUB`) are masked before Linux registers the
             // vector; `PMC_BIT_HUB` stays masked until HUB interrupt servicing is
@@ -4682,7 +4700,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // (scheduling a bounded delayed retry on transient failure). Declared
             // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
             // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
-            let _pascal_irq = if profile.id.is_pascal() {
+            let _pascal_irq = if pascal_cold_irq_registration_required(profile.id, pci) {
                 // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
                 // table-full reclamation runs without violating the register-lock order.
                 let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
@@ -10717,5 +10735,38 @@ mod pm_verify_tests {
             assert_eq!(completion(), (-71, 2));
             assert_eq!(super::retire_signed_slot(&lease, slot), Ok(()));
         });
+    }
+
+    /// A GP100 whose runtime events will claim MSI skips the cold Pascal IRQ owner, so the two
+    /// owners cannot both enable MSI on the same function. Other Pascal chips (and a GP100 with
+    /// events disabled or MSI excluded) keep the cold owner.
+    #[test]
+    fn gp100_events_msi_claim_displaces_only_the_gp100_cold_irq_owner() {
+        unsafe extern "C" {
+            fn fixture_gp100_events_set(mask: u32);
+            fn fixture_registry_msi_options(
+                enable: u32,
+                global: *const i8,
+                per_device: *const i8,
+            );
+        }
+        // SAFETY: single-threaded host fixture with a fresh PCI handle.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gp100_events_set(3);
+            fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
+            assert!(!super::pascal_cold_irq_registration_required(ChipId::Gp100, pci));
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp102, pci));
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp104, pci));
+            fixture_gp100_events_set(0);
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp100, pci));
+            fixture_gp100_events_set(3);
+            fixture_registry_msi_options(0, core::ptr::null(), core::ptr::null());
+            assert!(super::pascal_cold_irq_registration_required(ChipId::Gp100, pci));
+            fixture_gp100_events_set(0);
+            fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
     }
 }

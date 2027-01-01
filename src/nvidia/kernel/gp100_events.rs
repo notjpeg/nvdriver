@@ -913,6 +913,19 @@ fn effective_msi_config(pci: *mut c_void) -> u32 {
     )
 }
 
+/// Whether this GPU's runtime events will claim its PCI function's MSI vector: the module
+/// parameter enables at least one source and the effective `NVreg_EnableMSI` policy is `1`.
+/// The Pascal cold PCI IRQ owner must stay unregistered then, because Linux refuses a second
+/// `pci_alloc_irq_vectors(MSI)` on the same function (and warns when MSI is already enabled).
+pub(crate) fn claims_runtime_msi(pci: *mut c_void) -> bool {
+    if pci.is_null() {
+        return false;
+    }
+    // SAFETY: `nv_rs_gp100_events` reads the read-only `gp100_events` module parameter.
+    let want = unsafe { nv_rs_gp100_events() };
+    want & (mode::NONSTALL | mode::GR_STALL) != 0 && effective_msi_config(pci) == 1
+}
+
 /// Re-enables the PMC bits that [`gp100_mask`] cleared out of the enables [`start`] read before
 /// the vector existed: only the intersection with this activation's `owned_*` masks belongs to
 /// this attempt, so an already running cold Pascal handler keeps its interrupt-driven service
