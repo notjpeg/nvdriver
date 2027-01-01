@@ -3033,6 +3033,132 @@ fn run_legacy_acr_hs_falcon(
     Err(-110)
 }
 
+/// Invalidates the live board-power and volatile ECC telemetry of a retiring runtime. Kept out of
+/// line so the legacy start frame does not push its six arguments.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn invalidate_live_telemetry(pci: *mut core::ffi::c_void) {
+    // SAFETY: the caller passes the live PCI token of its lease and holds no node lock.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true) };
+}
+
+/// The GM107 timing/clock-gating state applied before the park loop, kept on the heap so the
+/// legacy start frame does not carry its vectors and snapshots.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107ParkSaved {
+    elcg: Option<usize>,
+    cg: Option<(crate::kernel_vec::AutoKernelVec<(u32, u32)>, usize, usize)>,
+    gddr5: Option<(
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+        usize,
+    )>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn heap_gm107_park_saved(saved: Gm107ParkSaved) -> Option<crate::ga10x_gsp::Heap<Gm107ParkSaved>> {
+    // SAFETY: `MaybeUninit` takes any bit pattern; the value is written before the cast.
+    unsafe {
+        let mut storage = crate::ga10x_gsp::Heap::<
+            core::mem::MaybeUninit<Gm107ParkSaved>,
+        >::zeroed()?;
+        storage.get().as_mut_ptr().write(saved);
+        crate::ga10x_gsp::Heap::from_raw(storage.into_raw().cast())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm107_park_startup(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    pci_device: u16,
+    elcg_mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+    cg_mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
+    gddr5_profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
+) -> Result<crate::ga10x_gsp::Heap<Gm107ParkSaved>, i32> {
+    let (elcg, elcg_err) = match apply_gm107_elcg(pci, lease, pci_device, elcg_mode) {
+        Ok(saved) => (saved, None),
+        Err(err) => (None, Some(err)),
+    };
+    let effective_cg_mode = if elcg_err.is_some() {
+        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
+    } else {
+        cg_mode
+    };
+    let (cg, cg_err) = match apply_gm107_cg(pci, lease, pci_device, effective_cg_mode) {
+        Ok(saved) => (saved, None),
+        Err(err) => (None, Some(err)),
+    };
+    let effective_gddr5_profile =
+        if elcg_err.is_some() || cg_err.is_some() {
+            nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
+        } else {
+            gddr5_profile
+        };
+    let (gddr5, gddr5_err) = match apply_gm107_gddr5_timings(
+        pci,
+        lease,
+        pci_device,
+        effective_gddr5_profile,
+    ) {
+        Ok(saved) => (saved, None),
+        Err(err) => (None, Some(err)),
+    };
+    if let Some(err) = elcg_err.or(cg_err).or(gddr5_err) {
+        return Err(err);
+    }
+    heap_gm107_park_saved(Gm107ParkSaved { elcg, cg, gddr5 }).ok_or(-12)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_park_startup(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    saved: &mut Option<crate::ga10x_gsp::Heap<Gm107ParkSaved>>,
+) -> Option<i32> {
+    let saved = saved.as_mut()?.get();
+    let mut err = None;
+    if let Some((snap, slot_idx)) = saved.gddr5.take() {
+        if let Err(e) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
+            err = err.or(Some(e));
+        }
+    }
+    if let Some((cg, saved_len, slot_idx)) = saved.cg.take() {
+        if let Err(e) = restore_gm107_cg(pci, lease, cg, saved_len, slot_idx) {
+            err = err.or(Some(e));
+        }
+    }
+    if let Some(slot_idx) = saved.elcg.take() {
+        if let Err(e) = restore_gm107_elcg(pci, lease, slot_idx) {
+            err = err.or(Some(e));
+        }
+    }
+    err
+}
+
+/// Runs the PMU PRI engine reset sequence for a chip whose profile asks for it. The eleven-op
+/// buffer stays here so the legacy start frame keeps its size.
+#[inline(never)]
+fn reset_legacy_pmu_pri_engine(
+    guard: &mut crate::gpu::LockedGpuRegisters,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    pmu_pri_reset: bool,
+) -> Result<(), i32> {
+    if pmu_pri_reset {
+        let mut pmu_ops = [nv_rs_core::gpu::legacy_hal::MmioOp::Read32 { reg: 0 }; 11];
+        if let Ok(n) = nv_rs_core::gpu::legacy_hal::pre_gsp_boot::pmu_pri_reset_mmio(
+            chip,
+            false,
+            &mut pmu_ops,
+        ) {
+            exec_legacy_mmio_ops(guard, &pmu_ops[..n])?;
+        }
+    }
+    Ok(())
+}
+
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
 /// returning the last read value (if any). A poll that reads a lost BAR0 or never
 /// matches reports `-5` (`-EIO`) / `-110` (`-ETIMEDOUT`) instead of continuing
@@ -4031,7 +4157,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     runtime: bool,
     gp100_baseline: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
 ) -> Result<(), i32> {
-    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot};
 
     // `gp100_plan` tri-state, checked before any work on a GP100 (0400, fixed at load on the
     // real module; the value cannot drift mid-open): 2 auto (default; exact `10de:15f8` only),
@@ -4455,12 +4581,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-        if profile.pmu_pri_reset {
-            let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
-            if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
-                let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;
-            }
-        }
+        reset_legacy_pmu_pri_engine(&mut guard, profile.id, profile.pmu_pri_reset)?;
 
         // 3. Pascal `0xb069` single-queue replayable fault interrupt (`_nv040696rm`: `0x160 = 0x200`).
         if profile.id.is_pascal() {
@@ -4761,9 +4882,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     None
                 };
                 // Opt-in P100 board power through the signed session's retained PMU I2C
-                // transport (`gp100_pmu_i2c`); off, the board power path is as before.
+                // transport (`gp100_pmu_i2c`), and the P100 application clock plan and host power
+                // cap (`gp100_plan` / `gp100_pwr_cap`); off or not ready, the generic board power
+                // path runs and the controls stay NOT_SUPPORTED.
                 let mut gp100_pmu_power = None;
-                let init_power_mw = match start_gp100_pmu_board_power(
+                let gp100_init_mw: Option<Option<u32>> = match start_gp100_pmu_board_power(
                     lease,
                     pci,
                     &mut signed,
@@ -4771,16 +4894,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     power_topology.as_ref(),
                     energy_start_ns,
                 ) {
-                    Some((power, board)) => {
+                    Some((power, mw)) => {
                         gp100_pmu_power = Some(power);
-                        // SAFETY: the lease keeps `pci` live and no node lock is held.
-                        unsafe {
-                            crate::rmapi_node::update_live_telemetry(
-                                pci, 0, None, board, None, true,
-                            )
-                        };
-                        board.map(|p| p.mw)
+                        Some(mw)
                     }
+                    None => None,
+                };
+                let init_power_mw = match gp100_init_mw {
+                    Some(mw) => mw,
                     None => poll_and_publish_board_power(
                         lease,
                         profile.id,
@@ -4793,16 +4914,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     )
                     .flatten(),
                 };
-                // One-shot read-only PMU survey through the same retained session
-                // (`gp100_pmu_survey`); off, no request is sent.
-                #[cfg(not(nv_rs_edu_guest))]
-                start_gp100_pmu_survey(lease, pci, &mut signed);
-                // P100 application clock plan and host power cap (`gp100_plan` / `gp100_pwr_cap`);
-                // off, another board or not ready, nothing is moved and the controls stay
-                // NOT_SUPPORTED. Starts after the signed session and its read-only probes; the
-                // mode was validated at open entry, so an invalid value never reaches here.
-                let initial_pmu_fresh = gp100_pmu_power.as_ref().is_some_and(|p| p.last.is_some());
-                #[cfg(not(nv_rs_edu_guest))]
+                let initial_pmu_fresh =
+                    gp100_pmu_power.as_ref().is_some_and(|p| p.as_ref().last.is_some());
                 let gp100_plan_started = start_gp100_plan(
                     lease,
                     pci,
@@ -4816,10 +4929,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     &mut signed,
                     initial_pmu_fresh,
                 );
-                #[cfg(nv_rs_edu_guest)]
-                let gp100_plan_started = false;
-                let mut gp100_plan_next_ns = crate::clock::LinuxClock.monotonic_ns()
-                    .saturating_add(GP100_PMU_POWER_INTERVAL_NS);
+                let mut gp100_plan_next_ns = if gp100_plan_started {
+                    energy_start_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS)
+                } else {
+                    0
+                };
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
                     energy_start_ns,
@@ -4862,55 +4976,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     );
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_elcg_saved, gm107_elcg_err) = if profile.id == ChipId::Gm107 {
-                    match apply_gm107_elcg(pci, lease, pci_device, gm107_elcg_mode) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
-                } else {
-                    (None, None)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let gm107_elcg_err: Option<i32> = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
-                    let effective_cg_mode = if gm107_elcg_err.is_some() {
-                        nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
-                    } else {
-                        gm107_cg_mode
-                    };
-                    match apply_gm107_cg(pci, lease, pci_device, effective_cg_mode) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
-                } else {
-                    (None, None)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let gm107_cg_err: Option<i32> = None;
-                #[cfg(not(nv_rs_edu_guest))]
-                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
-                    let effective_gddr5_profile =
-                        if gm107_elcg_err.is_some() || gm107_cg_err.is_some() {
-                            nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
-                        } else {
-                            gm107_gddr5_profile
-                        };
-                    match apply_gm107_gddr5_timings(
-                        pci,
+                let mut gm107_saved = if profile.id == ChipId::Gm107 {
+                    apply_gm107_park_startup(
                         lease,
+                        pci,
                         pci_device,
-                        effective_gddr5_profile,
-                    ) {
-                        Ok(saved) => (saved, None),
-                        Err(err) => (None, Some(err)),
-                    }
+                        gm107_elcg_mode,
+                        gm107_cg_mode,
+                        gm107_gddr5_profile,
+                    )
+                    .ok()
                 } else {
-                    (None, None)
+                    None
+                };
+                #[cfg(not(nv_rs_edu_guest))]
+                let gm107_saved_err = if profile.id == ChipId::Gm107 && gm107_saved.is_none() {
+                    Some(-12)
+                } else {
+                    None
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let gm107_gddr5_err: Option<i32> = None;
-                if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
+                let gm107_saved_err: Option<i32> = None;
+                if let Some(err) = gm107_saved_err {
                     park_err = Some(err);
                 } else {
                     loop {
@@ -4935,30 +5022,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                             }
                             2 => {
-                                if gp100_pmu_power.is_some() || gp100_plan_started {
+                                if gp100_pmu_power.is_some() || gp100_plan_next_ns != 0 {
                                     // P100 board power through the retained PMU I2C session
                                     // once per second; `check_in_use` below runs after this
                                     // tick, so no poll overlaps the signed voltage check.
                                     let now_ns = crate::clock::LinuxClock.monotonic_ns();
-                                    if let Some(board) = gp100_runtime_tick(
+                                    if let Some(power_mw) = gp100_runtime_tick(
                                         lease,
                                         pci,
                                         &mut signed,
                                         &mut gp100_pmu_power,
                                         power_topology.as_ref(),
-                                        gp100_plan_started,
                                         &mut gp100_plan_next_ns,
                                         now_ns,
                                     ) {
-                                        // SAFETY: the lease keeps `pci` live and no node lock is held.
-                                        unsafe {
-                                            crate::rmapi_node::update_live_telemetry(
-                                                pci, 0, None, board, None, false,
-                                            )
-                                        };
                                         crate::rmapi_node::add_live_energy_mj(
                                             energy_gpu_id,
-                                            energy.record(now_ns, board.map(|p| p.mw)),
+                                            energy.record(now_ns, power_mw),
                                         );
                                     }
                                 } else if let Some(_power_mw) = poll_and_publish_board_power(
@@ -5024,22 +5104,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     stop_ba_power(lease, meter.get());
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                if let Some((snap, slot_idx)) = gm107_gddr5_saved {
-                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some((saved, saved_len, slot_idx)) = gm107_cg_saved {
-                    if let Err(err) = restore_gm107_cg(pci, lease, saved, saved_len, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if let Some(slot_idx) = gm107_elcg_saved {
-                    if let Err(err) = restore_gm107_elcg(pci, lease, slot_idx) {
-                        park_err = park_err.or(Some(err));
-                    }
+                if let Some(err) =
+                    restore_gm107_park_startup(lease, pci, &mut gm107_saved)
+                {
+                    park_err = park_err.or(Some(err));
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
@@ -5066,7 +5134,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            // SAFETY: the lease keeps `pci` live and no node lock is held.
+            unsafe { invalidate_live_telemetry(pci) };
             #[cfg(not(nv_rs_edu_guest))]
             crate::rmapi_node::reset_live_energy_mj(nv_rs_pci_gpu_id(pci));
             if pascal_ecc_mask != 0 {
@@ -5238,18 +5307,16 @@ fn publish_legacy_board_power(
     crate::rmapi_node::add_live_energy_mj(energy_gpu_id, energy.record(now_ns, power.map(|p| p.mw)));
 }
 
-/// Builds the master `BoardPower` of a P100 PMU I2C reading: the sensor inputs it read, in the
-/// live P-state, and the topology's channel power when the table knows them.
+/// The sensor inputs of a P100 PMU I2C reading, in the live P-state.
 #[cfg(not(nv_rs_edu_guest))]
-fn p100_board_power(
+#[inline]
+fn p100_power_inputs(
     layout: &nv_rs_core::gpu::gp100_power_sensor::Layout,
     board: &nv_rs_core::gpu::pmu_i2c::P100BoardPower,
     device: u8,
     pstate: u8,
-    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
-) -> nv_rs_core::rmapi::nvml_ctrl::BoardPower {
-    use nv_rs_core::rmapi::nvml_ctrl::{BoardPower, PowerInputs};
-    let mw = board.total_mw.unwrap_or(0);
+) -> nv_rs_core::rmapi::nvml_ctrl::PowerInputs {
+    use nv_rs_core::rmapi::nvml_ctrl::PowerInputs;
     let primary = layout.board[0].sensor;
     let sensor = layout.sensors.get(usize::from(primary));
     let mut inputs = PowerInputs {
@@ -5275,9 +5342,29 @@ fn p100_board_power(
             inputs.mw[i] = Some(r.power_mw(q8));
         }
     }
+    inputs
+}
+
+/// Builds the master `BoardPower` of a P100 PMU I2C reading: the sensor inputs it read, in the
+/// live P-state, and the topology's channel power when the table knows them.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn p100_board_power(
+    layout: &nv_rs_core::gpu::gp100_power_sensor::Layout,
+    board: &nv_rs_core::gpu::pmu_i2c::P100BoardPower,
+    device: u8,
+    pstate: u8,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+) -> nv_rs_core::rmapi::nvml_ctrl::BoardPower {
+    use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
+    let mw = board.total_mw.unwrap_or(0);
     topology.map_or_else(
-        || BoardPower::from_inputs(mw, inputs, None),
-        |t| t.with_table(|table| BoardPower::from_inputs(mw, inputs, table)),
+        || BoardPower::from_inputs(mw, p100_power_inputs(layout, board, device, pstate), None),
+        |t| {
+            t.with_table(|table| {
+                BoardPower::from_inputs(mw, p100_power_inputs(layout, board, device, pstate), table)
+            })
+        },
     )
 }
 
@@ -5407,10 +5494,7 @@ fn start_gp100_pmu_board_power(
     legacy_ina3221: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     now_ns: u64,
-) -> Option<(
-    Gp100PmuPower,
-    Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
-)> {
+) -> Option<(crate::ga10x_gsp::Heap<Gp100PmuPower>, Option<u32>)> {
     if !crate::gp100_signed_gr::pmu_i2c_enabled()
         || signed
             .as_ref()
@@ -5451,16 +5535,31 @@ fn start_gp100_pmu_board_power(
     let (publish, active) = gp100_pmu_power_telemetry(poll, &mut last, |board| {
         p100_board_power(&layout, board, device, pstate, topology)
     });
-    Some((
-        Gp100PmuPower {
-            next_poll_ns: now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS),
-            last,
-            active,
-            layout,
-            device,
-        },
-        publish.flatten(),
-    ))
+    let board = publish.flatten();
+    // SAFETY: the lease keeps `pci` live and no node lock is held.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, board, None, true) };
+    let power = Gp100PmuPower {
+        next_poll_ns: now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS),
+        last,
+        active,
+        layout,
+        device,
+    };
+    let heap = new_gp100_pmu_power(power)?;
+    Some((heap, board.map(|p| p.mw)))
+}
+
+/// Allocates the P100 board-power state on the heap so the start frame stays small.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn new_gp100_pmu_power(power: Gp100PmuPower) -> Option<crate::ga10x_gsp::Heap<Gp100PmuPower>> {
+    // SAFETY: `MaybeUninit` takes any bit pattern; the value is written before the cast.
+    unsafe {
+        let mut storage =
+            crate::ga10x_gsp::Heap::<core::mem::MaybeUninit<Gp100PmuPower>>::zeroed()?;
+        storage.get().as_mut_ptr().write(power);
+        crate::ga10x_gsp::Heap::from_raw(storage.into_raw().cast())
+    }
 }
 
 /// One parked tick of P100 board power and the opt-in clock plan: polls board power once per
@@ -5478,27 +5577,30 @@ fn gp100_runtime_tick(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     signed: &mut Option<SignedSlot>,
-    power_slot: &mut Option<Gp100PmuPower>,
+    power_slot: &mut Option<crate::ga10x_gsp::Heap<Gp100PmuPower>>,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
-    plan_started: bool,
     plan_next_ns: &mut u64,
     now_ns: u64,
-) -> Option<Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>> {
-    let power_active = power_slot.as_ref().is_some_and(|power| power.active);
+) -> Option<Option<u32>> {
+    let plan_started = *plan_next_ns != 0;
+    let power_active = power_slot
+        .as_ref()
+        .is_some_and(|power| power.as_ref().active);
     let power_due = power_active
         && power_slot
             .as_ref()
-            .is_some_and(|power| now_ns >= power.next_poll_ns);
+            .is_some_and(|power| now_ns >= power.as_ref().next_poll_ns);
     let plan_due = plan_started && (now_ns >= *plan_next_ns || power_due);
     if !power_due && !plan_due {
         return None;
     }
-    let layout = power_slot.as_ref().map(|power| power.layout);
-    let device = power_slot.as_ref().map_or(0, |power| power.device);
+    let layout = power_slot.as_ref().map(|power| power.as_ref().layout);
+    let device = power_slot.as_ref().map_or(0, |power| power.as_ref().device);
     // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked.
     let _api = unsafe { ApiGuard::try_acquire() }?;
     if power_due {
         if let Some(power) = power_slot.as_mut() {
+            let power = power.get();
             power.next_poll_ns = now_ns.saturating_add(GP100_PMU_POWER_INTERVAL_NS);
         }
     }
@@ -5539,7 +5641,7 @@ fn gp100_runtime_tick(
             // SAFETY: the lease keeps `pci` live; `live_pstate` takes no register guard.
             let pstate = unsafe { crate::rmapi_node::live_pstate(pci) };
             let (value, active) = {
-                let power = power_slot.as_mut()?;
+                let power = power_slot.as_mut()?.get();
                 let (value, active) = gp100_pmu_power_telemetry(poll, &mut power.last, |board| {
                     layout.map_or_else(
                         || nv_rs_core::rmapi::nvml_ctrl::BoardPower::from(
@@ -5552,7 +5654,7 @@ fn gp100_runtime_tick(
             };
             if !active {
                 if let Some(power) = power_slot.as_mut() {
-                    power.active = false;
+                    power.get().active = false;
                 }
             }
             publish = value;
@@ -5579,7 +5681,11 @@ fn gp100_runtime_tick(
         // SAFETY: `_api` holds the RM API lock; the node lock comes after it.
         unsafe { crate::rmapi_node::update_gp100_plan_status(pci, status) };
     }
-    publish
+    if let Some(board) = publish {
+        // SAFETY: the lease keeps `pci` live and no node lock is held.
+        unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, board, None, false) };
+    }
+    publish.map(|board| board.map(|p| p.mw))
 }
 
 /// The signed start's state on the stack would exceed the function's frame, so one slot holds

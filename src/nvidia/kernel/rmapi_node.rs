@@ -6955,6 +6955,22 @@ fn refresh_gp100_ecc_state_with_overrides(
     facts.update_gp100_ecc_state(state);
 }
 
+/// Refreshes the legacy ECC control word and, on a GP100, the activation decode that reuses it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_activation_ecc_state(
+    facts: &mut GpuFacts,
+    pci: *mut core::ffi::c_void,
+    report_disabled: bool,
+    try_rd: &mut impl FnMut(u64) -> Option<u32>,
+) {
+    let control = refresh_legacy_ecc_state(facts, pci, report_disabled, &mut *try_rd);
+    if facts.is_gp100() {
+        let virtual_gpu = facts.props.is_virtual;
+        refresh_gp100_ecc_state_with(facts, &mut *try_rd, virtual_gpu, report_disabled, control);
+    }
+}
+
 /// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
 /// them for its own window. Stock reserves them while it builds its heap (`_nv043851rm`, `4d07b8`).
 ///
@@ -13820,6 +13836,23 @@ impl LegacyVbiosTables {
     }
 }
 
+/// Stores the golden-context netlist view on the heap: the structure carries a 32-byte geometry
+/// array and four slices, too much for the activation stack frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn heap_golden_regions<'a>(
+    regions: nv_rs_core::gpu::gr_golden::GoldenRegions<'a>,
+) -> Option<crate::ga10x_gsp::Heap<nv_rs_core::gpu::gr_golden::GoldenRegions<'a>>> {
+    // SAFETY: `MaybeUninit` takes any bit pattern; the value is written before the cast.
+    unsafe {
+        let mut storage = crate::ga10x_gsp::Heap::<
+            core::mem::MaybeUninit<nv_rs_core::gpu::gr_golden::GoldenRegions<'a>>,
+        >::zeroed()?;
+        storage.get().as_mut_ptr().write(regions);
+        crate::ga10x_gsp::Heap::from_raw(storage.into_raw().cast())
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 ///
@@ -13858,10 +13891,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let regions = signed_gr.and_then(|gr| heap_golden_regions(gr.golden_regions()));
         let graphics = match (&regions, signed_gr) {
             (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
-                regions,
+                regions: regions.as_ref(),
                 pascal: &gr.topology().pascal,
             }),
             _ => None,
@@ -13911,7 +13944,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_arch = u32::from(profile.arch) << 4;
         let mut legacy_impl = u32::from(profile.impl_id);
         let mut legacy_ecc = false;
-        let try_rd = |off: u64| -> Option<u32> {
+        let mut try_rd = |off: u64| -> Option<u32> {
             let mut v = 0u32;
             if nv_rs_pci_read32(pci, off, &mut v) != 0 {
                 return None;
@@ -13962,17 +13995,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // `0x9a_050c` on other chips; same register as attach slot 22) so UVM, retired-page
             // selection, and GP102 NVML ECC status see the live ECC state. GP100 reuses the
             // validated word for its activation decode.
-            let control = refresh_legacy_ecc_state(facts, pci, ecc_report_disabled(), try_rd);
-            if facts.is_gp100() {
-                let virtual_gpu = facts.props.is_virtual;
-                refresh_gp100_ecc_state_with(
-                    facts,
-                    try_rd,
-                    virtual_gpu,
-                    ecc_report_disabled(),
-                    control,
-                );
-            }
+            refresh_activation_ecc_state(facts, pci, ecc_report_disabled(), &mut try_rd);
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
             if let Some(fb) = gp104_fb {
