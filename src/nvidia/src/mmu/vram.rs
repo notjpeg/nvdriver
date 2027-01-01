@@ -771,9 +771,10 @@ pub fn legacy_runtime_capacity(
 }
 
 /// NUL-terminated `dev_err` text for a board that [`legacy_runtime_capacity`] refuses.
-/// `cold_post_option` is the state of the option that starts a cold `chip`: `gp100_cold_post` on
-/// GP100, `pascal_cold_post_unverified` on the others. The text names an option only where it can
-/// help.
+/// `cold_post_option` is true when the cold-POST option admits this board (`gp100_cold_post`
+/// auto/force on GP100, `pascal_cold_post_unverified` on the others). The text names an option
+/// only where it can help: with `gp100_cold_post=0` (off) or auto on a non-`15f8` board it does
+/// not name `gp100_cold_post` for a `15f8` that auto already tried and refused.
 pub const fn no_vram_size_log(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,

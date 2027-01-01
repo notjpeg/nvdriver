@@ -27,6 +27,7 @@ use crate::{
         bar0_poll::is_pri_fault_word,
         ga10x_gsp::UFLUSH_FB_FLUSH as BUS_FLUSH,
         gp100_cold_devinit_pio::{MAILBOX1, SCTL},
+        gp100_operating_point::{CLK_MEASURE_BYTES, FUNC_CLK_MEASURE},
         legacy_hal::pre_gsp_boot::{
             start_falcon, FECS_FALCON_BASE, GPCCS_FALCON_BASE, PMU_FALCON_BASE,
         },
