@@ -6295,11 +6295,36 @@ fn refresh_gp100_ecc_state_with(
     report_disabled: bool,
     control: Option<u32>,
 ) {
+    refresh_gp100_ecc_state_with_overrides(
+        facts,
+        read,
+        virtual_gpu,
+        report_disabled,
+        control,
+        None,
+    );
+}
+
+/// [`refresh_gp100_ecc_state_with`], with caller-supplied GPU config overrides decoded from
+/// [`nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes`]. `overrides` stays `None` when
+/// those bytes are unreadable (fail closed, exact-zero decode only).
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_gp100_ecc_state_with_overrides(
+    facts: &mut GpuFacts,
+    read: impl FnMut(u64) -> Option<u32>,
+    virtual_gpu: bool,
+    report_disabled: bool,
+    control: Option<u32>,
+    overrides: Option<nv_rs_core::gpu::gp100_ecc_state::Gp100EccOverrides>,
+) {
     let state = if report_disabled {
         None
     } else {
-        nv_rs_core::gpu::gp100_ecc_state::read_gp100_ecc_activation_with_control(
-            read, virtual_gpu, control,
+        nv_rs_core::gpu::gp100_ecc_state::read_gp100_ecc_activation_with_overrides(
+            read,
+            virtual_gpu,
+            control,
+            overrides,
         )
     };
     facts.update_gp100_ecc_state(state);
@@ -6899,6 +6924,40 @@ fn gp100_ecc_state_activation_reads_checked_registers_and_fails_closed() {
         );
         let state = facts.gp100_ecc.expect("valid reads decode");
         assert!(state.decoded.is_some());
+        assert_eq!(state.enabled_mask, 3);
+        // Synthetic GPU config bytes supply the unit 3/7/8 enables when FECS bits 3/7/11 are clear.
+        let config_overrides = nv_rs_core::gpu::gp100_ecc_state::Gp100EccConfigBytes {
+            config_28b: 1,
+            config_28c: 1,
+            config_29f: 1,
+            config_2a0: 1,
+            config_2a1: 1,
+            config_2a2: 1,
+        }
+        .overrides();
+        refresh_gp100_ecc_state_with_overrides(
+            facts,
+            read(Some(0x0009_8000), Some(1), Some(0x10)),
+            false,
+            false,
+            None,
+            Some(config_overrides),
+        );
+        let state = facts.gp100_ecc.expect("config overrides decode");
+        let d = state.decoded.expect("overrides make the unit decode exact");
+        assert!(d.unit3_enabled && d.unit7_enabled && d.unit8_enabled);
+        assert!(d.unit3_supported && d.unit7_supported && d.unit8_supported);
+        // An unreadable config byte set (`None`) keeps the same FECS word fail-closed.
+        refresh_gp100_ecc_state_with_overrides(
+            facts,
+            read(Some(0x0009_8000), Some(1), Some(0x10)),
+            false,
+            false,
+            None,
+            None,
+        );
+        let state = facts.gp100_ecc.expect("valid words still answer mask");
+        assert!(state.decoded.is_none());
         assert_eq!(state.enabled_mask, 3);
         // A virtual GPU skips the bit 4 read (`_nv044317rm`), keeping the hardwired bit 1.
         refresh_gp100_ecc_state_with(
