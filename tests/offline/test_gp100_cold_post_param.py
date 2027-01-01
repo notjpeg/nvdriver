@@ -139,7 +139,13 @@ class Gp100ColdPostParamTests(unittest.TestCase):
         # Cold-post gate: Auto admits 15f8 only (via admits), Force any GP100, Off never.
         self.assertIn("gp100_cold_post_mode.admits(lease.device()?)", adapter)
         self.assertIn(
-            "gp100_posted_this_load = crate::gp100_devinit::post_if_cold(&mut guard)?;",
+            "match crate::gp100_devinit::post_if_cold(&mut guard) {\n"
+            "            Ok(posted) => gp100_posted_this_load = posted,\n"
+            "            Err(error) => {\n"
+            "                restore_retained_refusal_baselines(lease, pci, &mut guard);\n"
+            "                return Err(error);\n"
+            "            }\n"
+            "        }",
             adapter,
         )
         # ACR reset gate delegated to the pure mode (Auto needs an actual post).

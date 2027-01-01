@@ -81,10 +81,17 @@ enum EngineArchMode {
 
 struct FatalFaultBatch;
 
+impl FatalFaultBatch {
+    fn new(_: u32) -> Self { Self }
+}
+
+unsafe fn schedule_pgraph_rc_batch(_: u32, _: u64, _: &mut FatalFaultBatch) {}
+
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
+    runtime_gen: u64,
     arch_mode: EngineArchMode,
     pgraph_fifo_restore_pending: bool,
     pgraph_unread_noted: u32,
@@ -99,11 +106,6 @@ enum PgraphClearStatus {
 }
 
 fn note_pgraph_unread(_: *mut Pci, _: u32) {}
-impl PgraphExceptionSummary {
-    fn fatal_xid_code(&self) -> Option<u32> { None }
-    fn faulting_inst_ptr(&self) -> Option<u64> { None }
-    fn requested_warp_esr(&self) -> u32 { 0 }
-}
 
 mod nv_rs_core {
     pub mod gpu {
@@ -146,30 +148,6 @@ mod nv_rs_core {
 
 unsafe fn nv_rs_bringup_note(_: *mut Pci, _: u32, _: u32) {}
 
-unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
-unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
-
-unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
-    _: u32,
-    _: u64,
-    _: u64,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u32,
-    _: u64,
-    _: u64,
-) {}
-
-fn clear_pgraph_exceptions_into(
-    _: &mut LiveEngine,
-    _: bool,
-    _: &mut PgraphExceptionSummary,
-) -> Result<(), NvStatus> {
-    panic!("fixture has no PGRAPH exception interrupt");
-}
-
-
 impl LiveEngine {
     fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {}
 
@@ -206,12 +184,13 @@ fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
+        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pgraph_unread_noted: 0,
         cilp_fecs_intr1: 0,
     }
-    .service_interrupts_outcome(&mut FatalFaultBatch);
+    .service_interrupts();
     pci.accesses
 }
 
@@ -252,6 +231,7 @@ fn sw_method_write_error_restores_fifo_and_returns_retryable() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
+        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pgraph_unread_noted: 0,
@@ -269,6 +249,7 @@ fn pending_fifo_restore_debt_retries_when_pgraph_intr_is_zero() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
+        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: true,
         pgraph_unread_noted: 0,
@@ -290,6 +271,7 @@ fn budget_exhaustion_returns_budget_exhausted() {
         active: true,
         pci: &mut pci,
         gpu_id: 0,
+        runtime_gen: 1,
         arch_mode: EngineArchMode::VoltaGv100,
         pgraph_fifo_restore_pending: false,
         pgraph_unread_noted: 0,

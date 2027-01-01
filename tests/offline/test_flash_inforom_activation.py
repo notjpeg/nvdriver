@@ -19,7 +19,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", functions[0].split(f"{name}(", 1)[1], flags=re.S)
         return re.findall(
             r"\b((?:populate_live_inforom_located|populate_live_inforom|refresh_flash_inforom|seed_legacy_inforom|read_legacy_inforom"
-            r"|activate_tesla_clocks|activate_gp100_inforom|gp100_inforom_release_slot|run_without_node_lock|refresh_ecc_enabled_with|refresh_ecc_enabled|refresh_legacy_ecc_state"
+            r"|activate_tesla_clocks|activate_gp100_inforom|gp100_inforom_release_slot|run_without_node_lock|refresh_ecc_enabled_with|refresh_ecc_enabled|refresh_legacy_ecc_state|refresh_activation_ecc_state"
             r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
             r"|facts\.vbios_tesla_clocks(?= = None;)|let Some\(function\) = function else"
             r"|classes\.memory\.retired_pages\(|(?:f|facts)\.ecc_enabled(?= =)|facts\.video(?= =)|rd\(0x9a_050c\)"
@@ -59,7 +59,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
                 "seed_legacy_inforom",
                 "read_legacy_inforom",
                 "refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);",
-                "refresh_legacy_ecc_state",
+                "refresh_activation_ecc_state",
                 "populate_live_inforom_located",
                 "apply_live_inforom_retired_pages",
             ],

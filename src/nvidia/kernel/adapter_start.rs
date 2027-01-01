@@ -4900,6 +4900,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                     None => None,
                 };
+                // One-shot read-only PMU survey through the same retained session
+                // (`gp100_pmu_survey`); off, no request is sent.
+                #[cfg(not(nv_rs_edu_guest))]
+                start_gp100_pmu_survey(lease, pci, &mut signed);
                 let init_power_mw = match gp100_init_mw {
                     Some(mw) => mw,
                     None => poll_and_publish_board_power(

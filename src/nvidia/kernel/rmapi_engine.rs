@@ -17715,8 +17715,8 @@ impl Engine for LiveEngine {
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
-        if self.is_signed_gp100() {
-            if !self.present(gpu) {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
+            if !self.present(gpu) || !self.is_signed_gp100() {
                 return Err(status::NOT_SUPPORTED);
             }
             return Ok(self
@@ -17741,8 +17741,8 @@ impl Engine for LiveEngine {
         group: u32,
         mode: ComputePreemptMode,
     ) -> NvStatus {
-        if self.is_signed_gp100() {
-            if !self.present(gpu) {
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
+            if !self.present(gpu) || !self.is_signed_gp100() {
                 return status::NOT_SUPPORTED;
             }
             let Some(ctx) = self
@@ -47916,15 +47916,20 @@ mod tests {
         assert!(!eng.gp100_cilp(7));
         assert!(!eng.uses_pascal_runtime_ramfc(7));
         assert_eq!(eng.gp107_has_gr_main(7, 3), Err(status::NOT_SUPPORTED));
+        assert_eq!(
+            eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cta),
+            status::NOT_SUPPORTED
+        );
 
         eng.signed_gr = true;
         eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
         assert!(!eng.gp100_cilp(7));
         assert!(!eng.uses_pascal_runtime_ramfc(7));
-        assert_eq!(eng.gp107_has_gr_main(7, 3), Err(status::NOT_SUPPORTED));
+        // A non-GP100 keeps the generic MAIN image path.
+        assert_eq!(eng.gp107_has_gr_main(7, 3), Ok(true));
         assert_eq!(
             eng.gp107_write_compute_preemption(7, 3, ComputePreemptMode::Cta),
-            status::NOT_SUPPORTED
+            status::OK
         );
         eng.clear_and_free();
 
@@ -47964,7 +47969,7 @@ mod tests {
         assert_eq!(pool.gp107_has_gr_main(8, 3), Err(status::NOT_SUPPORTED));
         assert_eq!(
             pool.gp107_write_compute_preemption(8, 3, ComputePreemptMode::Cta),
-            status::INVALID_STATE
+            status::NOT_SUPPORTED
         );
         pool.clear_and_free();
     }

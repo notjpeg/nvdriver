@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! The guarded P100 clock/voltage move path over the retained post-start PMU session.
 //!
 //! This is the bridge between the pure message builders of [`gp100_operating_point`], the pure

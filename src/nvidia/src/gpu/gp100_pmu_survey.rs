@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 //! One-shot read-only survey of a Tesla P100's PMU rails and clocks over the retained
 //! post-start transport.
 //!
