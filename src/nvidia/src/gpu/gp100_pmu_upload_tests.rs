@@ -293,6 +293,19 @@ fn proven_envelope_builders_match_stock_bytes() {
     assert_eq!(class6, group_request(UNIT_CLK, 0x06, false));
     assert_envelope(&class6, 0x0d, 0, &[(0x10, 0x06), (0x11, 0)]);
 
+    let therm_06 = build_therm_0x06_rpc();
+    assert_eq!(therm_06.len(), THERM_0X06_BYTES);
+    assert_eq!(THERM_0X06_BYTES, 0x1c);
+    assert_envelope(&therm_06, 0x14, 0x06, &[]);
+
+    let therm_0a = build_therm_0x0a_rpc();
+    assert_eq!(therm_0a.len(), REQUEST_BYTES);
+    assert_envelope(&therm_0a, 0x14, 0x0a, &[(0x10, 1)]);
+
+    let therm_04 = build_therm_0x04_rpc();
+    assert_eq!(therm_04.len(), REQUEST_BYTES);
+    assert_envelope(&therm_04, 0x14, 0x04, &[(0x10, 1)]);
+
     let vfe_active = build_perf_load_vfe_active_rpc();
     assert_envelope(&vfe_active, 0x13, 0x02, &[(0x10, 1)]);
     assert_eq!(
@@ -331,6 +344,9 @@ fn proven_envelope_builders_match_stock_bytes() {
         vin.as_slice(),
         average.as_slice(),
         class6.as_slice(),
+        therm_06.as_slice(),
+        therm_0a.as_slice(),
+        therm_04.as_slice(),
         vfe_active.as_slice(),
         copy_out.as_slice(),
         evaluate_set.as_slice(),

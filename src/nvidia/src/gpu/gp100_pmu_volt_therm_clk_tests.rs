@@ -612,13 +612,15 @@ fn validator_accepts_the_documented_p100_shape_for_both_controller_strides() {
             (
                 validated.therm.gpu_devices,
                 validated.therm.device_rows,
+                validated.therm.device_mask,
+                validated.therm.device_slots,
                 validated.therm.channel_mask,
                 validated.therm.enabled_channels,
                 validated.therm.channel_slots,
                 validated.therm.channel_rows,
                 validated.therm.channel_header,
             ),
-            (1, 2, 0x3, 2, 2, 3, [0, 1, 0xff, 0xff, 0])
+            (1, 2, 0x1, 1, 0x3, 2, 2, 3, [0, 1, 0xff, 0xff, 0])
         );
         assert_eq!(
             (

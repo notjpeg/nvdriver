@@ -12,8 +12,8 @@
 //!   parsed tables are ready ([`readiness`]);
 //! - validates the requested point with [`gp100_rail_target::validate`] before any RPC;
 //! - reads the boot snapshot (both rails through `VOLT_RAIL_GET_VOLTAGE` and the four report
-//!   clocks through `CLK_MEASURE`) through a read-only handle, and maps the measured clocks onto
-//!   the card's plan point they match;
+//!   clocks through `CLK_MEASURE`, polled in bounded rounds until each domain is steady) through
+//!   a read-only handle, and maps the measured clocks onto the card's plan point they match;
 //! - builds the [`VoltageGuard`] window from the boot and target rails only, opens the guarded
 //!   write handle and runs [`gp100_operating_point::move_reversible`] through
 //!   [`PostStartFirmware`]: voltage first on a rise, clocks first on a fall, and one verified
@@ -67,6 +67,12 @@ use super::{
     },
 };
 use nv_rs_abi::NvStatus;
+
+/// Consecutive steady `CLK_MEASURE` readings a boot-snapshot domain needs before it is used.
+pub const BOOT_STEADY: u32 = 14;
+/// Bounded boot-snapshot polling rounds (8 s at [`MEASURE_GAP_MS`], matching stock's measurement
+/// watch).
+pub const BOOT_ROUNDS: u32 = 80;
 
 /// The card's own VBIOS tables parsed for a move: the clock plan, the voltage tables and the VFE
 /// table.
@@ -310,7 +316,8 @@ pub enum SnapshotError {
     },
     /// The rail reply was zero or a voltage the regulator cannot make.
     Rail { rail: u8, uv: u32 },
-    /// The clock reply did not echo its domain, or was zero.
+    /// The clock reply did not echo its domain, or the clock stayed zero or did not settle within
+    /// [`BOOT_ROUNDS`] rounds.
     ClockReply { index: u8 },
     /// The measured clock did not match the plan point at the measured GPC clock.
     Clock {
@@ -361,11 +368,31 @@ fn snapshot_reply<H: Host>(
     }
 }
 
+/// Waits [`MEASURE_GAP_MS`] of host time by yielding through [`Host::tick`], so the boot snapshot
+/// does not busy-wait in the kernel while the PMU's clock measurement settles.
+fn wait_measure_gap<H: Host>(host: &mut H) {
+    let gap = u64::from(MEASURE_GAP_MS) * 1_000_000;
+    let start = host.monotonic_ns();
+    while host.monotonic_ns().wrapping_sub(start) < gap {
+        host.tick();
+    }
+}
+
+/// Whether a new clock reading is within the boot snapshot's 0.2 % steady band of the candidate.
+fn boot_steady_within(candidate: u32, measured: u32) -> bool {
+    candidate.abs_diff(measured) <= (candidate / 500).max(1)
+}
+
 /// Reads the boot snapshot through a read-only handle: both rails (`VOLT_RAIL_GET_VOLTAGE`), then
-/// the four report clocks (`CLK_MEASURE`). No write is sent, and the read-only handle keeps the
-/// strict host voltage baseline on every request. The first failed request stops the sequence;
-/// a clean firmware refusal leaves the session usable, while a transport, framing, timeout or
-/// voltage failure fails it closed as [`PostStart::call_reply`] does.
+/// the four report clocks (`CLK_MEASURE`). The PMU's clock measurement can return zero for the
+/// first seconds after the board tables load and then ramp, so the clocks are polled in bounded
+/// rounds: each round reads every unfinished domain once, waits [`MEASURE_GAP_MS`] between rounds,
+/// and requires [`BOOT_STEADY`] consecutive readings within 0.2 % before a domain is used. No write
+/// is sent, and the read-only handle keeps the strict host voltage baseline on every request. The
+/// first failed request stops the snapshot; a clean firmware refusal leaves the session usable,
+/// while a transport, framing, timeout or voltage failure fails it closed as
+/// [`PostStart::call_reply`] does. A domain that stays zero or never settles refuses with
+/// [`SnapshotError::ClockReply`].
 pub fn read_boot_snapshot<H: Host>(
     session: &mut Session,
     transport: &mut Transport,
@@ -386,29 +413,50 @@ pub fn read_boot_snapshot<H: Host>(
         *slot = uv;
     }
     let mut clocks_khz = [0u32; CLOCKS.len()];
-    for (index, (slot, domain)) in clocks_khz.iter_mut().zip(CLOCKS).enumerate() {
-        let index = index as u8;
-        let Some(mut request) = build_clk_measure_rpc(domain) else {
-            return Err(SnapshotError::ClockReply { index });
-        };
-        snapshot_reply(
-            &mut post,
-            host,
-            &mut request,
-            BootRequest::Clock(index as usize),
-        )?;
-        let Some(khz) = parse_clk_measure_reply(&request, domain) else {
-            return Err(SnapshotError::ClockReply { index });
-        };
-        if khz == 0 {
-            return Err(SnapshotError::ClockReply { index });
+    let mut candidates = [0u32; CLOCKS.len()];
+    let mut steady = [0u32; CLOCKS.len()];
+    let mut done = [false; CLOCKS.len()];
+    let mut rounds = 0;
+    while rounds < BOOT_ROUNDS && !done.iter().all(|&done| done) {
+        if rounds > 0 {
+            wait_measure_gap(host);
         }
-        *slot = khz;
+        for (index, domain) in CLOCKS.into_iter().enumerate() {
+            if done[index] {
+                continue;
+            }
+            let Some(mut request) = build_clk_measure_rpc(domain) else {
+                return Err(SnapshotError::ClockReply { index: index as u8 });
+            };
+            snapshot_reply(&mut post, host, &mut request, BootRequest::Clock(index))?;
+            let Some(khz) = parse_clk_measure_reply(&request, domain) else {
+                return Err(SnapshotError::ClockReply { index: index as u8 });
+            };
+            if khz == 0 {
+                candidates[index] = 0;
+                steady[index] = 0;
+                continue;
+            }
+            if candidates[index] != 0 && boot_steady_within(candidates[index], khz) {
+                steady[index] += 1;
+            } else {
+                steady[index] = 1;
+            }
+            candidates[index] = khz;
+            if steady[index] >= BOOT_STEADY {
+                clocks_khz[index] = khz;
+                done[index] = true;
+            }
+        }
+        rounds += 1;
     }
-    Ok(BootSnapshot {
-        rails_uv,
-        clocks_khz,
-    })
+    let Some(index) = done.iter().position(|&done| !done) else {
+        return Ok(BootSnapshot {
+            rails_uv,
+            clocks_khz,
+        });
+    };
+    Err(SnapshotError::ClockReply { index: index as u8 })
 }
 
 /// Builds the on-grid boot [`Point`] from a snapshot. The measured GPC clock selects the plan
@@ -1594,7 +1642,10 @@ mod tests {
                 Err(Refusal::Mixed)
             );
             // Only the boot snapshot reads were sent; no clock or voltage write.
-            assert_eq!(card.requests.len(), started + 6);
+            assert_eq!(
+                card.requests.len(),
+                started + 2 + CLOCKS.len() * BOOT_STEADY as usize
+            );
             assert!(card.requests[started..]
                 .iter()
                 .all(|&(unit, function, _, _)| {
@@ -1603,6 +1654,49 @@ mod tests {
             assert_eq!(card.rails_uv, [668_750, 681_250]);
             assert_eq!(card.survey_clocks_khz, BOOT_CLOCKS);
             assert!(transport.is_ready());
+            finish(card, session, unload, transport);
+        });
+    }
+
+    #[test]
+    fn a_boot_snapshot_polls_zero_clock_replies_until_steady() {
+        let mut card = Card::new();
+        let zero_rounds = 10;
+        card.survey_clock_zero_reads = zero_rounds;
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok());
+            let started = card.requests.len();
+            let snapshot = read_boot_snapshot(session, transport, card).expect("boot snapshot");
+            assert_eq!(snapshot.rails_uv, RAILS_AT_REST);
+            assert_eq!(snapshot.clocks_khz, card.survey_clocks_khz);
+            assert_eq!(
+                card.requests.len(),
+                started + 2 + 4 * (zero_rounds + BOOT_STEADY as usize)
+            );
+            assert!(card.requests[started + 2..]
+                .iter()
+                .all(|&(unit, function, _, _)| (unit, function) == MEASURE));
+            finish(card, session, unload, transport);
+        });
+    }
+
+    #[test]
+    fn a_boot_snapshot_refuses_a_clock_that_stays_zero_within_the_bounded_rounds() {
+        let mut card = Card::new();
+        card.survey_clocks_khz = [0; 4];
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok());
+            let started = card.requests.len();
+            assert_eq!(
+                read_boot_snapshot(session, transport, card),
+                Err(SnapshotError::ClockReply { index: 0 })
+            );
+            assert_eq!(
+                card.requests.len(),
+                started + 2 + 4 * BOOT_ROUNDS as usize,
+                "bounded to BOOT_ROUNDS rounds"
+            );
+            assert!(session.pmu_runs() && transport.is_ready());
             finish(card, session, unload, transport);
         });
     }
@@ -1752,18 +1846,19 @@ mod tests {
 
     #[test]
     fn a_guarded_move_stops_without_an_rpc_after_a_forward_failure() {
+        let snapshot = 3 + 2 + CLOCKS.len() * BOOT_STEADY as usize;
         for (wrong, error, restore_error, requests) in [
             (
-                Wrong::NoReply(14),
+                Wrong::NoReply(snapshot + 5),
                 MoveError::Reply(READ_RAIL.1),
                 MoveError::Reply(STOP_CONTROLLERS.1),
-                15,
+                snapshot + 6,
             ),
             (
-                Wrong::Refuses(13),
+                Wrong::Refuses(snapshot + 4),
                 MoveError::Reply(SET_VOLTAGE.1),
                 MoveError::Reply(STOP_CONTROLLERS.1),
-                14,
+                snapshot + 5,
             ),
         ] {
             let image = p100_image();

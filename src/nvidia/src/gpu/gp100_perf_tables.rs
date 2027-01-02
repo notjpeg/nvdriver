@@ -590,6 +590,16 @@ impl<'a> Thermal<'a> {
             .is_some_and(|c| c[0] == THERM_CHANNEL_DEVICE)
     }
 
+    /// Raw thermal device row at `index`: class, byte 1 and byte 2.
+    pub fn device(&self, index: u8) -> Option<&[u8; 3]> {
+        self.devices.get(usize::from(index))
+    }
+
+    /// Raw thermal channel row at `index`: class, device, provider, sensor and flags.
+    pub fn channel(&self, index: u8) -> Option<&[u8; 5]> {
+        self.channels.get(usize::from(index))
+    }
+
     pub fn gpu_devices(&self) -> usize {
         self.devices
             .iter()

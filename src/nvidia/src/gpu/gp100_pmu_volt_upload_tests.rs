@@ -14,6 +14,7 @@ use super::super::gp100_pmu_clk_groups::{
     CLK_PROG_REGION_BYTES, CLK_VF_POINT_REGION_BYTES,
 };
 use super::super::gp100_pmu_tables::Vbios;
+use super::super::gp100_pmu_therm_groups;
 use super::super::gp100_pmu_upload::{plan_for, P100UploadReadiness};
 use super::super::gp100_pmu_volt_groups::{
     self, emit_volt_device_window, emit_volt_policy_window, emit_volt_rail_window,
@@ -57,6 +58,8 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
         assert_eq!(provenance.shape(), Some(shape));
         let bit = rom_bit::locate_validated(&image.rom).expect("BIT header");
         let vb = Vbios::new(&image.rom, bit as u32, 0, 0).expect("BIT P v2");
+        let therm_provenance =
+            gp100_pmu_therm_groups::LayoutProvenance::p100(&tables).expect("THERM provenance");
 
         let mut card = Card::new();
         card.pmu_memory_bytes = 0x1000;
@@ -89,20 +92,33 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                     assert_eq!(*parameter, 2, "CLK_LOAD VIN feature");
                 } else if stock == 36 {
                     assert_eq!(*parameter, 4, "CLK_LOAD average feature");
+                } else if matches!(stock, 28 | 29 | 38) {
+                    assert_eq!(*parameter, 1, "stock #{stock} active flag");
                 } else {
                     assert_eq!(*parameter, 0, "stock #{stock} has no class");
                 }
             }
-            // #16 is sent once; THERM (#23..#29) is not sent; CLK (#30..#37)
-            // is sent.
+            // #16 is sent once; THERM #23/#25/#26/#28/#29 (5), CLK
+            // #30..#37 (8), PERF #1..#4 + #38 (5) and VOLT #17..#20 (4).
             assert_eq!(
                 requests.iter().filter(|(unit, ..)| *unit == 0x18).count(),
                 1
             );
-            assert!(!requests.iter().any(|(unit, ..)| *unit == 0x14));
+            assert_eq!(
+                requests.iter().filter(|(unit, ..)| *unit == 0x14).count(),
+                5
+            );
             assert_eq!(
                 requests.iter().filter(|(unit, ..)| *unit == 0x0d).count(),
                 8
+            );
+            assert_eq!(
+                requests.iter().filter(|(unit, ..)| *unit == 0x13).count(),
+                5
+            );
+            assert_eq!(
+                requests.iter().filter(|(unit, ..)| *unit == 0x0e).count(),
+                4
             );
             assert!(STEPS.contains(&GPIO_PIN_STOCK));
             let mut readiness = P100UploadReadiness::new();
@@ -166,6 +182,40 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                     surface_bytes(card, offset, region),
                     expected,
                     "VOLT stock #{stock}"
+                );
+            }
+            for (stock, offset, region) in [
+                (
+                    25u8,
+                    plan_for(25).unwrap().set_surface.unwrap(),
+                    gp100_pmu_therm_groups::THERM_DEVICE_REGION_BYTES,
+                ),
+                (
+                    26,
+                    plan_for(26).unwrap().set_surface.unwrap(),
+                    gp100_pmu_therm_groups::THERM_CHANNEL_REGION_BYTES,
+                ),
+            ] {
+                let mut expected = vec![0u8; region];
+                match stock {
+                    25 => gp100_pmu_therm_groups::emit_therm_device_window(
+                        &tables,
+                        therm_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    26 => gp100_pmu_therm_groups::emit_therm_channel_window(
+                        &tables,
+                        therm_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    surface_bytes(card, offset, region),
+                    expected,
+                    "THERM stock #{stock}"
                 );
             }
             let clk_provenance =
@@ -341,6 +391,89 @@ fn upload_refuses_a_non_proven_shape_before_any_request() {
 }
 
 #[test]
+fn upload_refuses_a_non_proven_therm_shape_before_any_request() {
+    // A channel header that parses generically but differs from the captured
+    // P100 THERM layout refuses the THERM provenance before any request.
+    let mut image = clk_image(42);
+    let channels =
+        u32::from_le_bytes(image.rom[0x140 + 0x48..0x140 + 0x4c].try_into().unwrap()) as usize;
+    image.rom[channels + 8] = 0;
+    let tables = parse(&image);
+    assert_eq!(
+        gp100_pmu_therm_groups::LayoutProvenance::p100(&tables),
+        Err(gp100_pmu_volt_therm_clk::Refusal::ThermShapeMismatch)
+    );
+    let mut card = Card::new();
+    card.pmu_memory_bytes = 0x1000;
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let requests = card.requests.len();
+        let stores = card.stores.len();
+        let mut buffer = vec![0u8; BUFFER_BYTES];
+        assert_eq!(
+            upload_volt_tables(session, transport, card, &image.rom, &tables, &mut buffer),
+            Err(UploadError::Provenance {
+                stock: 0,
+                refusal: gp100_pmu_volt_therm_clk::Refusal::ThermShapeMismatch,
+            })
+        );
+        assert_eq!(card.requests.len(), requests);
+        assert_eq!(card.stores.len(), stores);
+        assert!(transport.is_ready());
+        assert!(!session.distrusted());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+
+    // A GPU device row with nonzero extended bytes is outside the captured
+    // three-byte shape and refuses the same way.
+    let mut image = clk_image(42);
+    let devices =
+        u32::from_le_bytes(image.rom[0x140 + 0x14..0x140 + 0x18].try_into().unwrap()) as usize;
+    image.rom[devices + 4 + 2] = 1;
+    let tables = parse(&image);
+    assert_eq!(
+        gp100_pmu_therm_groups::LayoutProvenance::p100(&tables),
+        Err(gp100_pmu_volt_therm_clk::Refusal::ThermDeviceRow(0))
+    );
+}
+
+#[test]
+fn upload_therm_and_perf_rpc_failure_fails_the_session_closed_without_later_requests() {
+    let image = clk_image(42);
+    let tables = parse(&image);
+    for stock in [23u8, 25, 26, 28, 29, 38] {
+        let position = STEPS.iter().position(|&step| step == stock).unwrap();
+        let mut card = Card::with(Wrong::Refuses(3 + position));
+        card.pmu_memory_bytes = 0x1000;
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok(), "stock #{stock}");
+            let mut buffer = vec![0u8; BUFFER_BYTES];
+            assert_eq!(
+                upload_volt_tables(session, transport, card, &image.rom, &tables, &mut buffer),
+                Err(UploadError::GroupSet {
+                    stock,
+                    error: gp100_secure_boot::Error::PmuFirmware,
+                }),
+                "stock #{stock}"
+            );
+            assert_eq!(
+                card.requests.len(),
+                3 + position + 1,
+                "only the requests through #{stock} reached the PMU"
+            );
+            assert!(!transport.is_ready(), "stock #{stock}");
+            assert!(session.distrusted(), "stock #{stock}");
+            assert!(!session.pmu_runs(), "stock #{stock}");
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()));
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
 fn upload_refuses_a_short_buffer_and_unusable_guard_before_any_request() {
     let image = clk_image(42);
     let tables = parse(&image);
@@ -462,10 +595,10 @@ fn upload_surface_write_failure_fails_the_session_closed_before_any_set() {
 fn upload_clk_load_failure_fails_the_session_closed_without_later_requests() {
     let image = clk_image(42);
     let tables = parse(&image);
-    // The signed start sends three requests; the upload steps before `#35`
-    // are `#1..#4`, `#16`, `#17..#20` and `#30..#34` (14 requests), so `#35`
-    // is request index 17.
-    let mut card = Card::with(Wrong::Refuses(17));
+    // The signed start sends three requests; `#35` is at its `STEPS`
+    // position plus those three, so the refusal lands on the `#35` RPC.
+    let clk_load = 3 + STEPS.iter().position(|&stock| stock == 35).unwrap();
+    let mut card = Card::with(Wrong::Refuses(clk_load));
     card.pmu_memory_bytes = 0x1000;
     with_start_keeping(&mut card, |card, session, unload, transport, result| {
         assert!(result.is_ok());
@@ -559,4 +692,15 @@ fn upload_error_codes_and_notes_are_stable() {
         .note(),
         (36 << 8) | 8
     );
+    for stock in [16u8, 23, 25, 26, 28, 29, 38] {
+        assert_eq!(
+            UploadError::GroupSet {
+                stock,
+                error: gp100_secure_boot::Error::PmuFirmware,
+            }
+            .note(),
+            (u32::from(stock) << 8) | 6,
+            "stock #{stock} SET/RPC request failure"
+        );
+    }
 }

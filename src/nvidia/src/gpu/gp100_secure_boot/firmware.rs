@@ -527,6 +527,14 @@ const FUNC_CLK_LOAD: u8 = 0x0a;
 const FUNC_CLK_SET: u8 = 0x0b;
 const CLK_LOAD_BYTES: usize = 0x20;
 const CLK_SET_BYTES: usize = 0xd8;
+/// `THERM` RPCs of the guarded board-table upload (`#23`, `#28`, `#29`).
+const FUNC_THERM_0X06: u8 = 0x06;
+const FUNC_THERM_0X0A: u8 = 0x0a;
+const FUNC_THERM_0X04: u8 = 0x04;
+const THERM_0X06_BYTES: usize = 0x1c;
+const THERM_RPC_BYTES: usize = 0x14;
+/// `PERF` LOAD/VFE active RPC (`#38`).
+const FUNC_PERF_VFE_LOAD: u8 = 0x02;
 
 /// The `BOARDOBJ_GRP_CMD` envelope of a table SET or copy-out request. Byte 4 stays zero for the
 /// transport's status preset (`pmu_fbq::STATUS_PRESET`).
@@ -650,6 +658,26 @@ pub(super) fn check_write_request(request: &[u8]) -> Result<Follow, Error> {
         (UNIT_CLK, FUNC_CLK_MEASURE) if request.len() == CLK_MEASURE_BYTES => Ok(Follow::None),
         (UNIT_CLK, FUNC_CLK_LOAD) if request.len() == CLK_LOAD_BYTES => Ok(Follow::None),
         (UNIT_CLK, FUNC_CLK_SET) if request.len() == CLK_SET_BYTES => Ok(Follow::None),
+        (UNIT_THERM, FUNC_THERM_0X06)
+            if request.len() == THERM_0X06_BYTES && request[3] == 0 && request[4] == 0 =>
+        {
+            Ok(Follow::None)
+        }
+        (UNIT_THERM, FUNC_THERM_0X0A)
+            if request.len() == THERM_RPC_BYTES && request[3] == 0 && request[4] == 0 =>
+        {
+            Ok(Follow::None)
+        }
+        (UNIT_THERM, FUNC_THERM_0X04)
+            if request.len() == THERM_RPC_BYTES && request[3] == 0 && request[4] == 0 =>
+        {
+            Ok(Follow::None)
+        }
+        (UNIT_PERF, FUNC_PERF_VFE_LOAD)
+            if request.len() == THERM_RPC_BYTES && request[3] == 0 && request[4] == 0 =>
+        {
+            Ok(Follow::None)
+        }
         (unit, FUNC_BOARDOBJ_GRP_CMD)
             if [UNIT_VOLT, UNIT_THERM, UNIT_CLK, UNIT_PERF, UNIT_PMGR].contains(&unit) =>
         {

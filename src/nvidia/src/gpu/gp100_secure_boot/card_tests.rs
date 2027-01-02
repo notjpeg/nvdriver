@@ -189,6 +189,10 @@ pub struct Card {
     pub pmu_memory_bytes: u16,
     /// Clock replies of a read-only PMU survey, in the order of `gp100_pmu_survey::DOMAINS`.
     pub survey_clocks_khz: [u32; 4],
+    /// Number of initial `CLK_MEASURE` replies per domain that read zero before
+    /// `survey_clocks_khz` is answered, modeling the PMU counter's settling delay.
+    pub survey_clock_zero_reads: usize,
+    clock_measure_reads: [usize; 4],
     /// Whether a clean `CLK_SET` moves the measured clocks to the requested values. `false`: the
     /// clocks stay where they are (a clock that never reaches its target).
     pub clocks_follow: bool,
@@ -267,6 +271,8 @@ impl Card {
             rails_uv: RAILS_AT_REST,
             pmu_memory_bytes: 0x200,
             survey_clocks_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
+            survey_clock_zero_reads: 0,
+            clock_measure_reads: [0; 4],
             clocks_follow: true,
             stuck_rail: None,
             stuck_clock: None,
@@ -475,7 +481,13 @@ impl Card {
                     _ => usize::MAX,
                 };
                 if slot < 4 {
-                    let khz = self.survey_clocks_khz[slot];
+                    let reads = self.clock_measure_reads[slot];
+                    self.clock_measure_reads[slot] += 1;
+                    let khz = if reads < self.survey_clock_zero_reads {
+                        0
+                    } else {
+                        self.survey_clocks_khz[slot]
+                    };
                     let at = 0x14 + 4 * domain.trailing_zeros();
                     self.surface_put(request + at, &khz.to_le_bytes());
                 }

@@ -33,11 +33,14 @@
 //!   [`gp100_pmu_volt_groups`](super::gp100_pmu_volt_groups) holds the
 //!   byte-exact production window encoders behind `LayoutProvenance::p100`;
 //!   `emit` below remains the whole-family refusal hook.
-//! - THERM: 0x22/0x23 have a GP107 template, but P100 provider,
-//!   calibration, selector and channel-flag values are unproven. Classes
-//!   0x24/0x25 have no VBIOS parser or output layout at all; 0x25's scratch
-//!   size is unknown, and #2277 models a unit 0x14 function 0x03 request
-//!   that conflicts with the class-0x25 constructor, so its opcode is
+//! - THERM: the stock super-surface capture fixes the 0x22 device and 0x23
+//!   channel layouts (including the P100 provider/selector bounds and the
+//!   uninitialized extended device fields on the 3-byte thermal table).
+//!   [`gp100_pmu_therm_groups`](super::gp100_pmu_therm_groups) holds the
+//!   production window encoders behind `LayoutProvenance::p100`; classes
+//!   0x24/0x25 still have no established VBIOS input or output layout, 0x25's
+//!   scratch size is unknown, and #2277 models a unit 0x14 function 0x03
+//!   request that conflicts with the class-0x25 constructor, so its opcode is
 //!   unresolved. The validator and `emit` refuse both classes explicitly.
 //! - CLK: the stock super-surface capture fixes the P100 HAL 1 per-domain
 //!   identity/mask table, two-VF-entry program layout, VIN entry calibration
@@ -58,7 +61,7 @@
 //! bytes.
 
 use super::gp100_clock_tables::{DOMAIN_COUNT, FIXED, MASTER, SLAVE};
-use super::gp100_perf_tables::{Vfe, EQU_DISABLED};
+use super::gp100_perf_tables::{Vfe, EQU_DISABLED, THERM_DEVICE_GPU};
 use super::gp100_vbios_tables::Gp100TableSource;
 use super::gp100_voltage::{
     DEVICE_PSV, DEVICE_TYPE_1, DOMAIN_HAL_SPLIT_RAIL, DOMAIN_LOGIC, DOMAIN_SRAM,
@@ -402,6 +405,13 @@ pub enum Refusal {
     /// A parsed P100 shape value differs from the value the captured VOLT
     /// layout proves.
     VoltShapeMismatch,
+    /// A parsed P100 THERM shape value differs from the value the captured
+    /// THERM layout proves.
+    ThermShapeMismatch,
+    /// A thermal device row is not the captured P100 GPU device shape.
+    ThermDeviceRow(u8),
+    /// A thermal channel row has an unsupported provider/sensor/flag shape.
+    ThermChannelShape(u8),
     /// A parsed P100 shape value differs from the value the captured CLK
     /// layout proves.
     ClkShapeMismatch,
@@ -466,6 +476,15 @@ impl Refusal {
             Self::VoltShapeMismatch => {
                 "parsed P100 shape value differs from the captured VOLT layout"
             }
+            Self::ThermShapeMismatch => {
+                "parsed P100 shape value differs from the captured THERM layout"
+            }
+            Self::ThermDeviceRow(_) => {
+                "thermal device row is not the captured P100 GPU device shape"
+            }
+            Self::ThermChannelShape(_) => {
+                "thermal channel row has an unsupported provider/sensor/flag shape"
+            }
             Self::ClkShapeMismatch => {
                 "parsed P100 shape value differs from the captured CLK layout"
             }
@@ -507,6 +526,10 @@ pub struct ValidatedVolt {
 pub struct ValidatedTherm {
     pub gpu_devices: u8,
     pub device_rows: u16,
+    /// Bit `i` set for each enabled GPU device slot.
+    pub device_mask: u32,
+    /// Highest enabled GPU device slot + 1.
+    pub device_slots: u16,
     /// Bit `i` set for each enabled channel slot.
     pub channel_mask: u32,
     pub enabled_channels: u8,
@@ -702,6 +725,23 @@ fn validate_therm<'r, T: Gp100TableSource<'r> + ?Sized>(
         return Err(Refusal::ThermGpuDevices(thermal.gpu_devices()));
     }
     let device_rows = thermal.device_rows();
+    let mut device_mask = 0u32;
+    for index in 0..device_rows {
+        let slot =
+            u8::try_from(index).map_err(|_| Refusal::ThermGpuDevices(thermal.gpu_devices()))?;
+        let row = thermal
+            .device(slot)
+            .ok_or(Refusal::ThermGpuDevices(thermal.gpu_devices()))?;
+        if row[0] == THERM_DEVICE_GPU {
+            let bit = 1u32
+                .checked_shl(index as u32)
+                .ok_or(Refusal::ThermGpuDevices(thermal.gpu_devices()))?;
+            device_mask |= bit;
+        }
+    }
+    if device_mask.count_ones() as usize != P100_THERM_GPU_DEVICES {
+        return Err(Refusal::ThermGpuDevices(thermal.gpu_devices()));
+    }
     let channel_rows = thermal.channel_rows();
     if channel_rows == 0 || channel_rows > 32 {
         return Err(Refusal::ThermChannels);
@@ -727,6 +767,8 @@ fn validate_therm<'r, T: Gp100TableSource<'r> + ?Sized>(
     Ok(ValidatedTherm {
         gpu_devices: 1,
         device_rows: device_rows as u16,
+        device_mask,
+        device_slots: (32 - device_mask.leading_zeros()) as u16,
         channel_mask,
         enabled_channels,
         channel_slots: (32 - channel_mask.leading_zeros()) as u16,

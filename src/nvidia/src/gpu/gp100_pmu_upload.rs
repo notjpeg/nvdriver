@@ -25,7 +25,8 @@
 //!   #37, PERF LOAD/VFE active #38 (byte-identical to
 //!   `pmu_vfe::build_gv100_vfe_load_rpc(true)`), VFE variable copy-out #39,
 //!   the #40 VFE evaluate SET envelope (the rest of its `0x214`-byte request
-//!   is unproven) and the #41 VFE evaluate GET with the mask at `+0x50`.
+//!   is unproven) and the #41 VFE evaluate GET with the mask at `+0x50`; the
+//!   observed THERM `#23`/`#28`/`#29` RPC builders are also here.
 //! - `[O]` the VOLT `#17..#19` windows are proven behind the production
 //!   [`LayoutProvenance::p100`](super::gp100_pmu_volt_groups::LayoutProvenance::p100)
 //!   token in `gp100_pmu_volt_groups` and consumed by the guarded
@@ -37,12 +38,18 @@
 //!   token in `gp100_pmu_clk_groups` and consumed by the guarded
 //!   `gp100_pmu_volt_upload` experiment; this Vbios-only dispatcher has no
 //!   parsed clock tables and keeps refusing them.
-//! - `[U]` no THERM payload encoder is proven on P100; THERM classes
-//!   0x24/0x25 have no layout at all. The extra requests #10..#13/#15 are
-//!   observed only; #16 is the prerequisite of #20 `VOLT_LOAD` and has a
-//!   proven body encoder in `gp100_voltage`, used by the guarded experiment.
-//!   PMGR #5..#9 and extras #10..#13/#15 are optional in the recorded replay
-//!   and marked [`Requirement::Optional`].
+//! - `[O]` the THERM `#25`/`#26` (classes 0x22/0x23) windows are proven
+//!   behind the production
+//!   [`LayoutProvenance::p100`](super::gp100_pmu_therm_groups::LayoutProvenance::p100)
+//!   token in `gp100_pmu_therm_groups` and consumed by the guarded
+//!   `gp100_pmu_volt_upload` experiment; this Vbios-only dispatcher has no
+//!   parsed thermal tables and keeps refusing them. THERM class 0x24 (`#27`)
+//!   and 0x25 still have no established input/output layout.
+//! - `[U]` the extra requests #10..#13/#15 are observed only; #16 is the
+//!   prerequisite of #20 `VOLT_LOAD` and has a proven body encoder in
+//!   `gp100_voltage`, used by the guarded experiment. PMGR #5..#9 and extras
+//!   #10..#13/#15 are optional in the recorded replay and marked
+//!   [`Requirement::Optional`].
 //!
 //! Refusals: unknown/absent requests, out-of-order or missing prerequisites,
 //! unproven payloads/bodies, missing layouts, malformed VBIOS tables and the
@@ -50,7 +57,7 @@
 //! fabricates bytes.
 
 use super::gp100_pmu_tables::{self, Vbios};
-use super::gp100_pmu_volt_therm_clk::{group_request, REQUEST_BYTES, UNIT_CLK};
+use super::gp100_pmu_volt_therm_clk::{group_request, REQUEST_BYTES, UNIT_CLK, UNIT_THERM};
 use crate::le::idx;
 
 /// Stock index of the request that is never sent (`#14`, a system-memory
@@ -86,6 +93,13 @@ const CLK_LOAD_ACTION_AVERAGE: u8 = 4;
 
 /// Byte offset of the active flag in the PERF LOAD/VFE active request (`#38`).
 const VFE_ACTIVE_OFFSET: usize = 0x10;
+
+/// `THERM` functions of the stock `#23`/`#28`/`#29` requests (`unit 0x14`).
+pub const FUNC_THERM_0X06: u8 = 0x06;
+pub const FUNC_THERM_0X0A: u8 = 0x0a;
+pub const FUNC_THERM_0X04: u8 = 0x04;
+/// Length of the stock `#23` THERM request (`0x1c` bytes, header only).
+pub const THERM_0X06_BYTES: usize = 0x1c;
 
 /// Full length of the VFE evaluate SET request (`#40`).
 pub const VFE_EVALUATE_SET_BYTES: u16 = 0x214;
@@ -377,6 +391,38 @@ fn clk_load_rpc(feature: u8, action: u8) -> [u8; CLK_LOAD_BYTES] {
     rpc
 }
 
+/// Build the stock #23 THERM request (`unit 0x14`, function `0x06`, `0x1c`
+/// bytes): the RPC header only, body all zero `[O]`. Byte 4 is left zero for
+/// the transport.
+pub fn build_therm_0x06_rpc() -> [u8; THERM_0X06_BYTES] {
+    let mut rpc = [0u8; THERM_0X06_BYTES];
+    rpc[1] = UNIT_THERM;
+    rpc[2] = FUNC_THERM_0X06;
+    rpc
+}
+
+/// Build the stock #28 THERM request (`unit 0x14`, function `0x0a`, `0x14`
+/// bytes): byte `+0x10` set to `1`, everything else zero `[O]`. Byte 4 is left
+/// zero for the transport.
+pub fn build_therm_0x0a_rpc() -> [u8; REQUEST_BYTES] {
+    let mut rpc = [0u8; REQUEST_BYTES];
+    rpc[1] = UNIT_THERM;
+    rpc[2] = FUNC_THERM_0X0A;
+    rpc[0x10] = 1;
+    rpc
+}
+
+/// Build the stock #29 THERM request (`unit 0x14`, function `0x04`, `0x14`
+/// bytes): byte `+0x10` set to `1`, everything else zero `[O]`. Byte 4 is left
+/// zero for the transport.
+pub fn build_therm_0x04_rpc() -> [u8; REQUEST_BYTES] {
+    let mut rpc = [0u8; REQUEST_BYTES];
+    rpc[1] = UNIT_THERM;
+    rpc[2] = FUNC_THERM_0X04;
+    rpc[0x10] = 1;
+    rpc
+}
+
 /// Build the stock #37 class-6 `CLK_FREQ_CONTROL` SET request (`unit 0x0d`,
 /// class `0x06`, `0x14` bytes). Byte 4 is left zero for the transport.
 ///
@@ -618,10 +664,13 @@ const fn bit(stock: u8) -> u64 {
 /// parsed voltage tables and the `LayoutProvenance::p100` token (they are
 /// emitted by `gp100_pmu_volt_upload`, not this Vbios-only dispatcher), the
 /// `#16` GPIO pin-table RPC is encoded by `gp100_voltage::encode_gpio_pin_table`
-/// in the guarded experiment, THERM class `0x24` (`#27`) refuses
-/// [`Refusal::MissingLayout`], the other unproven SET surfaces refuse
-/// [`Refusal::UnprovenPayload`], and requests without a SET surface refuse
-/// [`Refusal::UnprovenBody`]. `#14` refuses [`Refusal::AbsentRequest`].
+/// in the guarded experiment, the THERM `#25`/`#26` windows need parsed
+/// thermal tables and the `LayoutProvenance::p100` token (they are emitted by
+/// `gp100_pmu_therm_groups`, not this Vbios-only dispatcher), THERM class
+/// `0x24` (`#27`) refuses [`Refusal::MissingLayout`], the other unproven SET
+/// surfaces refuse [`Refusal::UnprovenPayload`], and requests without a SET
+/// surface refuse [`Refusal::UnprovenBody`]. `#14` refuses
+/// [`Refusal::AbsentRequest`].
 pub fn emit_set_payload<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     stock: u8,

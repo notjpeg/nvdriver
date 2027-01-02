@@ -137,6 +137,7 @@ pub mod gp100_plan;
 pub mod gp100_pmu_clk_groups;
 pub mod gp100_pmu_survey;
 pub mod gp100_pmu_tables;
+pub mod gp100_pmu_therm_groups;
 pub mod gp100_pmu_upload;
 pub mod gp100_pmu_vf_set;
 pub mod gp100_pmu_vf_status;

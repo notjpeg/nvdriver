@@ -461,14 +461,16 @@ Existing entries keep their original numbers.
   `TableSetup::Required` and by default is refused before any VOLT/CLK RPC: the signed start has
   not sent the stock VOLT/CLK group SETs or `VOLT_LOAD`/`CLK_LOAD` that
   `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE` depend on. The opt-in `gp100_volt_upload=1` experiment
-  uploads the proven PERF `#1..#4`, VOLT `#17..#19` and CLK `#30..#34`/`#37` super-surface SETs,
-  the `#16` PMU GPIO pin-table RPC, `#20 VOLT_LOAD` and `#35/#36 CLK_LOAD` through the signed
-  session's guarded write handle (THERM `#23..#29` is not uploaded and no clock or voltage register
-  is written; the CLK ADC/VIN calibration words are zero placeholders in this experiment); only
+  uploads the 23 stock-order steps through the signed session's guarded write handle: the PERF
+  `#1..#4`, VOLT `#17..#19`, THERM `#25/#26` (`0x410`/`0x3000` windows) and CLK `#30..#34`/`#37`
+  super-surface SETs, the `#16` PMU GPIO pin-table RPC, `#20 VOLT_LOAD`, the THERM
+  `#23`/`#28`/`#29` RPCs, `#35/#36 CLK_LOAD` and `#38` PERF LOAD/VFE active (THERM `#24`/`#27`,
+  optional PMGR/extras and the rail reads are not uploaded; no clock or voltage register is
+  written; the CLK ADC/VIN calibration words are zero placeholders in this experiment); only
   after that upload succeeds does `TableSetup::Required` readiness proceed to the boot snapshot
-  read, and any upload error refuses plan readiness fail-closed with notes `4c47002e` and
-  `4c470029` high byte `06` (reason 8 is a `CLK_LOAD` failure; experimental, not production
-  validated). A clean
+  read, where `CLK_MEASURE` is polled in bounded rounds until all four domains are steady, and any
+  upload error refuses plan readiness fail-closed with notes `4c47002e` and `4c470029` high byte
+  `06` (reason 8 is a `CLK_LOAD` failure; experimental, not production validated). A clean
   firmware refusal of a boot snapshot
   request leaves the shared transport and board-power poller running; by default the measured boot
   rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each

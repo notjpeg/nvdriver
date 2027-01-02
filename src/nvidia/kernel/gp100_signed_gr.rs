@@ -861,7 +861,7 @@ impl SignedGr {
 
     /// One read-only PMU survey over the retained transport's post-start handle: rails 0 and 1,
     /// then the four report clocks. Readiness asks for the board-table setup
-    /// (`TableSetup::Required`), so while the P100 VOLT/THERM/CLK board-table encoders are unproven
+    /// (`TableSetup::Required`), so because no guarded board-table upload is wired to the survey
     /// it returns [`SurveyError::TableEncoders`] without sending a request; a session or transport
     /// that is not ready returns [`SurveyError::NotReady`] without sending a request. On any error
     /// no further request is sent. A clean firmware refusal leaves the shared transport and session

@@ -1661,6 +1661,71 @@ fn a_write_post_start_accepts_only_the_exact_gpio_pin_table_request() {
 }
 
 #[test]
+fn a_write_post_start_accepts_only_the_exact_therm_and_perf_rpcs() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let before = card.requests.len();
+            for (unit, function, len, byte3, byte4) in [
+                (0x14, 0x06, 0x1b, 0, 0),
+                (0x14, 0x06, 0x1d, 0, 0),
+                (0x14, 0x06, 0x1c, 1, 0),
+                (0x14, 0x06, 0x1c, 0, 0x1b),
+                (0x14, 0x0a, 0x13, 0, 0),
+                (0x14, 0x0a, 0x15, 0, 0),
+                (0x14, 0x0a, 0x14, 1, 0),
+                (0x14, 0x0a, 0x14, 0, 0x1b),
+                (0x14, 0x04, 0x13, 0, 0),
+                (0x14, 0x04, 0x15, 0, 0),
+                (0x14, 0x04, 0x14, 1, 0),
+                (0x14, 0x04, 0x14, 0, 0x1b),
+                (0x13, 0x02, 0x13, 0, 0),
+                (0x13, 0x02, 0x15, 0, 0),
+                (0x13, 0x02, 0x14, 1, 0),
+                (0x13, 0x02, 0x14, 0, 0x1b),
+            ] {
+                let mut request = vec![0u8; len];
+                request[1] = unit;
+                request[2] = function;
+                request[3] = byte3;
+                request[4] = byte4;
+                assert_eq!(
+                    post.call(card, &mut request, 0),
+                    Err(Error::PmuFirmware),
+                    "{unit:#x} {function:#x} len {len:#x} byte3 {byte3} byte4 {byte4:#x}"
+                );
+                assert_eq!(card.requests.len(), before);
+            }
+            for (unit, function, len, poke) in [
+                (0x14u8, 0x06u8, 0x1cusize, None),
+                (0x14, 0x0a, 0x14, Some((0x10, 1))),
+                (0x14, 0x04, 0x14, Some((0x10, 1))),
+                (0x13, 0x02, 0x14, Some((0x10, 1))),
+            ] {
+                let mut request = vec![0u8; len];
+                request[1] = unit;
+                request[2] = function;
+                if let Some((at, value)) = poke {
+                    request[at] = value;
+                }
+                assert_eq!(post.call(card, &mut request, 0), Ok(()));
+                let seen = card.requests.last().unwrap();
+                assert_eq!((seen.0, seen.1), (unit, function));
+            }
+            assert_eq!(card.requests.len(), before + 4);
+        }
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
 fn a_write_post_start_refuses_unknown_requests_and_bad_envelopes() {
     let mut card = Card::new();
     with_start_keeping(&mut card, |card, session, unload, transport, result| {
