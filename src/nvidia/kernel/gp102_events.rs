@@ -1,16 +1,19 @@
 //! GP102 engine interrupts for the Pascal runtime on an MSI vector of the GPU's own.
 //!
 //! Between `activate_legacy_runtime` and `deactivate_runtime` in `adapter_start.rs` (GP102 only):
-//! - allocates one MSI vector (`nv_rs_irq_prepare`);
+//! - allocates one MSI vector (`nv_rs_irq_prepare`) when `gp102_events` bit 1 lets it replace the
+//!   Pascal cold IRQ owner (non-stall-only mode leaves the single MSI vector to the cold owner);
 //! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
-//!   GR's PMC stall bit (`0x160`);
-//! - top half clears non-stall sources, masks GR's stall bit and foreign enabled stall bits,
-//!   and re-arms MSI (`0x88704 = 0`) unless BAR0 failed;
-//! - `stop` closes the vector; the slot itself is freed by `release_stopped`, which
-//!   `deactivate_runtime` calls under `nv_rs_rmapi_lock` (the lock `retry` runs under);
-//! - IRQ thread services GR stall via `nv_rs_rmapi_service_interrupts_for_gpu` under a tried
-//!   RM API node lock, re-enables GR's stall bit once clear, and posts non-stall slots via
-//!   `nv_rs_rmapi_engine_events`.
+//!   GR's and PFIFO's PMC stall bits (`0x160`), plus the PFIFO/PBDMA source enables the signed
+//!   Pascal runtime leaves unprogrammed;
+//! - top half clears non-stall sources, masks our GR/PFIFO stall bits and foreign enabled stall
+//!   bits, and re-arms MSI (`0x88704 = 0`) unless BAR0 failed;
+//! - `stop` closes the vector and restores the saved PFIFO/PBDMA enables; the slot itself is
+//!   freed by `release_stopped`, which `deactivate_runtime` calls under `nv_rs_rmapi_lock` (the
+//!   lock `retry` runs under);
+//! - IRQ thread services the PGRAPH and PFIFO stall bank via
+//!   `nv_rs_rmapi_service_interrupts_for_gpu` under a tried RM API node lock, re-enables the
+//!   owned stall bits once clear, and posts non-stall slots via `nv_rs_rmapi_engine_events`.
 //!
 //! Lock hierarchy: `gp102_events_lock` (`spin_lock_irqsave`) is a strict leaf lock
 //! (`nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> irq->transition -> irq->top_lock -> gp102_events_lock`).
@@ -89,6 +92,15 @@ impl Bar0 for Io {
     }
 }
 
+impl nv_rs_core::gpu::gp100_nonstall::Bar0 for Io {
+    fn rd(&mut self, offset: u32) -> u32 {
+        <Self as Bar0>::rd(self, offset)
+    }
+    fn wr(&mut self, offset: u32, value: u32) {
+        <Self as Bar0>::wr(self, offset, value)
+    }
+}
+
 /// Leaf `spin_lock_irqsave` guard serializing all `GP102` table and `Entry` state transitions
 /// across hard-IRQ top half, IRQ thread, deferred `retry`, `recheck_parked_stall`, and `start`/`stop`.
 struct EventsLock(usize);
@@ -149,6 +161,15 @@ struct Entry {
     irqs: u64,
     posts: u64,
     stall_serviced: u64,
+    /// PFIFO/PBDMA source registers saved before `enable_pfifo_interrupts`; `pfifo_saved` is
+    /// true while they are owed a restore at close or on a failed arm.
+    pfifo_saved: bool,
+    pfifo_scheduler: u32,
+    pfifo_intr_en: u32,
+    pfifo_pbdmas: u8,
+    pfifo_pbdma_rmw: [u32; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en0: [u32; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en1: [u32; ns::PFIFO_MAX_PBDMAS as usize],
 }
 
 impl Entry {
@@ -190,6 +211,13 @@ impl Entry {
             irqs: 0,
             posts: 0,
             stall_serviced: 0,
+            pfifo_saved: false,
+            pfifo_scheduler: 0,
+            pfifo_intr_en: 0,
+            pfifo_pbdmas: 0,
+            pfifo_pbdma_rmw: [0; ns::PFIFO_MAX_PBDMAS as usize],
+            pfifo_pbdma_en0: [0; ns::PFIFO_MAX_PBDMAS as usize],
+            pfifo_pbdma_en1: [0; ns::PFIFO_MAX_PBDMAS as usize],
         }
     }
 
@@ -230,6 +258,10 @@ impl Entry {
         self.irqs = 0;
         self.posts = 0;
         self.stall_serviced = 0;
+        self.pfifo_saved = false;
+        self.pfifo_scheduler = 0;
+        self.pfifo_intr_en = 0;
+        self.pfifo_pbdmas = 0;
     }
 
     fn release_locked(&mut self) {
@@ -263,6 +295,37 @@ impl Entry {
         ns::clear_owned(io, self.owned_nonstall, self.owned_stall);
     }
 
+    fn store_pfifo_saved(&mut self, saved: &ns::PfifoInterrupts) {
+        self.pfifo_scheduler = saved.scheduler;
+        self.pfifo_intr_en = saved.intr_en;
+        self.pfifo_pbdmas = saved.pbdmas;
+        for i in 0..usize::from(saved.pbdmas) {
+            self.pfifo_pbdma_rmw[i] = saved.pbdma_rmw[i];
+            self.pfifo_pbdma_en0[i] = saved.pbdma_en0[i];
+            self.pfifo_pbdma_en1[i] = saved.pbdma_en1[i];
+        }
+        self.pfifo_saved = true;
+    }
+
+    /// Fills `saved` when a PFIFO/PBDMA restore is owed and returns true. The `pfifo_saved`
+    /// marker, not the values, says whether the record is valid, so an all-zero configuration is
+    /// still restored.
+    fn take_pfifo_saved(&mut self, saved: &mut ns::PfifoInterrupts) -> bool {
+        if !self.pfifo_saved {
+            return false;
+        }
+        self.pfifo_saved = false;
+        saved.scheduler = self.pfifo_scheduler;
+        saved.intr_en = self.pfifo_intr_en;
+        saved.pbdmas = self.pfifo_pbdmas.min(ns::PFIFO_MAX_PBDMAS);
+        for i in 0..usize::from(saved.pbdmas) {
+            saved.pbdma_rmw[i] = self.pfifo_pbdma_rmw[i];
+            saved.pbdma_en0[i] = self.pfifo_pbdma_en0[i];
+            saved.pbdma_en1[i] = self.pfifo_pbdma_en1[i];
+        }
+        true
+    }
+
     /// Records the outcome of `close_irq_handle` under `EventsLock`. On failure the unfreed IRQ
     /// handle is restored so a subsequent `stop()` can retry rather than leaking the owner.
     fn finish_close_locked(&mut self, irq: *mut c_void, closed: i32) {
@@ -277,8 +340,8 @@ impl Entry {
         }
     }
 
-    /// Advances the GR stall service rate limiter under `EventsLock`. Returns `true` if the rate
-    /// limit tripped, disabling GR stall servicing and masking the owned GR stall PMC bit.
+    /// Advances the stall service rate limiter under `EventsLock`. Returns `true` if the rate
+    /// limit tripped, disabling stall servicing and masking the owned stall PMC bits.
     fn tick_stall_rate_locked(&mut self) -> bool {
         let (start, count, trip) =
             ns::stall_tick(self.stall_win_start, self.stall_win_count, ga10x_gsp::now_ns());
@@ -301,8 +364,8 @@ impl Entry {
         trip
     }
 
-    /// Re-enables a parked GR stall bit under `EventsLock` only once its PMC stall bit is clear.
-    /// Returns `true` when the bit is not left pending-parked.
+    /// Re-enables parked stall bits under `EventsLock` only once their PMC stall bits are clear.
+    /// Returns `true` when the bits are not left pending-parked.
     fn rearm_stall_locked(&mut self) -> bool {
         if !self.stall_parked || self.stall_off || self.stall_deferred {
             return true;
@@ -329,8 +392,9 @@ impl Entry {
         }
     }
 
-    /// After a service pass: re-enable the GR stall bit, or, while it is still pending, request
-    /// another deferred pass (`retry`). Returns `true` if the caller should schedule `events_later`.
+    /// After a service pass: re-enable the owned stall bits, or, while they are still pending,
+    /// request another deferred pass (`retry`). Returns `true` if the caller should schedule
+    /// `events_later`.
     fn settle_stall_locked(&mut self) -> bool {
         if self.rearm_stall_locked() {
             return false;
@@ -434,7 +498,7 @@ fn claim_idx_locked(lock: &EventsLock, pci: *mut c_void) -> ClaimResult {
 fn log_stall_storm(pci: *mut c_void, gpu: u32) {
     ga10x_gsp::error(
         pci,
-        b"gp102 events: GR stall service rate limit, off (GPU, limit, window ns, 0)\0",
+        b"gp102 events: stall service rate limit, off (GPU, limit, window ns, 0)\0",
         u64::from(gpu),
         u64::from(ns::STALL_LIMIT),
         ns::STORM_WINDOW_NS,
@@ -798,24 +862,78 @@ static GP102_OPS: IrqCallbacks = IrqCallbacks {
     thread: gp102_thread,
 };
 
-#[inline(never)]
-pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn FnMut())) {
+/// Whether the `gp102_events` parameter asks for the runtime MSI vector: at least one source is
+/// enabled and the effective `NVreg_EnableMSI` policy is `1`. Non-stall-only mode asks for it but
+/// leaves it to the cold owner, see [`replaces_cold_irq_owner`].
+pub(crate) fn claims_runtime_msi(pci: *mut c_void) -> bool {
     if pci.is_null() {
-        return;
+        return false;
+    }
+    // SAFETY: `nv_rs_gp102_events` reads the read-only `gp102_events` module parameter.
+    let want = unsafe { nv_rs_gp102_events() };
+    want & (mode::NONSTALL | mode::GR_STALL) != 0 && crate::irq::effective_msi_config(pci) == 1
+}
+
+/// Whether the runtime events vector can replace the Pascal cold IRQ owner for this function.
+/// The cold owner also services the `PFIFO | PGRAPH` stall bits, so it may be skipped only when
+/// the events module claims MSI *and* owns that stall bank (`gp102_events` bit 1). Linux refuses
+/// a second `pci_alloc_irq_vectors(MSI)` on the same function (and warns when MSI is already
+/// enabled), so the two vector owners cannot both be registered.
+pub(crate) fn replaces_cold_irq_owner(pci: *mut c_void) -> bool {
+    if !claims_runtime_msi(pci) {
+        return false;
+    }
+    // SAFETY: `nv_rs_gp102_events` reads the read-only `gp102_events` module parameter.
+    let want = unsafe { nv_rs_gp102_events() };
+    want & mode::GR_STALL != 0
+}
+
+/// Starts the runtime MSI vector for this GPU's events. Returns `true` when the vector is armed for
+/// this function, or an earlier claim already owns it. Returns `false` when no runtime vector is
+/// armed, so the caller must mask any Pascal interrupt enable it left on for this function.
+/// Non-stall-only mode (`gp102_events` bit 1 clear) is skipped with `note::START` value `4`: the
+/// Pascal cold IRQ owner keeps the function's single MSI vector.
+#[inline(never)]
+pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn FnMut())) -> bool {
+    if pci.is_null() {
+        return false;
     }
     // SAFETY: `nv_rs_gp102_events` reads the read-only `gp102_events` module parameter.
     let want = unsafe { nv_rs_gp102_events() };
     if want & (mode::NONSTALL | mode::GR_STALL) == 0 {
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, 1) };
-        return;
+        return false;
+    }
+    if crate::irq::effective_msi_config(pci) != 1 {
+        // The effective `NVreg_EnableMSI`/`NVreg_RegistryDwords` decision excludes MSI for this
+        // function: leave the cold Pascal handler's enables and libcuda's poll fallback alone.
+        // SAFETY: `pci` is a live PCI adapter handle.
+        unsafe { nv_rs_bringup_note(pci, note::START, 1) };
+        return false;
     }
     // SAFETY: `pci` is a live PCI adapter handle.
     let gpu = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu == u32::MAX {
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
-        return;
+        return false;
+    }
+    if want & mode::GR_STALL == 0 {
+        // Non-stall-only mode leaves the Pascal cold IRQ owner on the function's single MSI
+        // vector. Requesting a second MSI here would make Linux warn that MSI is already
+        // enabled and fail the allocation with -EINVAL, so skip the events vector entirely.
+        // SAFETY: `pci` is a live PCI adapter handle.
+        unsafe { nv_rs_bringup_note(pci, note::START, 4) };
+        ga10x_gsp::note(
+            pci,
+            b"gp102 events: off (non-stall only; cold IRQ owner keeps MSI) (GPU, 0, 0, 0)\0",
+            u64::from(gpu),
+            0,
+            0,
+            0,
+        );
+        return false;
     }
 
     let mut io = Io::new(pci);
@@ -833,12 +951,12 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         Err(PtopError::Bar0Failed) => {
             // SAFETY: `pci` is a live PCI adapter handle.
             unsafe { nv_rs_bringup_note(pci, note::START, errno_note(EIO)) };
-            return;
+            return false;
         }
         Err(PtopError::IncompleteChain) => {
             // SAFETY: `pci` is a live PCI adapter handle.
             unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
-            return;
+            return false;
         }
     };
     let owned_nonstall = if want & mode::NONSTALL != 0 {
@@ -847,7 +965,7 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         0
     };
     let owned_stall = if want & mode::GR_STALL != 0 {
-        routing.gr_stall_mask()
+        routing.stall_mask()
     } else {
         0
     };
@@ -870,23 +988,24 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
     if io.failed {
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(EIO)) };
-        return;
+        return false;
     }
     if owned_nonstall | owned_stall == 0 {
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
-        return;
+        return false;
     }
 
     let (slot_idx, ctx) = {
         let lock = EventsLock::acquire();
         match claim_idx_locked(&lock, pci) {
-            ClaimResult::Duplicate => return,
+            // An earlier claim of this function already owns the vector.
+            ClaimResult::Duplicate => return true,
             ClaimResult::Full => {
                 drop(lock);
                 // SAFETY: `pci` is a live PCI adapter handle.
                 unsafe { nv_rs_bringup_note(pci, note::START, 3) };
-                return;
+                return false;
             }
             ClaimResult::Claimed(idx) => {
                 // SAFETY: `lock` is held and `idx < MAX_GP102`.
@@ -914,12 +1033,23 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         }
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
-        return;
+        return false;
     }
     {
         let lock = EventsLock::acquire();
         // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
         unsafe { entry_mut(&lock, slot_idx) }.irq = irq;
+    }
+
+    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
+    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8). The
+    // saved configuration is restored at close or on a failed arm; pending status stays.
+    if owned_stall & ns::PFIFO_STALL_BIT != 0 {
+        let mut saved = ns::PfifoInterrupts::zeroed();
+        let _ = ns::enable_pfifo_interrupts(&mut io, &mut saved);
+        let lock = EventsLock::acquire();
+        // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
+        unsafe { entry_mut(&lock, slot_idx) }.store_pfifo_saved(&saved);
     }
 
     // SAFETY: `irq` was returned by `nv_rs_irq_prepare` and `EventsLock` is not held.
@@ -928,19 +1058,20 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         let _ = close_slot(pci, false, false, with_node_lock);
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
-        return;
+        return false;
     }
 
     // SAFETY: `pci` is a live PCI adapter handle.
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
     ga10x_gsp::note(
         pci,
-        b"gp102 events: on (GPU, non-stall mask, GR stall mask, PMC_INTR_EN(0) before)\0",
+        b"gp102 events: on (GPU, non-stall mask, stall mask, PMC_INTR_EN(0) before)\0",
         u64::from(gpu),
         u64::from(owned_nonstall),
         u64::from(owned_stall),
         u64::from(en0),
     );
+    true
 }
 
 struct CloseStats {
@@ -963,7 +1094,8 @@ struct CloseStats {
 /// Runs the `e.stopping = true; e.on = false; e.lost |= abandoned` state transition inside
 /// `with_node_lock` (`nv_rs_rmapi_node_lock` -> leaf `EventsLock`), closes the IRQ vector outside
 /// the node lock, clears owned PMC bits on live hardware (persisting any BAR0 failure into
-/// `e.lost`), and finishes close bookkeeping via `Entry::finish_close_locked`.
+/// `e.lost`), restores any saved PFIFO/PBDMA source enables, and finishes close bookkeeping via
+/// `Entry::finish_close_locked`.
 fn close_slot(
     pci: *mut c_void,
     abandoned: bool,
@@ -999,10 +1131,12 @@ fn close_slot(
     // SAFETY: `irq` was taken from `e.irq` above and `EventsLock` is not held.
     let closed = unsafe { close_irq_handle(irq, hardware_lost) };
 
-    let stats = {
+    let mut saved = ns::PfifoInterrupts::zeroed();
+    let (stats, restore_pfifo) = {
         let lock = EventsLock::acquire();
         // SAFETY: `lock` is held and `slot_idx < MAX_GP102`.
         let e = unsafe { entry_mut(&lock, slot_idx) };
+        let restore_pfifo = e.take_pfifo_saved(&mut saved);
         let (en_ns, en_st) = if !e.lost {
             let mut io = Io::new(pci);
             e.clear_owned(&mut io);
@@ -1027,7 +1161,7 @@ fn close_slot(
             fl |= flags::STALL_PARKED;
         }
         e.finish_close_locked(irq, closed);
-        CloseStats {
+        let stats = CloseStats {
             closed,
             irqs: e.irqs,
             posts: e.posts,
@@ -1040,8 +1174,13 @@ fn close_slot(
             skip_bar0,
             en_ns,
             en_st,
-        }
+        };
+        (stats, restore_pfifo && !skip_bar0)
     };
+    if restore_pfifo {
+        let mut io = Io::new(pci);
+        ns::restore_pfifo_interrupts(&mut io, &saved);
+    }
     Ok(Some(stats))
 }
 
@@ -1078,7 +1217,7 @@ pub(crate) fn stop(
     }
     ga10x_gsp::note(
         pci,
-        b"gp102 events: off (close rc, interrupts, posts, GR stall services)\0",
+        b"gp102 events: off (close rc, interrupts, posts, stall services)\0",
         stats.closed as u64,
         stats.irqs,
         stats.posts,
@@ -1154,7 +1293,8 @@ pub(crate) fn run_stall_thread_for_test(pci: *mut c_void, gpu: u32) {
         let idx = find_idx_locked(&lock, pci).unwrap();
         // SAFETY: `lock` is held and `idx < MAX_GP102`.
         let e = unsafe { entry_mut(&lock, idx) };
-        (e.gpu, e.on, e.stall_pending, e.owned_stall) = (gpu, true, true, 1 << 12);
+        (e.gpu, e.on, e.stall_pending, e.owned_stall) =
+            (gpu, true, true, (1 << 12) | ns::PFIFO_STALL_BIT);
         idx
     };
     // SAFETY: the fixture calls only switch the register window of the test; the slot is claimed and static.
@@ -1167,7 +1307,7 @@ pub(crate) fn run_stall_thread_for_test(pci: *mut c_void, gpu: u32) {
     }
 }
 
-/// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
+/// Rate-limited recheck of parked stall sources, called from the runtime kthread wake loop
 /// (`adapter_start.rs`). In stall-only mode no unrelated interrupt wakes `gp102_thread`, so a
 /// source parked after exhausted deferred retries would otherwise stay masked after clearing.
 pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
@@ -1275,22 +1415,31 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nv_rs_core::gpu::gp100_nonstall::{
+        PFIFO_CFG0, PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK, PFIFO_SCHEDULER_MASK,
+        PFIFO_SCHEDULER_REG,
+    };
+
+    const OWNED_STALL: u32 = (1 << 12) | ns::PFIFO_STALL_BIT;
 
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_pci_bdf_set(bus: u8, dev: u8, func: u8);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
         fn fixture_clock_advance(ns: u64);
         safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
         fn fixture_gp102_events_set(mask: u32);
         fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+        fn fixture_gp102_irq_prepare_masks(enable: bool);
         fn fixture_gp102_irq_close_rc_set(close_rc: i32);
         fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
         fn fixture_gp102_irq_callback_counts(unmasks: *mut u32, masks: *mut u32);
         fn fixture_gp102_irq_prepare_params(allowed: *mut u32, max_vectors: *mut u32);
         fn fixture_gp102_irq_close_lost_count() -> u32;
         fn fixture_gp102_irq_last_ctx() -> *mut c_void;
+        fn fixture_registry_msi_options(enable: u32, global: *const i8, per_device: *const i8);
         fn fixture_gp102_engine_events_set(rc: i32);
         fn fixture_gp102_engine_events_counts(
             posts: *mut u32,
@@ -1345,6 +1494,7 @@ mod tests {
             unsafe {
                 fixture_gp102_engine_events_set(0);
                 fixture_gp102_irq_mock(false, 0, 0, 0);
+                fixture_registry_msi_options(1, core::ptr::null(), core::ptr::null());
                 fixture_gp102_events_set(0);
                 fixture_gsp_read_fails_once(0, 0);
                 fixture_gsp_regs(false);
@@ -1370,6 +1520,78 @@ mod tests {
         io.wr(ns::PTOP_DEVICE_INFO + 20, enum_intr(22));
         io.wr(ns::PTOP_DEVICE_INFO + 24, 0);
         assert!(!io.failed);
+    }
+
+    #[test]
+    fn runtime_msi_claim_requires_an_enabled_event_bit_and_enable_msi() {
+        let f = TestFixture::new(17, 0, 0, 0, 0);
+        // SAFETY: single-threaded fixture configuration with static NUL-terminated strings.
+        unsafe {
+            fixture_pci_bdf_set(0, 0, 0);
+            fixture_gp102_events_set(0);
+            assert!(!claims_runtime_msi(f.pci));
+            fixture_gp102_events_set(mode::NONSTALL);
+            assert!(claims_runtime_msi(f.pci));
+            fixture_gp102_events_set(mode::GR_STALL);
+            assert!(claims_runtime_msi(f.pci));
+            fixture_registry_msi_options(0, core::ptr::null(), core::ptr::null());
+            assert!(!claims_runtime_msi(f.pci));
+            fixture_registry_msi_options(1, c"EnableMSI=0".as_ptr(), core::ptr::null());
+            assert!(!claims_runtime_msi(f.pci));
+            fixture_registry_msi_options(
+                1,
+                core::ptr::null(),
+                c"pci=0:0.0;EnableMSI=0".as_ptr(),
+            );
+            assert!(!claims_runtime_msi(f.pci));
+            fixture_registry_msi_options(
+                1,
+                c"EnableMSI=1".as_ptr(),
+                c"pci=0:0.0;EnableMSI=1".as_ptr(),
+            );
+            assert!(claims_runtime_msi(f.pci));
+            assert!(replaces_cold_irq_owner(f.pci));
+            fixture_gp102_events_set(mode::NONSTALL);
+            assert!(claims_runtime_msi(f.pci));
+            assert!(!replaces_cold_irq_owner(f.pci));
+            fixture_gp102_events_set(mode::GR_STALL);
+            assert!(replaces_cold_irq_owner(f.pci));
+            assert!(!claims_runtime_msi(core::ptr::null_mut()));
+            assert!(!replaces_cold_irq_owner(core::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn effective_enable_msi_gate_excludes_runtime_msi_request() {
+        for (enable, global, per_device) in [
+            (0u32, None, None),
+            (1, Some(c"EnableMSI=0"), None),
+            (1, None, Some(c"pci=0:0.0;EnableMSI=0")),
+        ] {
+            let f = TestFixture::new(17, mode::NONSTALL | mode::GR_STALL, 0, 0, 0);
+            program_valid_ptop(f.pci);
+            let global_ptr = global.map_or(core::ptr::null(), |s| s.as_ptr());
+            let per_device_ptr = per_device.map_or(core::ptr::null(), |s| s.as_ptr());
+            // SAFETY: single-threaded fixture configuration with static NUL-terminated strings.
+            unsafe {
+                fixture_registry_msi_options(enable, global_ptr, per_device_ptr);
+                let _ = crate::rmapi_engine::take_test_notes();
+            }
+            start(f.pci, &mut |op| op());
+            let mut prepares = 0;
+            let mut arms = 0;
+            let mut closes = 0;
+            // SAFETY: host fixture counters.
+            unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+            assert_eq!((prepares, arms, closes), (0, 0, 0));
+            let start_note = crate::rmapi_engine::take_test_notes()
+                .into_iter()
+                .filter(|&(code, _)| code == note::START)
+                .map(|(_, value)| value)
+                .last();
+            assert_eq!(start_note, Some(1), "EnableMSI excludes MSI: polling note");
+            drop(f);
+        }
     }
 
     #[test]
@@ -1413,7 +1635,7 @@ mod tests {
             Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_NONSTALL),
             (1 << 12) | (1 << 22)
         );
-        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), 1 << 12);
+        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), OWNED_STALL);
         Io::new(f.pci).wr(ns::PMC_INTR_NONSTALL, 1 << 12);
         Io::new(f.pci).wr(ns::GR_NONSTALL_STATUS, ns::NONSTALL_BIT);
         // SAFETY: Callback invocation on active `ctx`.
@@ -1448,6 +1670,160 @@ mod tests {
     }
 
     #[test]
+    fn gp102_events_enables_and_restores_pfifo_pbdma_sources_with_stall_service() {
+        let f = TestFixture::new(19, mode::NONSTALL | mode::GR_STALL, 0, 0, 0);
+        program_valid_ptop(f.pci);
+        {
+            let mut io = Io::new(f.pci);
+            io.wr(PFIFO_CFG0, 1);
+            io.wr(PFIFO_SCHEDULER_REG, 0x1111_2222);
+            io.wr(PFIFO_INTR_EN_0, 0x3333_4444);
+            io.wr(0x4_013c, 0xaaaa_bbbb);
+            io.wr(0x4_010c, 0xcccc_dddd);
+            io.wr(0x4_014c, 0xeeee_ffff);
+            // PBDMA 1 is outside the count: neither enabled nor restored.
+            io.wr(0x4_213c, 0x1212_3434);
+            io.wr(0x4_210c, 0x5656_7878);
+            io.wr(0x4_214c, 0x9a9a_bcbc);
+        }
+
+        start(f.pci, &mut |op| op());
+
+        let mut io = Io::new(f.pci);
+        assert_eq!(io.rd(ns::PMC_INTR_EN_SET_STALL), OWNED_STALL);
+        assert_eq!(io.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
+        assert_eq!(io.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
+        assert_eq!(io.rd(0x4_013c), 0xaaaa_bbbb & 0xffff_f7ff);
+        assert_eq!(io.rd(0x4_010c), 0xffff_f7ff);
+        assert_eq!(io.rd(0x4_014c), u32::MAX);
+        assert_eq!(io.rd(0x4_213c), 0x1212_3434);
+        assert_eq!(io.rd(0x4_210c), 0x5656_7878);
+        assert_eq!(io.rd(0x4_214c), 0x9a9a_bcbc);
+
+        assert_eq!(stop(f.pci, false, &mut |op| op()), Ok(()));
+        release_stopped(f.pci);
+        let mut io = Io::new(f.pci);
+        assert_eq!(io.rd(PFIFO_SCHEDULER_REG), 0x1111_2222);
+        assert_eq!(io.rd(PFIFO_INTR_EN_0), 0x3333_4444);
+        assert_eq!(io.rd(0x4_013c), 0xaaaa_bbbb);
+        assert_eq!(io.rd(0x4_010c), 0xcccc_dddd);
+        assert_eq!(io.rd(0x4_014c), 0xeeee_ffff);
+    }
+
+    #[test]
+    fn nonstall_only_mode_skips_the_events_vector_for_the_cold_owner() {
+        let f = TestFixture::new(20, mode::NONSTALL, 0, 0, 0);
+        program_valid_ptop(f.pci);
+        {
+            let mut io = Io::new(f.pci);
+            io.wr(PFIFO_INTR_EN_0, 0x1234_5678);
+            io.wr(ns::PMC_INTR_EN_STALL, 1 << 9);
+        }
+        let _ = crate::rmapi_engine::take_test_notes();
+        assert!(!start(f.pci, &mut |op| op()));
+        let mut prepares = 0;
+        let mut arms = 0;
+        let mut closes = 0;
+        // SAFETY: Host test fixture query.
+        unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+        assert_eq!(
+            (prepares, arms, closes),
+            (0, 0, 0),
+            "the cold IRQ owner keeps the single MSI vector"
+        );
+        let start_note = crate::rmapi_engine::take_test_notes()
+            .into_iter()
+            .filter(|&(code, _)| code == note::START)
+            .map(|(_, value)| value)
+            .last();
+        assert_eq!(
+            start_note,
+            Some(4),
+            "non-stall only leaves MSI to the cold owner"
+        );
+        assert!(!owns_enables(f.pci));
+        let mut io = Io::new(f.pci);
+        assert_eq!(io.rd(ns::PMC_INTR_EN_STALL), 1 << 9);
+        assert_eq!(io.rd(PFIFO_INTR_EN_0), 0x1234_5678);
+        assert_eq!(stop(f.pci, false, &mut |op| op()), Ok(()));
+        release_stopped(f.pci);
+        assert_eq!(Io::new(f.pci).rd(PFIFO_INTR_EN_0), 0x1234_5678);
+    }
+
+    #[test]
+    fn gp102_events_failed_start_clears_owned_pmc_enables_and_keeps_foreign() {
+        const GR_STALL_MASK: u32 = 1 << 12;
+        const OWNED_STALL: u32 = GR_STALL_MASK | ns::PFIFO_STALL_BIT;
+        const OWNED_NONSTALL: u32 = (1 << 12) | (1 << 22);
+        const FOREIGN_STALL: u32 = 1 << 9;
+        const FOREIGN_NONSTALL: u32 = 1 << 3;
+        for (prepare_rc, arm_rc) in [(ENODEV, 0), (0, ENODEV)] {
+            let f = TestFixture::new(8, mode::NONSTALL | mode::GR_STALL, prepare_rc, arm_rc, 0);
+            program_valid_ptop(f.pci);
+            {
+                let mut io = Io::new(f.pci);
+                io.wr(ns::PMC_INTR_EN_SET_STALL, OWNED_STALL | FOREIGN_STALL);
+                io.wr(
+                    ns::PMC_INTR_EN_SET_NONSTALL,
+                    OWNED_NONSTALL | FOREIGN_NONSTALL,
+                );
+                assert_eq!(io.rd(ns::PMC_INTR_EN_STALL), OWNED_STALL | FOREIGN_STALL);
+                assert_eq!(
+                    io.rd(ns::PMC_INTR_EN_NONSTALL),
+                    OWNED_NONSTALL | FOREIGN_NONSTALL
+                );
+            }
+            // Model production `nv_rs_irq_prepare_internal`, which calls `ops->mask` before
+            // allocating the vector.
+            // SAFETY: single-threaded fixture configuration.
+            unsafe { fixture_gp102_irq_prepare_masks(true) };
+            assert!(!start(f.pci, &mut |op| op()));
+            let mut io = Io::new(f.pci);
+            assert_eq!(
+                io.rd(ns::PMC_INTR_EN_STALL),
+                FOREIGN_STALL,
+                "a failed start must clear the stall bits it owns (prepare rc {prepare_rc}, arm rc {arm_rc})"
+            );
+            assert_eq!(
+                io.rd(ns::PMC_INTR_EN_NONSTALL),
+                FOREIGN_NONSTALL,
+                "a failed start must clear the non-stall bits it owns (prepare rc {prepare_rc}, arm rc {arm_rc})"
+            );
+            if arm_rc != 0 {
+                assert!(awaits_release(f.pci));
+                release_stopped(f.pci);
+            }
+            assert!(
+                !owns_enables(f.pci),
+                "a failed start must not keep the events slot"
+            );
+            let mut prepares = 0;
+            let mut arms = 0;
+            let mut closes = 0;
+            // SAFETY: Host test fixture query.
+            unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes) };
+            assert_eq!(prepares, 1);
+            assert_eq!(arms, u32::from(arm_rc != 0));
+            assert_eq!(closes, u32::from(arm_rc != 0));
+            drop(f);
+        }
+    }
+
+    #[test]
+    fn gp102_events_start_reports_whether_the_runtime_vector_is_armed() {
+        for (gpu, prepare_rc, arm_rc, armed) in [
+            (21, ENODEV, 0, false),
+            (22, 0, ENODEV, false),
+            (23, 0, 0, true),
+        ] {
+            let f = TestFixture::new(gpu, mode::NONSTALL | mode::GR_STALL, prepare_rc, arm_rc, 0);
+            program_valid_ptop(f.pci);
+            assert_eq!(start(f.pci, &mut |op| op()), armed);
+            drop(f);
+        }
+    }
+
+    #[test]
     fn gp102_events_ptop_failure_fails_closed_before_irq_prepare() {
         let f = TestFixture::new(3, mode::NONSTALL | mode::GR_STALL, 0, 0, 0);
         // Valid GR0 chain followed by an unterminated chain (CHAIN bit set, no terminating word)
@@ -1476,6 +1852,15 @@ mod tests {
     fn gp102_events_arm_failure_closes_and_awaits_release() {
         let f = TestFixture::new(5, mode::NONSTALL | mode::GR_STALL, 0, ENODEV, 0);
         program_valid_ptop(f.pci);
+        {
+            let mut io = Io::new(f.pci);
+            io.wr(PFIFO_CFG0, 1);
+            io.wr(PFIFO_SCHEDULER_REG, 0x1111_2222);
+            io.wr(PFIFO_INTR_EN_0, 0x3333_4444);
+            io.wr(0x4_013c, 0xaaaa_bbbb);
+            io.wr(0x4_010c, 0xcccc_dddd);
+            io.wr(0x4_014c, 0xeeee_ffff);
+        }
 
         start(f.pci, &mut |op| op());
 
@@ -1488,6 +1873,13 @@ mod tests {
         }
         assert_eq!((prepares, arms, closes), (1, 1, 1));
         assert!(awaits_release(f.pci));
+        // A failed arm restores the PFIFO/PBDMA source enables it programmed before arming.
+        let mut io = Io::new(f.pci);
+        assert_eq!(io.rd(PFIFO_SCHEDULER_REG), 0x1111_2222);
+        assert_eq!(io.rd(PFIFO_INTR_EN_0), 0x3333_4444);
+        assert_eq!(io.rd(0x4_013c), 0xaaaa_bbbb);
+        assert_eq!(io.rd(0x4_010c), 0xcccc_dddd);
+        assert_eq!(io.rd(0x4_014c), 0xeeee_ffff);
         release_stopped(f.pci);
         assert!(!awaits_release(f.pci));
     }
@@ -1586,7 +1978,7 @@ mod tests {
             let e = unsafe { ctx_entry_mut(&lock, ctx) };
             assert!(!e.stall_parked);
         }
-        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), 1 << 12);
+        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), OWNED_STALL);
 
         // Abandoned stop calls nv_rs_irq_close_lost (not nv_rs_irq_close) without touching BAR0.
         // SAFETY: Host test fixture BAR0 fault injection to prove stop(abandoned=true) skips BAR0.
@@ -1655,7 +2047,7 @@ mod tests {
             Io::new(f.pci).rd(ns::PMC_INTR_EN_CLEAR_NONSTALL),
             (1 << 12) | (1 << 22)
         );
-        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_CLEAR_STALL), 1 << 12);
+        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_CLEAR_STALL), OWNED_STALL);
 
         assert_eq!(stop(f.pci, false, &mut |op| op()), Ok(()));
         release_stopped(f.pci);
@@ -1663,7 +2055,7 @@ mod tests {
 
     #[test]
     fn gp102_events_retry_posts_deferred_slots_and_skips_stopped() {
-        let f = TestFixture::new(11, mode::NONSTALL, 0, 0, 0);
+        let f = TestFixture::new(11, mode::NONSTALL | mode::GR_STALL, 0, 0, 0);
         program_valid_ptop(f.pci);
 
         start(f.pci, &mut |op| op());
@@ -1826,7 +2218,7 @@ mod tests {
             assert!(!e.stall_deferred);
             assert!(!e.stall_parked);
         }
-        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), 1 << 12);
+        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_SET_STALL), OWNED_STALL);
 
         assert_eq!(stop(f.pci, false, &mut |op| op()), Ok(()));
         release_stopped(f.pci);
@@ -2087,7 +2479,7 @@ mod tests {
 
         // SAFETY: Host test fixture query.
         assert_eq!(unsafe { fixture_ga10x_errors() }, err_before + 1);
-        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_CLEAR_STALL), 1 << 12);
+        assert_eq!(Io::new(f.pci).rd(ns::PMC_INTR_EN_CLEAR_STALL), OWNED_STALL);
         {
             let lock = EventsLock::acquire();
             // SAFETY: `ctx` is live and `lock` is held.

@@ -55,10 +55,7 @@ pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 /// The non-stall bit of the GR and LCE status registers.
 pub const NONSTALL_BIT: u32 = 2;
-/// `NV_PMC_INTR(0)` PFIFO bit (`NV_PMC_INTR_0_PFIFO`), also bit 8 of the stall enable/status bank.
-/// It rolls up `NV_PFIFO_INTR_0`, including PBDMA `DEVICE` traps (`NV_PPBDMA_INTR_0_DEVICE`): a
-/// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
-pub const PFIFO_STALL_BIT: u32 = 1 << 8;
+pub use crate::gpu::intr_routing::PFIFO_STALL_BIT;
 /// `NV_PFIFO_INTR_0` (`0x2100`), `NV_PFIFO_INTR_EN_0` (`0x2140`) and
 /// `NV_PFIFO_CFG0` (`0x2004`, low byte = `NUM_PBDMA`, the same word the FIFO load reads as
 /// `pbdma_count`). Not `0x204`, which is the separate PBDMA enable-mask register. The signed
@@ -200,16 +197,6 @@ pub mod note {
 use super::bar0_poll::is_pri_fault_word;
 pub use crate::gpu::intr_routing::{flags, pack_seen, rate_tick, PtopError, Routing};
 
-impl Routing {
-    /// The PMC stall bits that GP100 services from the IRQ thread: the GR bit decoded from PTOP and the
-    /// fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA device-method traps
-    /// (`NV_PPBDMA_INTR_0_DEVICE`), which stall a GL channel until the host clears the
-    /// `NV_PPBDMA_METHOD` slots.
-    pub fn stall_mask(&self) -> u32 {
-        self.gr_stall_mask() | PFIFO_STALL_BIT
-    }
-}
-
 /// BAR0 access usable in hard-IRQ context.
 pub trait Bar0 {
     fn rd(&mut self, offset: u32) -> u32;
@@ -250,8 +237,8 @@ impl PfifoInterrupts {
     }
 }
 
-/// P100 (GP100) signed runtime: enable the PFIFO/PBDMA interrupt sources the boot path left
-/// unprogrammed. That path never runs the RM FIFO StateLoad (`_nv028308rm`), so
+/// Signed Pascal runtime (GP100/GP102): enable the PFIFO/PBDMA interrupt sources the boot path
+/// left unprogrammed. That path never runs the RM FIFO StateLoad (`_nv028308rm`), so
 /// `NV_PFIFO_INTR_EN_0` (`0x2140`), the scheduler mask (`0x2528`) and the PBDMA interrupt
 /// enables (`0x4010c`, `0x4014c`) keep their reset values; without them `NV_PFIFO_INTR_0`
 /// (`0x2100`) never raises its PMC bit (`NV_PMC_INTR_0_PFIFO`, bit 8), whatever the PMC stall
