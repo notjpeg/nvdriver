@@ -920,8 +920,8 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         return false;
     }
     if want & mode::GR_STALL == 0 {
-        // Non-stall-only mode leaves the Pascal cold IRQ owner on the function's single MSI
-        // vector. Requesting a second MSI here would make Linux warn that MSI is already
+        // Stock divergence SD-5577: non-stall-only mode leaves the Pascal cold IRQ owner on the
+        // function's single MSI vector. Requesting a second MSI here would make Linux warn that MSI is already
         // enabled and fail the allocation with -EINVAL, so skip the events vector entirely.
         // SAFETY: `pci` is a live PCI adapter handle.
         unsafe { nv_rs_bringup_note(pci, note::START, 4) };
@@ -1041,9 +1041,10 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         unsafe { entry_mut(&lock, slot_idx) }.irq = irq;
     }
 
-    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
-    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8). The
-    // saved configuration is restored at close or on a failed arm; pending status stays.
+    // Stock divergence SD-5577: the signed Pascal runtime does not run the RM FIFO StateLoad, so
+    // enable the PFIFO and PBDMA interrupt sources here so `NV_PFIFO_INTR_0` can raise
+    // `NV_PMC_INTR_0_PFIFO` (bit 8). The saved configuration is restored at close or on a failed
+    // arm; pending status stays.
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
         let mut saved = ns::PfifoInterrupts::zeroed();
         let _ = ns::enable_pfifo_interrupts(&mut io, &mut saved);

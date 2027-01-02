@@ -4320,6 +4320,7 @@ where
 /// `PFIFO | PGRAPH` stall bank and non-stall sources (`gp102_events::replaces_cold_irq_owner`).
 /// Two owners cannot both enable MSI on the same function: Linux warns when MSI is already
 /// enabled and refuses the second allocation with -EINVAL.
+/// Stock divergence SD-5577: stock registers the Pascal cold owner on every GP102 activation.
 #[cfg(not(nv_rs_edu_guest))]
 fn pascal_cold_irq_registration_required(
     profile_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
@@ -4960,7 +4961,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 register_pascal_cold_irq(lease, pci)?
             } else {
                 if profile.id == ChipId::Gp102 {
-                    // `gp102_events` replaces the Pascal cold IRQ owner for this activation.
+                    // Stock divergence SD-5577: `gp102_events` replaces the Pascal cold IRQ owner
+                    // for this activation.
                     // Mask every PMC enable bank first, as the skipped registration does, so a
                     // foreign enable cannot fire before `gp102_events::start` arms its own.
                     mask_all_for_gp102_events_owner(lease, pci)?;
