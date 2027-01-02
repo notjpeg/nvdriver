@@ -37,7 +37,12 @@
 //!
 //! Readiness is never claimed for a caller that needs the VOLT/THERM/CLK board tables uploaded
 //! before a move: the byte-exact P100 table encoders are not proven in this tree, so
-//! [`readiness`] refuses [`TableSetup::Required`] with [`NotReady::TableEncoders`].
+//! [`readiness`] refuses [`TableSetup::Required`] with [`NotReady::TableEncoders`]. The signed
+//! P100 start leaves only the PMU firmware and the graphics bootstraps running: the stock
+//! `VOLT`/`CLK` board-object SETs and `VOLT_LOAD`/`CLK_LOAD` requests ([`TableSetup::Required`])
+//! have not run, so a direct `VOLT_RAIL_GET_VOLTAGE` or `CLK_MEASURE` is not served there. The
+//! kernel plan therefore asks for `TableSetup::Required`; `TableSetup::None` is for a PMU whose
+//! board tables another path already loaded.
 
 use super::{
     gp100_clock_plan::{ClockPlan, Refused as ClockPlanRefused, CLOCKS},
@@ -58,6 +63,7 @@ use super::{
         FUNC_VOLT_RAIL_GET_VOLTAGE,
     },
 };
+use nv_rs_abi::NvStatus;
 
 /// The card's own VBIOS tables parsed for a move: the clock plan, the voltage tables and the VFE
 /// table.
@@ -274,6 +280,14 @@ pub enum SnapshotError {
     NotReady,
     /// The request did not answer cleanly. The session's post-start failure policy applies.
     Reply(BootRequest),
+    /// The PMU answered with a clean reply that refused the request (a non-OK status or a
+    /// nonzero firmware status byte). The frame was valid and the transport and session stay
+    /// usable; no request follows in this snapshot.
+    Refused {
+        request: BootRequest,
+        status: NvStatus,
+        firmware: u8,
+    },
     /// The rail reply was zero or a voltage the regulator cannot make.
     Rail { rail: u8, uv: u32 },
     /// The clock reply did not echo its domain, or was zero.
@@ -306,9 +320,32 @@ impl Boot {
     }
 }
 
+/// Sends one read-only snapshot request and requires a clean reply. A transport, framing,
+/// timeout or voltage failure marks the session through [`PostStart::call_reply`]; a clean
+/// firmware refusal is returned as [`SnapshotError::Refused`] and leaves the session and
+/// transport usable.
+fn snapshot_reply<H: Host>(
+    post: &mut PostStart<'_, '_>,
+    host: &mut H,
+    request: &mut [u8],
+    which: BootRequest,
+) -> Result<(), SnapshotError> {
+    match post.call_reply(host, request, 0) {
+        Ok((status, firmware)) if status == NvStatus::OK && firmware == 0 => Ok(()),
+        Ok((status, firmware)) => Err(SnapshotError::Refused {
+            request: which,
+            status,
+            firmware,
+        }),
+        Err(_) => Err(SnapshotError::Reply(which)),
+    }
+}
+
 /// Reads the boot snapshot through a read-only handle: both rails (`VOLT_RAIL_GET_VOLTAGE`), then
 /// the four report clocks (`CLK_MEASURE`). No write is sent, and the read-only handle keeps the
-/// strict host voltage baseline on every request. The first failed request stops the sequence.
+/// strict host voltage baseline on every request. The first failed request stops the sequence;
+/// a clean firmware refusal leaves the session usable, while a transport, framing, timeout or
+/// voltage failure fails it closed as [`PostStart::call_reply`] does.
 pub fn read_boot_snapshot<H: Host>(
     session: &mut Session,
     transport: &mut Transport,
@@ -321,8 +358,7 @@ pub fn read_boot_snapshot<H: Host>(
     for (rail, slot) in rails_uv.iter_mut().enumerate() {
         let rail = rail as u8;
         let mut request = build_volt_rail_get_voltage_rpc(rail);
-        post.call(host, &mut request, 0)
-            .map_err(|_| SnapshotError::Reply(BootRequest::Rail(rail)))?;
+        snapshot_reply(&mut post, host, &mut request, BootRequest::Rail(rail))?;
         let uv = parse_volt_rail_get_voltage_reply(&request);
         if uv == 0 {
             return Err(SnapshotError::Rail { rail, uv });
@@ -335,8 +371,12 @@ pub fn read_boot_snapshot<H: Host>(
         let Some(mut request) = build_clk_measure_rpc(domain) else {
             return Err(SnapshotError::ClockReply { index });
         };
-        post.call(host, &mut request, 0)
-            .map_err(|_| SnapshotError::Reply(BootRequest::Clock(index as usize)))?;
+        snapshot_reply(
+            &mut post,
+            host,
+            &mut request,
+            BootRequest::Clock(index as usize),
+        )?;
         let Some(khz) = parse_clk_measure_reply(&request, domain) else {
             return Err(SnapshotError::ClockReply { index });
         };
@@ -885,12 +925,16 @@ pub fn restore_card_boot_parts<H: Host>(
     let snapshot = match read_boot_snapshot(session, transport, host) {
         Ok(snapshot) => snapshot,
         Err(SnapshotError::NotReady) => return Restore::NotReady,
-        Err(SnapshotError::Reply(BootRequest::Rail(_))) => {
-            return Restore::Failed(MoveError::Reply(FUNC_VOLT_RAIL_GET_VOLTAGE))
-        }
-        Err(SnapshotError::Reply(BootRequest::Clock(_))) => {
-            return Restore::Failed(MoveError::Reply(gp100_operating_point::FUNC_CLK_MEASURE))
-        }
+        Err(SnapshotError::Reply(BootRequest::Rail(_)))
+        | Err(SnapshotError::Refused {
+            request: BootRequest::Rail(_),
+            ..
+        }) => return Restore::Failed(MoveError::Reply(FUNC_VOLT_RAIL_GET_VOLTAGE)),
+        Err(SnapshotError::Reply(BootRequest::Clock(_)))
+        | Err(SnapshotError::Refused {
+            request: BootRequest::Clock(_),
+            ..
+        }) => return Restore::Failed(MoveError::Reply(gp100_operating_point::FUNC_CLK_MEASURE)),
         Err(_) => return Restore::Failed(MoveError::NotReached),
     };
     let current = match boot_from_snapshot(plan, rails, snapshot) {
@@ -1599,6 +1643,91 @@ mod tests {
             assert!(!transport.is_ready());
             finish(card, session, unload, transport);
         });
+    }
+
+    #[test]
+    fn a_clean_pmu_refusal_of_the_boot_snapshot_leaves_the_session_usable() {
+        for (wrong, request, status, firmware, sent) in [
+            (
+                Wrong::Refuses(3),
+                BootRequest::Rail(0),
+                NvStatus(0x56),
+                1,
+                1,
+            ),
+            (
+                Wrong::FwStatus(0x30, 3),
+                BootRequest::Rail(0),
+                NvStatus(0x14),
+                0x30,
+                1,
+            ),
+            (
+                Wrong::Refuses(4),
+                BootRequest::Rail(1),
+                NvStatus(0x56),
+                1,
+                2,
+            ),
+            (
+                Wrong::Refuses(5),
+                BootRequest::Clock(0),
+                NvStatus(0x56),
+                1,
+                3,
+            ),
+        ] {
+            let mut card = Card::with(wrong);
+            with_start_keeping(&mut card, |card, session, unload, transport, result| {
+                assert!(result.is_ok(), "{wrong:?}");
+                let started = card.requests.len();
+                assert_eq!(
+                    read_boot_snapshot(session, transport, card),
+                    Err(SnapshotError::Refused {
+                        request,
+                        status,
+                        firmware,
+                    }),
+                    "{wrong:?}"
+                );
+                assert_eq!(card.requests.len(), started + sent, "{wrong:?}");
+                assert!(session.pmu_runs(), "{wrong:?}");
+                assert!(
+                    !session.distrusted() && !session.unreadable() && !session.voltage_changed(),
+                    "{wrong:?}"
+                );
+                assert!(transport.is_ready(), "{wrong:?}");
+                assert!(session.post_start(transport).is_ok(), "{wrong:?}");
+                finish(card, session, unload, transport);
+            });
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_failed_boot_snapshot_reply_fails_closed() {
+        for wrong in [
+            Wrong::Short(3),
+            Wrong::Irregular(3),
+            Wrong::Halts(3),
+            Wrong::Event(3),
+            Wrong::TrailingRefused(3),
+        ] {
+            let mut card = Card::with(wrong);
+            with_start_keeping(&mut card, |card, session, unload, transport, result| {
+                assert!(result.is_ok(), "{wrong:?}");
+                let started = card.requests.len();
+                assert_eq!(
+                    read_boot_snapshot(session, transport, card),
+                    Err(SnapshotError::Reply(BootRequest::Rail(0))),
+                    "{wrong:?}"
+                );
+                assert_eq!(card.requests.len(), started + 1, "{wrong:?}");
+                assert!(session.distrusted() && !session.pmu_runs(), "{wrong:?}");
+                assert!(!transport.is_ready(), "{wrong:?}");
+                assert!(session.post_start(transport).is_err(), "{wrong:?}");
+                finish(card, session, unload, transport);
+            });
+        }
     }
 
     #[test]

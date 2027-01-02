@@ -5436,7 +5436,8 @@ fn start_gp100_pmu_survey(
 /// Starts the P100 clock plan when `gp100_plan` admits the board (`2` auto: exact Tesla P100
 /// PCIe 16 GB `10de:15f8` only; `1` force: the historical `15f8` check; `0` off: never), a signed
 /// session runs, the card's VBIOS tables parse and the guarded move path is ready
-/// (`TableSetup::None` direct RPC path). Always publishes the runtime status to `GpuFacts` (off
+/// (`TableSetup::Required`; refused while the board-table encoders are unproven). Always
+/// publishes the runtime status to `GpuFacts` (off
 /// or refused: `ready` false, so the controls and `has_power_governor` stay refused). A refusal
 /// is recorded as note `4c470029` and does not fail the open; no write is sent and no register or
 /// PMU state changes.

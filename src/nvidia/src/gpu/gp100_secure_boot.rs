@@ -660,8 +660,9 @@ impl PostStart<'_, '_> {
 
     /// Sends one read-only request and returns its reply status and firmware status byte for
     /// callers that classify firmware-level refusals (for example a sensor NACK). Transport,
-    /// framing, timeout and voltage failures mark the session and stop the PMU firmware as
-    /// [`Self::call`] does; a clean non-`OK` firmware status is left to the caller.
+    /// framing, timeout and voltage failures shut the transport down, mark the session and stop
+    /// the PMU firmware as [`Self::call`] does; a clean non-`OK` firmware status is left to the
+    /// caller.
     #[inline(never)]
     pub(crate) fn call_reply<H: Host>(
         &mut self,
@@ -681,6 +682,7 @@ impl PostStart<'_, '_> {
         match result {
             Ok(reply) => Ok(reply),
             Err(error) => {
+                self.transport.shut_down();
                 self.session.post_start_failed(host, error, stopped);
                 Err(error)
             }

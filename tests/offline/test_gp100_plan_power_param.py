@@ -107,7 +107,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
         self.assertIn("`gp100_idle_s=0`", docs)
         self.assertIn("`gp100_pwr_cap=0`", docs)
         self.assertIn("read-only `0400`", docs)
-        self.assertIn("TableSetup::None", docs)
+        self.assertIn("TableSetup::Required", docs)
         self.assertIn("not yet been validated", docs)
         divergences = DIVERGENCES.read_text(encoding="utf-8")
         self.assertIn("gp100_plan=2", divergences)
@@ -344,7 +344,7 @@ class Gp100PlanPowerParamTests(unittest.TestCase):
 
         plan_kernel = PLAN.read_text(encoding="utf-8")
         self.assertIn("PLAN_PROM_BYTES: usize = 0x2_0000", plan_kernel)
-        self.assertIn("TableSetup::None", plan_kernel)
+        self.assertIn("TableSetup::Required", plan_kernel)
         self.assertIn("parse_into(&gp100rom)", plan_kernel)
         self.assertIn("plan_from_parsed(", plan_kernel)
         self.assertIn("transport_ready", plan_kernel)

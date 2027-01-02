@@ -866,10 +866,10 @@ impl SignedGr {
     }
 
     /// Enables the P100 clock plan over the running signed session: parses the card's
-    /// own VBIOS tables from `rom`, checks the guarded move readiness (`TableSetup::None`), reads
-    /// the boot point through the read-only post-start handle and validates it against the
-    /// card's voltage/VFE tables at `temperature`. Sends no write. On refusal nothing is kept and
-    /// no register or PMU state changes.
+    /// own VBIOS tables from `rom`, checks the guarded move readiness (`TableSetup::Required`,
+    /// refused until the board-table encoders exist), reads the boot point through the read-only
+    /// post-start handle and validates it against the card's voltage/VFE tables at `temperature`.
+    /// Sends no write. On refusal nothing is kept and no register or PMU state changes.
     #[inline(never)]
     pub(super) fn enable_plan(
         &mut self,

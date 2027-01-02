@@ -1090,6 +1090,28 @@ fn idle_look_reads_the_engine_state_and_the_activity_epoch() {
 }
 
 #[test]
+fn plan_refusal_codes_cover_a_clean_boot_snapshot_refusal() {
+    assert_eq!(PlanRefusal::Readiness(4).code(), 0x0204);
+    assert_eq!(
+        snapshot_refusal(SnapshotError::Refused {
+            request: nv_rs_core::gpu::gp100_clock_move::BootRequest::Rail(0),
+            status: NvStatus(0x56),
+            firmware: 1,
+        }),
+        PlanRefusal::Snapshot(8)
+    );
+    assert_eq!(PlanRefusal::Snapshot(8).code(), 0x0308);
+    assert_eq!(
+        snapshot_refusal(SnapshotError::Refused {
+            request: nv_rs_core::gpu::gp100_clock_move::BootRequest::Clock(0),
+            status: NvStatus(0x56),
+            firmware: 1,
+        }),
+        PlanRefusal::Snapshot(8)
+    );
+}
+
+#[test]
 fn plan_state_and_hold_stay_small() {
     // The kernel stack gate (make modules) bounds every kernel function's stack; `Hold` is a
     // local in `Plan::new` and is copied into `PlanState`.

@@ -16,11 +16,13 @@
 //! Readiness is not a chip test. [`State::plan_ready`] needs the parameter on, a running
 //! signed session whose retained transport and guarded move path are ready, the card's parsed
 //! VBIOS tables, the boot point held on one of the plan's rungs and no session/guard distrust.
-//! A caller that needs the unproven VOLT/THERM/CLK board-table encoders is refused by
-//! `gp100_clock_move::readiness` (`TableSetup::Required`); only the direct RPC path
-//! (`TableSetup::None`) is used. Hardware validation has not been done on a P100 with this path:
-//! `gp100_plan` on (`2` auto on exact `10de:15f8` by default, or `1` force) is the explicit gate
-//! until it is.
+//! The signed P100 start has not loaded the VOLT/CLK board tables or sent `VOLT_LOAD`, so the
+//! plan asks `gp100_clock_move::readiness` for `TableSetup::Required`; the unproven
+//! VOLT/THERM/CLK board-table encoders refuse it with `NotReady::TableEncoders` before any
+//! `VOLT_RAIL_GET_VOLTAGE` or `CLK_MEASURE` RPC. The direct RPC path (`TableSetup::None`) is for
+//! a PMU whose board tables another path already loaded. Hardware validation has not been done
+//! on a P100 with this path: `gp100_plan` on (`2` auto on exact `10de:15f8` by default, or `1`
+//! force) is the explicit gate until it is.
 //!
 //! Moves change only the plan's four-clock rung and validate every target with
 //! `gp100_rail_target`. With `gp100_plan_rails=0` (default) a move holds the measured boot rail
@@ -118,7 +120,7 @@ pub struct RuntimeStatus {
     /// The `gp100_plan` module parameter is on and admits this board.
     pub enabled: bool,
     /// The signed session, retained transport, parsed VBIOS tables and guarded move path are
-    /// ready (and `TableSetup::None` is the only table path used).
+    /// ready (the board-table setup `TableSetup::Required` has run).
     pub ready: bool,
     /// The `gp100_pwr_cap` module parameter is on.
     pub pwr_cap: bool,

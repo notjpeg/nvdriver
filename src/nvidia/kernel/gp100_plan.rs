@@ -5,8 +5,11 @@
 //! The runtime side of [`nv_rs_core::gpu::gp100_plan`]: it holds the card's own VBIOS tables
 //! parsed from a bounded PROM copy, reads the boot point through the signed session's read-only
 //! post-start handle, and drives `gp100_clock_move` for at most one checked move per hold tick.
-//! Readiness uses the direct VOLT/CLK RPC path (`TableSetup::None`) and refuses any caller that
-//! would need the unproven VOLT/THERM/CLK board-table encoders (`TableSetup::Required`).
+//! Readiness asks for the board-table setup (`TableSetup::Required`) and refuses while the
+//! unproven VOLT/THERM/CLK board-table encoders are missing: the signed P100 start leaves only
+//! the PMU firmware and graphics bootstraps running, so the board tables and `VOLT_LOAD` the
+//! stock `VOLT_RAIL_GET_VOLTAGE` read depends on have not been sent, and no direct rail read is
+//! sent to the unloaded unit.
 //!
 //! An enabled plan (`gp100_plan` on: `2` auto on exact `10de:15f8` by default, or `1` force)
 //! validates its boot point and every move target against the
@@ -130,7 +133,8 @@ pub(crate) enum PlanRefusal {
     /// 4 table encoders (unproven board-table uploads).
     Readiness(u8),
     /// The boot snapshot or its validation was refused: 1 not ready, 2 reply, 3 rail, 4 clock
-    /// reply, 5 clock mismatch, 6 rail-target validation, 7 live fuse read of the VFE variables.
+    /// reply, 5 clock mismatch, 6 rail-target validation, 7 live fuse read of the VFE variables,
+    /// 8 clean firmware refusal of a boot snapshot request.
     Snapshot(u8),
     /// The die temperature did not read in 1..=125 C.
     Temperature,
@@ -155,6 +159,7 @@ fn snapshot_refusal(error: SnapshotError) -> PlanRefusal {
     match error {
         SnapshotError::NotReady => PlanRefusal::Snapshot(1),
         SnapshotError::Reply(_) => PlanRefusal::Snapshot(2),
+        SnapshotError::Refused { .. } => PlanRefusal::Snapshot(8),
         SnapshotError::Rail { .. } => PlanRefusal::Snapshot(3),
         SnapshotError::ClockReply { .. } => PlanRefusal::Snapshot(4),
         SnapshotError::Clock { .. } => PlanRefusal::Snapshot(5),
@@ -290,8 +295,9 @@ impl PlanState {
 
 impl Plan {
     /// Parses the card's VBIOS tables (the large tables on heap storage), checks the guarded
-    /// move readiness (`TableSetup::None`), reads the boot point through the read-only post-start
-    /// handle and validates it against the card's own voltage/VFE tables. Sends no write.
+    /// move readiness (`TableSetup::Required`; refused while the board-table encoders are
+    /// unproven, before any RPC), reads the boot point through the read-only post-start handle
+    /// and validates it against the card's own voltage/VFE tables. Sends no write.
     #[inline(never)]
     pub(crate) fn new<H: Host>(
         rom: &[u8],
@@ -332,7 +338,7 @@ impl Plan {
                 TableRefusal::ClockPlan(_) => PlanRefusal::Tables(2),
                 TableRefusal::VoltageDevice(_) => PlanRefusal::Tables(3),
             })?;
-        gp100_clock_move::readiness_parts(session, transport, TableSetup::None).map_err(
+        gp100_clock_move::readiness_parts(session, transport, TableSetup::Required).map_err(
             |refusal| {
                 PlanRefusal::Readiness(match refusal {
                     NotReady::SignedSession => 1,

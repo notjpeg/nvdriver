@@ -2597,6 +2597,29 @@ mod tests {
     }
 
     #[test]
+    fn volt_rail_get_voltage_rpc_and_reply_match_recorded_p100_layout() {
+        // Recorded stock P100 index #21/#22: unit 0x0e, function 0x04, 0x18 bytes, rail at
+        // +0x14; the reply carries the 32-bit little-endian microvolts at +0x10.
+        let rpc0 = build_volt_rail_get_voltage_rpc(0);
+        assert_eq!(rpc0.len(), RPC_SIZE_VOLT_RAIL_GET_VOLTAGE);
+        assert_eq!(
+            (rpc0[0], rpc0[1], rpc0[2]),
+            (0, UNIT_VOLT, FUNC_VOLT_RAIL_GET_VOLTAGE)
+        );
+        assert_eq!(rpc0[0x14], 0);
+        let rpc1 = build_volt_rail_get_voltage_rpc(1);
+        assert_eq!(rpc1[0x14], 1);
+
+        // Real-shaped reply fixture: clean status byte and recorded P100 boot readback values.
+        let mut reply = [0u8; RPC_SIZE_VOLT_RAIL_GET_VOLTAGE];
+        assert_eq!(reply[5], 0);
+        le::set::u32(&mut reply, 0x10, 687_500);
+        assert_eq!(parse_volt_rail_get_voltage_reply(&reply), 687_500);
+        le::set::u32(&mut reply, 0x10, 693_750);
+        assert_eq!(parse_volt_rail_get_voltage_reply(&reply), 693_750);
+    }
+
+    #[test]
     fn bit_p_perf_table_parser_and_vf_init_sequence_match_580_rea() {
         let mut token = [0u8; 0x64];
         token[0x28..0x2c].copy_from_slice(&0x1000u32.to_le_bytes());
