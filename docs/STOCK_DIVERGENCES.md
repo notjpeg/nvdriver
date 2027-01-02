@@ -461,11 +461,12 @@ Existing entries keep their original numbers.
   `TableSetup::Required` and by default is refused before any VOLT/CLK RPC: the signed start has
   not sent the stock VOLT/CLK group SETs or `VOLT_LOAD` that `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE`
   depend on. The opt-in `gp100_volt_upload=1` experiment uploads the proven PERF `#1..#4` and VOLT
-  `#17..#19` super-surface SETs plus `#20 VOLT_LOAD` through the signed session's guarded write
-  handle (skipping the unproven `#16` PMU GPIO pin table, with no THERM/CLK table SET and no clock
-  or voltage register write); only after that upload succeeds does `TableSetup::Required` readiness
-  proceed to the boot snapshot read, and any upload error refuses plan readiness fail-closed with
-  notes `4c47002e` and `4c470029` high byte `06` (experimental, not production validated). A clean
+  `#17..#19` super-surface SETs, the `#16` PMU GPIO pin-table RPC and `#20 VOLT_LOAD` through the
+  signed session's guarded write handle (no THERM/CLK table SET and no clock or voltage register
+  write); only after that upload succeeds does `TableSetup::Required` readiness proceed to the boot
+  snapshot read (whose clock reply still needs the CLK tables), and any upload error refuses plan
+  readiness fail-closed with notes `4c47002e` and `4c470029` high byte `06` (experimental, not
+  production validated). A clean
   firmware refusal of a boot snapshot
   request leaves the shared transport and board-power poller running; by default the measured boot
   rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each

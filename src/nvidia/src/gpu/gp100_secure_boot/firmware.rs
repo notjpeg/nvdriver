@@ -519,6 +519,9 @@ pub(super) fn check_read_only(request: &[u8]) -> Result<(), Error> {
 /// `RM_PMU_UNIT_PERF` and `RM_PMU_UNIT_PMGR` board-object units of the table groups.
 const UNIT_PERF: u8 = 0x13;
 const UNIT_PMGR: u8 = 0x18;
+/// `PMGR` GPIO pin-table RPC (`#16`): fixed `0xd4`-byte body.
+const FUNC_PMGR_GPIO_PIN_TABLE: u8 = 0x04;
+const PMGR_GPIO_PIN_TABLE_BYTES: usize = 0xd4;
 /// `RM_PMU_UNIT_CLK` clock requests, as in `gp100_operating_point`.
 const FUNC_CLK_LOAD: u8 = 0x0a;
 const FUNC_CLK_SET: u8 = 0x0b;
@@ -630,6 +633,11 @@ pub(super) fn check_write_request(request: &[u8]) -> Result<Follow, Error> {
             Ok(Follow::Sanity(parse_volt_rails(request)?))
         }
         (UNIT_VOLT, FUNC_VOLT_LOAD) if request.len() == RPC_SIZE_VOLT_LOAD => Ok(Follow::None),
+        (UNIT_PMGR, FUNC_PMGR_GPIO_PIN_TABLE)
+            if request.len() == PMGR_GPIO_PIN_TABLE_BYTES && request[3] == 0 && request[4] == 0 =>
+        {
+            Ok(Follow::None)
+        }
         (UNIT_VOLT, FUNC_VOLT_RAIL_GET_VOLTAGE)
             if request.len() == RPC_SIZE_VOLT_RAIL_GET_VOLTAGE =>
         {

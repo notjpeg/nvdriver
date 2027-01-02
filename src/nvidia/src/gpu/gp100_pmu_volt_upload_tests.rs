@@ -73,22 +73,26 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                 let (expected_unit, expected_function, expected_class) = expected_step(stock);
                 assert_eq!(*unit, expected_unit, "stock #{stock} unit");
                 assert_eq!(*function, expected_function, "stock #{stock} function");
-                if stock == 20 {
-                    assert_eq!(*parameter, 0, "VOLT_LOAD has no class");
-                } else {
+                if let Some(expected_class) = expected_class {
                     assert_eq!(
                         *parameter & 0xff,
-                        u32::from(expected_class.unwrap()),
+                        u32::from(expected_class),
                         "stock #{stock} class"
                     );
+                } else if stock == GPIO_PIN_STOCK {
+                    assert_eq!(*parameter & 0xff, 0x20, "stock #16 pin count");
+                } else {
+                    assert_eq!(*parameter, 0, "stock #{stock} has no class");
                 }
             }
-            // The unproven #16 PMU GPIO pin table, THERM (#23..#29) and CLK
-            // (#30..#37) groups are not sent.
-            assert!(!requests.iter().any(|(unit, ..)| *unit == 0x18));
+            // #16 is sent once; THERM (#23..#29) and CLK (#30..#37) are not.
+            assert_eq!(
+                requests.iter().filter(|(unit, ..)| *unit == 0x18).count(),
+                1
+            );
             assert!(!requests.iter().any(|(unit, ..)| *unit == 0x14));
             assert!(!requests.iter().any(|(unit, ..)| *unit == 0x0d));
-            assert!(!STEPS.contains(&SKIPPED_STOCK));
+            assert!(STEPS.contains(&GPIO_PIN_STOCK));
             let mut readiness = P100UploadReadiness::new();
             for stock in 1..=4u8 {
                 assert_eq!(readiness.mark(stock), Ok(()));
@@ -97,11 +101,13 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                 readiness.ready_for(17),
                 Err(gp100_pmu_upload::Refusal::NotReady(
                     gp100_pmu_upload::NotReady::UploadStep(gp100_pmu_upload::UploadStep::new(
-                        SKIPPED_STOCK
+                        GPIO_PIN_STOCK
                     ))
                 )),
                 "the production plan still requires #16"
             );
+            assert_eq!(readiness.mark(GPIO_PIN_STOCK), Ok(()));
+            assert_eq!(readiness.ready_for(17), Ok(()));
 
             // The surfaces hold the exact encoder output for every SET step.
             for stock in [1u8, 2, 3, 4] {

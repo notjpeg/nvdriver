@@ -6,8 +6,9 @@
 //! caller. [`live_emit`] always refuses (`NotWired` for proven payloads,
 //! `UnprovenEncoder` for unproven or observed-only payloads/bodies) and never
 //! writes to its sink; [`emit_set_payload`] forwards only the proven
-//! PERF/PMGR VBIOS encoders (#1..#9) and refuses every other request without
-//! writing.
+//! PERF/PMGR VBIOS encoders (#1..#9); the `#16` GPIO pin-table body is
+//! encoded by [`gp100_voltage::encode_gpio_pin_table`](super::gp100_voltage::encode_gpio_pin_table)
+//! in the guarded experiment, and every other request refuses without writing.
 //!
 //! Evidence:
 //! - `[O]`/`[A]` the 41-request stock order (#1..#42 without the never-sent
@@ -32,10 +33,10 @@
 //!   parsed voltage tables and keeps refusing them.
 //! - `[U]` no THERM/CLK/class-6/class-5 payload encoder is proven on P100;
 //!   THERM classes 0x24/0x25 have no layout at all. The extra requests
-//!   #10..#13/#15/#16 are observed only; #16 is the prerequisite of #20
-//!   `VOLT_LOAD` and its body is not proven, so the guarded experiment skips
-//!   it. PMGR #5..#9 and extras #10..#13/#15 are optional in the recorded
-//!   replay and marked [`Requirement::Optional`].
+//!   #10..#13/#15 are observed only; #16 is the prerequisite of #20
+//!   `VOLT_LOAD` and has a proven body encoder in `gp100_voltage`, used by
+//!   the guarded experiment. PMGR #5..#9 and extras #10..#13/#15 are optional
+//!   in the recorded replay and marked [`Requirement::Optional`].
 //!
 //! Refusals: unknown/absent requests, out-of-order or missing prerequisites,
 //! unproven payloads/bodies, missing layouts, malformed VBIOS tables and the
@@ -267,7 +268,7 @@ const fn copy_out(
 ///
 /// `#5..#9` PMGR and extras `#10..#13`/`#15` are [`Requirement::Optional`]
 /// in the recorded replay; `#16` is required before `#20` `VOLT_LOAD`.
-/// `#1..#9` are the only requests with a proven payload encoder.
+/// `#1..#9` and `#16` have proven payload/body encoders.
 #[rustfmt::skip]
 pub static P100_UPLOAD_PLAN: [UploadSpec; 41] = [
     // PERF board-object SETs (#1..#4).
@@ -287,7 +288,7 @@ pub static P100_UPLOAD_PLAN: [UploadSpec; 41] = [
     rpc(12, 0x06, 0x01, 0x38, 0, UploadKind::BuiltRpc, Requirement::Optional, ProvenState::Observed, ProvenState::Unproven),
     rpc(13, 0x06, 0x20, 0x1c, 0, UploadKind::BuiltRpc, Requirement::Optional, ProvenState::Observed, ProvenState::Unproven),
     rpc(15, 0x11, 0x00, 0xc0, 0, UploadKind::Perfmon, Requirement::Optional, ProvenState::Observed, ProvenState::Unproven),
-    rpc(16, 0x18, 0x04, 0xd4, 0, UploadKind::GpioPins, Requirement::Required, ProvenState::Observed, ProvenState::Unproven),
+    rpc(16, 0x18, 0x04, 0xd4, 0, UploadKind::GpioPins, Requirement::Required, ProvenState::Observed, ProvenState::Proven),
     // VOLT board-object SETs (#17..#19), VOLT_LOAD (#20) and rail reads (#21/#22).
     set(17, 0x0e, 0x13, 0x40, 0x1e_4b50, 0x810, Requirement::Required, ProvenState::Proven, ProvenState::Unproven),
     set(18, 0x0e, 0x12, 0x50, 0x1e_5770, 0xa20, Requirement::Required, ProvenState::Proven, ProvenState::Unproven),
@@ -609,11 +610,12 @@ const fn bit(stock: u8) -> u64 {
 /// [`Refusal::MalformedTables`] without writing to `sink`. Every other
 /// request refuses without writing: the proven VOLT `#17..#19` windows need
 /// parsed voltage tables and the `LayoutProvenance::p100` token (they are
-/// emitted by `gp100_pmu_volt_upload`, not this Vbios-only dispatcher), THERM
-/// class `0x24` (`#27`) refuses [`Refusal::MissingLayout`], the other
-/// unproven SET surfaces refuse [`Refusal::UnprovenPayload`], and requests
-/// without a SET surface refuse [`Refusal::UnprovenBody`]. `#14` refuses
-/// [`Refusal::AbsentRequest`].
+/// emitted by `gp100_pmu_volt_upload`, not this Vbios-only dispatcher), the
+/// `#16` GPIO pin-table RPC is encoded by `gp100_voltage::encode_gpio_pin_table`
+/// in the guarded experiment, THERM class `0x24` (`#27`) refuses
+/// [`Refusal::MissingLayout`], the other unproven SET surfaces refuse
+/// [`Refusal::UnprovenPayload`], and requests without a SET surface refuse
+/// [`Refusal::UnprovenBody`]. `#14` refuses [`Refusal::AbsentRequest`].
 pub fn emit_set_payload<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     stock: u8,
@@ -641,7 +643,7 @@ pub fn emit_set_payload<S: FnMut(u32, u8)>(
 /// Top-level live upload entry point. No transport, command memory or live
 /// caller exists: every call refuses and writes nothing to `_sink`.
 ///
-/// A request whose payload or body is proven (`#1..#9`, `#35/#36`, `#38`,
+/// A request whose payload or body is proven (`#1..#9`, `#16`, `#35/#36`, `#38`,
 /// `#41`) refuses [`Refusal::NotWired`] because no live caller or transport is
 /// wired. Every other present request (unproven or observed-only payload or
 /// body, missing layout, including `#11`, `#24`, `#27` and `#40`) refuses

@@ -9,12 +9,13 @@
 //! the signed P100 start leaves only the PMU firmware and graphics bootstraps running, so the
 //! board tables and `VOLT_LOAD` the stock `VOLT_RAIL_GET_VOLTAGE` read depends on have not been
 //! sent, and no direct rail read is sent to the unloaded unit. The opt-in `gp100_volt_upload=1`
-//! experiment uploads the proven PERF `#1..#4` and VOLT `#17..#19` super-surface SETs plus
-//! `#20 VOLT_LOAD` through the signed session's guarded write handle (skipping the unproven
-//! `#16` GPIO pin table, with no THERM/CLK table and no clock or voltage register write); only
-//! after that upload returns success does `TableSetup::Required` readiness proceed to the boot
-//! snapshot read. Any upload error records note `4c47002e`, refuses with `4c470029` high byte
-//! `06`, and fails closed. The experiment is not production validated.
+//! experiment uploads the PERF `#1..#4` and VOLT `#17..#19` super-surface SETs, the `#16` PMU
+//! GPIO pin table and `#20 VOLT_LOAD` through the signed session's guarded write handle (no
+//! THERM/CLK table and no clock or voltage register write); only after that upload returns
+//! success does `TableSetup::Required` readiness proceed to the boot snapshot read (whose clock
+//! reply still needs the CLK tables this experiment does not upload). Any upload error records
+//! note `4c47002e`, refuses with `4c470029` high byte `06`, and fails closed. The experiment is
+//! not production validated.
 //!
 //! An enabled plan (`gp100_plan` on: `2` auto on exact `10de:15f8` by default, or `1` force)
 //! validates its boot point and every move target against the
@@ -104,7 +105,8 @@ pub(crate) fn mode() -> Option<nv_rs_core::gpu::gp100_plan::PlanMode> {
 /// refused, `02` guarded move readiness refused, `03` boot snapshot/point refused, `04` PROM
 /// copy failed, `05` environment (0 no signed session, 1 temperature, 2 memory, 3 register lock),
 /// `06` guarded board-table upload experiment refused (`1` tables/provenance, `2` plan
-/// metadata/payload, `3` buffer, `4` guard, `5` surface write, `6` SET request, `7` VOLT_LOAD).
+/// metadata/payload, `3` buffer, `4` guard, `5` surface write, `6` SET/RPC request including
+/// the `#16` call, `7` `VOLT_LOAD`).
 pub(crate) const NOTE_GP100_PLAN_START: u32 = 0x4c47_0029;
 /// GP100 plan move/restore (`4c47002a`): `(kind << 24) | (from << 16) | (to << 8) | outcome`,
 /// kind 1 move (outcome 1 moved, 2 refused, 3 guard trip), kind 2 restore (1 restored,
@@ -124,9 +126,10 @@ pub(crate) const NOTE_GP100_PLAN_THERMAL: u32 = 0x4c47_002c;
 /// (`0xffff` when none).
 pub(crate) const NOTE_GP100_PLAN_IDLE: u32 = 0x4c47_002d;
 /// GP100 guarded board-table upload experiment (`gp100_volt_upload=1`, `4c47002e`): `0` when all
-/// eight stock-order steps (`#1..#4`, `#17..#19`, `#20`; `#16` skipped) uploaded, otherwise
+/// nine stock-order steps (`#1..#4`, `#16`, `#17..#19`, `#20`) uploaded, otherwise
 /// `(stock << 8) | reason` with `reason` 1 tables/provenance, 2 plan metadata/payload, 3 buffer,
-/// 4 guard, 5 surface write, 6 SET request, 7 `VOLT_LOAD` and `stock` 0 before the first step.
+/// 4 guard, 5 surface write, 6 SET/RPC request (the `#16` call is stock 16), 7 `VOLT_LOAD` and
+/// `stock` 0 before the first step.
 pub(crate) const NOTE_GP100_PLAN_UPLOAD: u32 = 0x4c47_002e;
 
 /// Upper bound of the PROM bytes copied for the P100 plan tables. A table pointing beyond it is
@@ -332,9 +335,10 @@ impl Plan {
         volt_upload: bool,
     ) -> Result<Heap<Self>, PlanRefusal> {
         let gp100rom = Gp100Rom::new(rom).map_err(|_| PlanRefusal::Tables(1))?;
-        // SAFETY: `ClockTables`, `Pstates` and `VoltageTables` hold only integer fields and
-        // `Option`s of plain integer records, so the all-zero bit pattern is a valid blank table
-        // that `parse_into` fills in place.
+        // SAFETY: `ClockTables`, `Pstates` and `VoltageTables` hold integer fields (the `bool`
+        // in `ClockProgram` is in a fixed array, where all-zero is `false`) and `Option`s of
+        // plain integer records with no niche, so the all-zero bit pattern is a valid blank
+        // table that `parse_into` fills in place.
         let mut clocks = (unsafe { Heap::<ClockTables>::zeroed() }).ok_or(PlanRefusal::Memory)?;
         clocks
             .get()

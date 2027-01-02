@@ -630,7 +630,10 @@ pub struct FreqController {
     /// nvgpu `PARAM0_FREQ_MODE` (0 bcast, 1 min, 2 max, 3 avg).
     pub freq_mode: u8,
     pub slowdown_pct_min: u8,
-    pub poison: bool,
+    /// VBIOS poison flag, stored as 0 or 1. A `bool` here would give
+    /// `Option<FreqController>` a niche in this byte, so all-zero table storage
+    /// (`Heap::zeroed`) would decode as `Some` instead of `None`.
+    pub poison: u8,
     /// param2..param8: proportional gain, integral gain, integral decay,
     /// voltage delta min/max, frequency caps, positive hysteresis.
     pub params: [u32; 7],
@@ -694,7 +697,7 @@ impl FreqControllers {
                 id,
                 freq_mode: record[3] & 3,
                 slowdown_pct_min: record[4],
-                poison: record[5] & 1 != 0,
+                poison: record[5] & 1,
                 params: core::array::from_fn(|n| u32_at(record, 6 + 4 * n)),
                 extra,
             });
@@ -931,6 +934,7 @@ pub(super) mod tests {
                 (3, stride)
             );
             assert_eq!(tables.controllers.get(2).unwrap().params[0], 0x2000);
+            assert_eq!(tables.controllers.get(0).unwrap().poison, 1);
             assert_eq!(
                 tables.controllers.get(0).unwrap().extra[0],
                 u8::from(stride == 42)
@@ -943,6 +947,16 @@ pub(super) mod tests {
     pub fn pointer(image: &Image, at: usize) -> usize {
         let c = super::super::gp100_vbios_tables::fixture::CLOCK + at;
         u32::from_le_bytes(image.rom[c..c + 4].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn gp100_freq_controller_option_keeps_an_explicit_none() {
+        // `ClockTables` is parsed into `Heap::zeroed()` storage. A niche in
+        // `FreqController` (a `bool` poison byte) would let `Option` use it,
+        // so all-zero slots would decode as `Some` and inflate `count()`.
+        assert!(
+            core::mem::size_of::<Option<FreqController>>() > core::mem::size_of::<FreqController>()
+        );
     }
 
     #[test]

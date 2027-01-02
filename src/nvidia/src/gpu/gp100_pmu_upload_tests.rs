@@ -45,7 +45,7 @@ fn expected_envelope(stock: u8) -> ProvenState {
 
 fn expected_payload(stock: u8) -> ProvenState {
     match stock {
-        1..=9 | 35 | 36 | 38 | 41 => ProvenState::Proven,
+        1..=9 | 16 | 35 | 36 | 38 | 41 => ProvenState::Proven,
         27 => ProvenState::MissingLayout,
         20..=23 | 28 | 29 | 39 | 42 => ProvenState::Observed,
         _ => ProvenState::Unproven,
@@ -497,9 +497,9 @@ fn live_emit_always_refuses_without_writing() {
     );
     assert_eq!(writes, 0);
 
-    // Proven #1..#9 payloads are NotWired; unproven bodies (#11/#24/#40)
-    // refuse UnprovenEncoder instead of claiming no caller only.
-    for stock in 1..=9u8 {
+    // Proven #1..#9 and #16 payloads are NotWired; unproven bodies
+    // (#11/#24/#40) refuse UnprovenEncoder instead of claiming no caller only.
+    for stock in (1..=9u8).chain([16]) {
         assert_eq!(
             live_emit(stock, &mut |_, _| unreachable!()),
             Err(Refusal::NotWired),

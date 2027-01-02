@@ -152,6 +152,61 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
     Ok(GpioVoltage { vid_mask, vids })
 }
 
+/// Number of PMU GPIO pin records on GP100 (the OBJGPIO pin count).
+pub const GPIO_PIN_COUNT: usize = 32;
+/// Full request length of the `#16` `unit 0x18 fn 0x04` PMU GPIO pin-table RPC.
+pub const GPIO_PIN_REQUEST_BYTES: usize = 0xd4;
+
+/// Encode the `#16` PMU GPIO pin-table request from the DCB 4.1 GPIO table:
+/// a 16-byte RPC header (`[1]=0x18`, `[2]=0x04`), pin count at `+0x10`, then
+/// one 3-byte record per pin column (`flags`, `input_mux`, `mode`). Rows whose
+/// raw function is `0xff` or whose skip bit is set stay zero. Byte 4 stays zero
+/// for the transport status preset.
+pub fn encode_gpio_pin_table(rom: &Gp100Rom<'_>, out: &mut [u8]) -> Result<()> {
+    if out.len() != GPIO_PIN_REQUEST_BYTES {
+        return Err(Error::Header(Table::Gpio));
+    }
+    let table = rom.gpio_table()?;
+    let &[0x41, 6, count, 5, ..] = table else {
+        return Err(Error::Header(Table::Gpio));
+    };
+    if count == 0 || usize::from(count) > GPIO_PIN_COUNT {
+        return Err(Error::Header(Table::Gpio));
+    }
+    let rows = records(Table::Gpio, table, 6, 5, usize::from(count))?;
+    crate::le::idx::zero(out);
+    out[1] = 0x18;
+    out[2] = 0x04;
+    out[0x10] = GPIO_PIN_COUNT as u8;
+    let mut seen = 0u32;
+    for (index, row) in rows.as_chunks::<5>().0.iter().enumerate() {
+        let bad = Error::Record(Table::Gpio, index as u8);
+        let w0 = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
+        let w1 = row[4];
+        let raw_func = (w0 >> 8) & 0xff;
+        if raw_func == 0xff {
+            continue;
+        }
+        let pin = (w0 & 0x3f) as usize;
+        if pin >= GPIO_PIN_COUNT {
+            return Err(bad);
+        }
+        if (w0 >> 6) & 1 != 0 {
+            continue;
+        }
+        let bit = 1u32 << pin;
+        if seen & bit != 0 {
+            return Err(bad);
+        }
+        seen |= bit;
+        let at = 0x11 + 3 * pin;
+        out[at] = (w1 >> 4) & 0x0f;
+        out[at + 1] = ((w0 >> 24) & 0x1f) as u8;
+        out[at + 2] = ((w0 >> 16) & 0xff) as u8;
+    }
+    Ok(())
+}
+
 /// A voltage device record (nvgpu `vbios_voltage_device_table_1x_entry`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoltageDevice {
@@ -600,6 +655,15 @@ pub(super) mod tests {
         VoltageTables::from_rom(&Gp100Rom::new(&image.rom)?)
     }
 
+    fn gpio_image(header: [u8; 6], rows: &[[u8; 5]]) -> Image {
+        let mut image = Image::new();
+        let refs: std::vec::Vec<&[u8]> = rows.iter().map(|row| &row[..]).collect();
+        let gpio = table(&header, &refs);
+        let at = image.put(&gpio);
+        image.gpio(at);
+        image
+    }
+
     #[test]
     fn gp100_voltage_split_rail_fixture() {
         let mut image = Image::new();
@@ -756,6 +820,98 @@ pub(super) mod tests {
         assert_eq!(
             gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).err(),
             Some(Error::Record(Table::Gpio, 0))
+        );
+    }
+
+    #[test]
+    fn gp100_gpio_pin_table_encodes_the_p100_request() {
+        let mut rows = [[0u8, 0xff, 0, 0, 0]; GPIO_PIN_COUNT];
+        // pin 0, func 0x04, flags 0x04.
+        rows[0] = [0, 0x04, 0x00, 0x00, 0x40];
+        // pin 1, func 0x05, mode 0x12, input_mux 0x16, flags 0x0b.
+        rows[1] = [1, 0x05, 0x12, 0x16, 0xb0];
+        // pin 5, func 0x09, mode 0x34, input_mux 0x1f, flags 0x0f.
+        rows[2] = [5, 0x09, 0x34, 0x1f, 0xf0];
+        // raw_func 0xff: stays zero even with the other fields set.
+        rows[3] = [6, 0xff, 0xaa, 0x1f, 0xf0];
+        // Skip bit set: stays zero and does not claim pin 6.
+        rows[4] = [6 | 0x40, 0x04, 0xaa, 0x01, 0x40];
+        rows[5] = [6, 0x04, 0x01, 0x02, 0x30];
+        let image = gpio_image([0x41, 6, GPIO_PIN_COUNT as u8, 5, 0, 0], &rows);
+        let rom = Gp100Rom::new(&image.rom).unwrap();
+        let mut out = [0xffu8; GPIO_PIN_REQUEST_BYTES];
+        assert_eq!(encode_gpio_pin_table(&rom, &mut out), Ok(()));
+        assert_eq!(
+            &out[..0x10],
+            &[0, 0x18, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(out[0x10], 0x20);
+        let records = &out[0x11..0x11 + 3 * GPIO_PIN_COUNT];
+        assert_eq!(&records[..3], &[0x04, 0x00, 0x00]);
+        assert_eq!(&records[3..6], &[0x0b, 0x16, 0x12]);
+        assert_eq!(&records[15..18], &[0x0f, 0x1f, 0x34]);
+        assert_eq!(&records[18..21], &[0x03, 0x02, 0x01]);
+        for pin in 0..GPIO_PIN_COUNT {
+            if !matches!(pin, 0 | 1 | 5 | 6) {
+                assert_eq!(&records[3 * pin..3 * pin + 3], &[0, 0, 0], "pin {pin}");
+            }
+        }
+        assert!(out[0x11 + 3 * GPIO_PIN_COUNT..]
+            .iter()
+            .all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn gp100_gpio_pin_table_refuses_bad_tables_and_buffers() {
+        let rows = [[0u8, 0xff, 0, 0, 0]; GPIO_PIN_COUNT];
+        let image = gpio_image([0x41, 6, GPIO_PIN_COUNT as u8, 5, 0, 0], &rows);
+        let rom = Gp100Rom::new(&image.rom).unwrap();
+        let mut out = [0u8; GPIO_PIN_REQUEST_BYTES];
+        assert_eq!(
+            encode_gpio_pin_table(&rom, &mut out[..GPIO_PIN_REQUEST_BYTES - 1]),
+            Err(Error::Header(Table::Gpio))
+        );
+        let mut too_long = [0u8; GPIO_PIN_REQUEST_BYTES + 1];
+        assert_eq!(
+            encode_gpio_pin_table(&rom, &mut too_long),
+            Err(Error::Header(Table::Gpio))
+        );
+
+        for header in [
+            [0x40, 6, 1, 5, 0, 0],
+            [0x41, 6, 0, 5, 0, 0],
+            [0x41, 6, (GPIO_PIN_COUNT + 1) as u8, 5, 0, 0],
+            [0x41, 6, 1, 4, 0, 0],
+        ] {
+            let bad = gpio_image(header, &[[0, 0x04, 0, 0, 0]]);
+            let rom = Gp100Rom::new(&bad.rom).unwrap();
+            assert_eq!(
+                encode_gpio_pin_table(&rom, &mut out),
+                Err(Error::Header(Table::Gpio)),
+                "header {header:?}"
+            );
+        }
+
+        // A duplicate pin refuses at the second row.
+        let duplicate = gpio_image(
+            [0x41, 6, 2, 5, 0, 0],
+            &[[3, 0x04, 0, 0, 0], [3, 0x05, 0, 0, 0]],
+        );
+        let rom = Gp100Rom::new(&duplicate.rom).unwrap();
+        assert_eq!(
+            encode_gpio_pin_table(&rom, &mut out),
+            Err(Error::Record(Table::Gpio, 1))
+        );
+
+        // A pin past the P100 count refuses.
+        let out_of_range = gpio_image(
+            [0x41, 6, 1, 5, 0, 0],
+            &[[GPIO_PIN_COUNT as u8, 0x04, 0, 0, 0]],
+        );
+        let rom = Gp100Rom::new(&out_of_range.rom).unwrap();
+        assert_eq!(
+            encode_gpio_pin_table(&rom, &mut out),
+            Err(Error::Record(Table::Gpio, 0))
         );
     }
 

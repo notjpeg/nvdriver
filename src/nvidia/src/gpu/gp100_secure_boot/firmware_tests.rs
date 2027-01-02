@@ -1618,6 +1618,49 @@ fn a_write_post_start_accepts_allowlisted_table_set_and_copy_out_requests() {
 }
 
 #[test]
+fn a_write_post_start_accepts_only_the_exact_gpio_pin_table_request() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut guard = voltage_guard();
+        {
+            let mut post = session.post_start_write(transport, &mut guard).unwrap();
+            let before = card.requests.len();
+            for (len, byte3, byte4) in [(0xd3, 0, 0), (0xd5, 0, 0), (0xd4, 1, 0), (0xd4, 0, 0x1b)] {
+                let mut request = vec![0u8; len];
+                request[1] = 0x18;
+                request[2] = 0x04;
+                if len > 4 {
+                    request[3] = byte3;
+                    request[4] = byte4;
+                }
+                assert_eq!(
+                    post.call(card, &mut request, 0),
+                    Err(Error::PmuFirmware),
+                    "len {len:#x} byte3 {byte3} byte4 {byte4:#x}"
+                );
+                assert_eq!(card.requests.len(), before);
+            }
+            let mut request = vec![0u8; 0xd4];
+            request[1] = 0x18;
+            request[2] = 0x04;
+            request[0x10] = 0x20;
+            assert_eq!(post.call(card, &mut request, 0), Ok(()));
+            assert_eq!(card.requests.len(), before + 1);
+            assert_eq!(
+                (card.requests[before].0, card.requests[before].1),
+                (0x18, 0x04)
+            );
+        }
+        assert!(transport.is_ready());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
 fn a_write_post_start_refuses_unknown_requests_and_bad_envelopes() {
     let mut card = Card::new();
     with_start_keeping(&mut card, |card, session, unload, transport, result| {

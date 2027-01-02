@@ -19,14 +19,16 @@
 //!   [`gp100_pmu_volt_groups`] (both supported P100 shapes; complete
 //!   0x810/0xa20/0x410 windows byte-for-byte). The PERF `#1..#4` windows come
 //!   from [`gp100_pmu_tables::emit`].
-//! - `[U]` The `#16` PMU GPIO pin-table body (`unit 0x18`, `fn 0x04`,
-//!   0xd4 B) is not proven, so this experiment skips it and leaves the stock
-//!   plan's `Requirement::Required` marking unchanged. It is not known
-//!   whether the P100 PMU firmware accepts `VOLT_LOAD` without it; a firmware
-//!   refusal fails closed and is reported, not retried.
+//! - `[A]` The `#16` PMU GPIO pin-table body (`unit 0x18`, `fn 0x04`,
+//!   0xd4 B) is the 16-byte RPC header, count 32 at `+0x10` and one 3-byte
+//!   record per DCB 4.1 pin column, encoded by
+//!   [`gp100_voltage::encode_gpio_pin_table`]. It is not known whether the
+//!   P100 PMU firmware requires it before `VOLT_LOAD`; a firmware refusal
+//!   fails closed and is reported, not retried.
 //! - `[U]` The upload writes only the captured table surfaces and sends the
-//!   allowlisted SET/`VOLT_LOAD` requests through the existing write handle;
-//!   it is not production validated. A default-off module parameter gates it.
+//!   allowlisted PERF/VOLT SET, `#16` GPIO pin-table and `VOLT_LOAD` requests
+//!   through the existing write handle; it is not production validated. A
+//!   default-off module parameter gates it.
 //!
 //! Fail-closed: any precondition, payload, surface-write or request error
 //! returns an error (the caller records a bring-up note and refuses plan
@@ -41,22 +43,23 @@ use super::{
     gp100_pmu_volt_groups::{self, LayoutProvenance},
     gp100_pmu_volt_therm_clk::{self, group_request, REQUEST_BYTES},
     gp100_secure_boot::{Error as PostStartError, Host, Session, VoltageGuard},
-    gp100_vbios_tables::Gp100TableSource,
-    gp100_voltage::{DOMAIN_LOGIC, DOMAIN_SRAM},
+    gp100_vbios_tables::{Gp100Rom, Gp100TableSource},
+    gp100_voltage::{encode_gpio_pin_table, DOMAIN_LOGIC, DOMAIN_SRAM},
     pmu_fbq::Transport,
     pmu_volt::build_volt_load_rpc,
     rom_bit,
 };
 use crate::le;
 
-/// The exact stock-order decisions this experiment sends: PERF `#1..#4`, VOLT
-/// `#17..#19`, then `VOLT_LOAD` `#20`. Optional PMGR/extras, the unproven
-/// `#16` GPIO pin table, THERM and CLK are not sent.
-pub const STEPS: [u8; 8] = [1, 2, 3, 4, 17, 18, 19, 20];
+/// The exact stock-order decisions this experiment sends: PERF `#1..#4`, the
+/// `#16` PMU GPIO pin table, VOLT `#17..#19`, then `VOLT_LOAD` `#20`. Optional
+/// PMGR/extras, THERM and CLK are not sent.
+pub const STEPS: [u8; 9] = [1, 2, 3, 4, 16, 17, 18, 19, 20];
 
-/// The stock `#16` PMU GPIO pin table, deliberately skipped until its body is
-/// proven. [`gp100_pmu_upload::P100_UPLOAD_PLAN`] still marks it required.
-pub const SKIPPED_STOCK: u8 = 16;
+/// The stock `#16` PMU GPIO pin-table RPC (`unit 0x18`, `fn 0x04`, `0xd4` B).
+pub const GPIO_PIN_STOCK: u8 = 16;
+/// Full request length of the `#16` PMU GPIO pin-table RPC.
+pub const GPIO_PIN_REQUEST_BYTES: usize = super::gp100_voltage::GPIO_PIN_REQUEST_BYTES;
 
 /// Largest super-surface region this path writes: PERF `#4` (`0x4_8110`).
 pub const BUFFER_BYTES: usize = 0x4_8110;
@@ -78,6 +81,9 @@ pub enum UploadError {
     },
     /// The ROM has no usable BIT 'P' v2 PERF/PMGR view.
     Vbios,
+    /// The DCB 4.1 GPIO pin table cannot be encoded as the `#16` request
+    /// (header, row count, duplicate or out-of-range pin).
+    GpioPins,
     /// A stock upload step's metadata, envelope or payload refused.
     Plan {
         stock: u8,
@@ -100,7 +106,7 @@ impl UploadError {
     /// `4c47002e`.
     pub const fn code(self) -> u8 {
         match self {
-            Self::Provenance { .. } | Self::Vbios => 1,
+            Self::Provenance { .. } | Self::Vbios | Self::GpioPins => 1,
             Self::Plan { .. } => 2,
             Self::Buffer { .. } => 3,
             Self::Guard => 4,
@@ -119,6 +125,7 @@ impl UploadError {
             | Self::Surface { stock, .. }
             | Self::GroupSet { stock, .. } => stock,
             Self::Vbios | Self::Guard => 0,
+            Self::GpioPins => GPIO_PIN_STOCK,
             Self::VoltLoad { .. } => 20,
         }
     }
@@ -136,12 +143,37 @@ fn build_step_payload<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
     vb: &Vbios<'_>,
+    gpio_rom: &Gp100Rom<'_>,
     stock: u8,
     buffer: &mut [u8],
 ) -> Result<(), UploadError> {
     let spec = gp100_pmu_upload::plan_for(stock)
         .map_err(|refusal| UploadError::Plan { stock, refusal })?;
     match stock {
+        GPIO_PIN_STOCK => {
+            if spec.kind != UploadKind::GpioPins
+                || spec.unit != 0x18
+                || spec.function != 0x04
+                || usize::from(spec.bytes) != GPIO_PIN_REQUEST_BYTES
+                || spec.scratch != 0
+                || spec.class.is_some()
+                || spec.set_surface.is_some()
+            {
+                return Err(UploadError::Plan {
+                    stock,
+                    refusal: gp100_pmu_upload::Refusal::UnprovenBody { stock },
+                });
+            }
+            if buffer.len() < GPIO_PIN_REQUEST_BYTES {
+                return Err(UploadError::Buffer {
+                    stock,
+                    need: GPIO_PIN_REQUEST_BYTES,
+                    got: buffer.len(),
+                });
+            }
+            encode_gpio_pin_table(gpio_rom, &mut buffer[..GPIO_PIN_REQUEST_BYTES])
+                .map_err(|_| UploadError::GpioPins)
+        }
         1..=4 => {
             let (Some(_surface), Some(region)) = (spec.set_surface, spec.set_region) else {
                 return Err(UploadError::Plan {
@@ -277,18 +309,19 @@ fn guard_for<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Option<Voltage
     )
 }
 
-/// Uploads the proven PERF `#1..#4` and VOLT `#17..#19` super-surface SETs
-/// plus `#20 VOLT_LOAD` through the signed session's guarded write handle.
+/// Uploads the PERF `#1..#4`, PMU GPIO `#16` and VOLT `#17..#19`
+/// super-surface SETs plus `#20 VOLT_LOAD` through the signed session's guarded write handle.
 ///
 /// `tables` is the card's parsed P100 table set, `rom` its bounded PROM copy
 /// (for the PERF VBIOS encoder) and `buffer` a heap buffer of at least
 /// [`BUFFER_BYTES`]. Every table, payload and metadata check runs before the
 /// write handle is opened; then each step writes its pre-encoded region with
 /// [`Session::post_start_write`] write handle's `write_surface` and sends the allowlisted `BOARDOBJ_GRP_CMD`
-/// SET (or the bare `VOLT_LOAD` RPC for `#20`) with the stock scratch size.
-/// `#16` is skipped; THERM/CLK groups and clock/voltage registers are not
-/// touched. Any error fails closed: a payload/provenance error sends nothing,
-/// and a post-start error shuts the transport down and marks the session.
+/// SET (or the bare `#16` GPIO pin-table RPC and `#20` `VOLT_LOAD` RPC) with
+/// the stock scratch size. THERM/CLK groups and clock/voltage registers are
+/// not touched. Any error fails closed: a payload/provenance error sends
+/// nothing, and a post-start error shuts the transport down and marks the
+/// session.
 #[inline(never)]
 pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
     session: &mut Session,
@@ -309,12 +342,13 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
         .map_err(|refusal| UploadError::Provenance { stock: 0, refusal })?;
     let bit = rom_bit::locate_validated(rom).ok_or(UploadError::Vbios)?;
     let vb = Vbios::new(rom, bit as u32, 0, 0).ok_or(UploadError::Vbios)?;
+    let gp100rom = Gp100Rom::new(rom).map_err(|_| UploadError::Vbios)?;
     let mut guard = guard_for(tables).ok_or(UploadError::Guard)?;
 
     // Validate every step's payload before opening the write handle or
     // writing any surface; a refusal here sends nothing.
     for &stock in &STEPS {
-        build_step_payload(tables, provenance, &vb, stock, buffer)?;
+        build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
     }
 
     let mut post = session
@@ -323,6 +357,12 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
     for &stock in &STEPS {
         let spec = gp100_pmu_upload::plan_for(stock)
             .map_err(|refusal| UploadError::Plan { stock, refusal })?;
+        if stock == GPIO_PIN_STOCK {
+            build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
+            post.call(host, &mut buffer[..GPIO_PIN_REQUEST_BYTES], 0)
+                .map_err(|error| UploadError::GroupSet { stock, error })?;
+            continue;
+        }
         if stock == 20 {
             let mut request = build_volt_load_rpc();
             if request.len() != usize::from(spec.bytes) {
@@ -348,7 +388,7 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
             });
         };
         let region = region as usize;
-        build_step_payload(tables, provenance, &vb, stock, buffer)?;
+        build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
         let out = &buffer[..region];
         post.write_surface(host, surface, out)
             .map_err(|error| UploadError::Surface { stock, error })?;
