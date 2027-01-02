@@ -90,6 +90,8 @@ struct nv_rs_gpu_owner {
     wait_restore_calls++; \
     if (clear_restoring_on_wait && aer_hook_owner) \
         aer_hook_owner->runtime_bar1_restoring = 0; \
+    if (stop_on_restore_wait) \
+        gp100_stopped = -EIO; \
     assert(cond); \
 } while (0)
 #define wake_up_all(wq) do { (void)(wq); wake_restore_calls++; } while (0)
@@ -112,6 +114,8 @@ static int restore_calls;
 static int wait_restore_calls;
 static int wake_restore_calls;
 static bool clear_restoring_on_wait;
+/* A GP100 stop latches while the opener waits for a BAR1 restoration. */
+static bool stop_on_restore_wait;
 static int userd_ready_pm_gen_calls;
 static u64 test_pm_bar1_gen;
 static bool bump_pm_gen_on_verify;
@@ -679,6 +683,26 @@ int main(void)
         assert(kthread_create_calls == 0);
         assert(!owner.runtime_lock.locked);
     }
+    /* 9b. A stop that latches while the opener waits outside runtime_lock for
+     *     a BAR1 restoration refuses it at the retry, with both references
+     *     released, instead of reusing the running session. */
+    gp100_stopped = 0;
+    reset_counters();
+    wait_restore_calls = 0;
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = true };
+    aer_hook_owner = &owner;
+    owner.runtime_bar1_restoring = 1;
+    clear_restoring_on_wait = true;
+    stop_on_restore_wait = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+    assert(wait_restore_calls == 1);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0);
+    assert(!owner.runtime_lock.locked);
+    clear_restoring_on_wait = false;
+    stop_on_restore_wait = false;
+    gp100_stopped = 0;
     return 0;
 }
 """
