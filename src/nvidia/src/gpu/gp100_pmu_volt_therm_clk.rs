@@ -25,11 +25,11 @@
 //!   [`gp100_perf_tables`](super::gp100_perf_tables).
 //!
 //! Missing or unproven `[M]` (do not invent per-card constants or tables):
-//! - VOLT: P100 split-rail devices are VBIOS types 1 (LOGIC GPIO VID) and 2
-//!   (SRAM PSV); their serializers (`_nv016574rm`..`_nv016577rm`,
-//!   `_nv060672rm`..`_nv060675rm`) are not mapped to P100 bytes. Exact
-//!   two-rail masks, deltas, leakage/dynamic indices and the type-2
-//!   split-rail multi-step policy entry are unproven.
+//! - VOLT: one stock super-surface capture `[O]` fixes the P100 device/rail/
+//!   policy byte layout on one VBIOS image, and
+//!   [`gp100_pmu_volt_groups`](super::gp100_pmu_volt_groups) holds the
+//!   byte-exact encoders behind a private test-only token. `emit` below still
+//!   refuses every VOLT group until the second P100 image capture agrees.
 //! - THERM: 0x22/0x23 have a GP107 template, but P100 provider,
 //!   calibration, selector and channel-flag values are unproven. Classes
 //!   0x24/0x25 have no VBIOS parser or output layout at all; 0x25's scratch
