@@ -39,11 +39,14 @@
 //!   size is unknown, and #2277 models a unit 0x14 function 0x03 request
 //!   that conflicts with the class-0x25 constructor, so its opcode is
 //!   unresolved. The validator and `emit` refuse both classes explicitly.
-//! - CLK: P100 HAL 1 per-domain metadata (internal IDs `[0x0d, 0x0e, 0x15,
-//!   0x05, 0x0f, 0x10, 0x14, 0x13, 0x07, 0x1a]`), VF program allocation
-//!   (two VF entries per program), VIN fuse calibration, NAFLL LUT
-//!   constants, VF point generation and the 8 extra bytes of 42-byte
-//!   frequency-controller records are unproven.
+//! - CLK: the stock super-surface capture fixes the P100 HAL 1 per-domain
+//!   identity/mask table, two-VF-entry program layout, VIN entry calibration
+//!   words, NAFLL LUT/leader layout, VF point generation and both 34/42-byte
+//!   frequency-controller forms (VIN calibration source remains `[U]` and is
+//!   a caller input). [`gp100_pmu_clk_groups`](super::gp100_pmu_clk_groups)
+//!   holds the byte-exact production window encoders behind
+//!   `LayoutProvenance::p100`; `emit` below remains the whole-family refusal
+//!   hook.
 //! - The CLK 0x05 status window descriptor reports `0xa0220` bytes, the
 //!   feature-gated dual-table extent (a second `0x50110` window at
 //!   `+0x50110`), while the single-table replay copy-out used `0x50110`
@@ -399,6 +402,15 @@ pub enum Refusal {
     /// A parsed P100 shape value differs from the value the captured VOLT
     /// layout proves.
     VoltShapeMismatch,
+    /// A parsed P100 shape value differs from the value the captured CLK
+    /// layout proves.
+    ClkShapeMismatch,
+    /// The VIN calibration inputs do not cover each parsed P100 VIN device
+    /// ID exactly once.
+    ClkAdcCalibration,
+    /// A frequency-controller record has nonzero bytes outside the captured
+    /// P100 layout (`extra[3]` or `extra[7]`).
+    ClkControllerExtra,
     /// The output slice is not the exact length of the requested window.
     BufferLength { expected: u32, got: u32 },
 }
@@ -453,6 +465,15 @@ impl Refusal {
             }
             Self::VoltShapeMismatch => {
                 "parsed P100 shape value differs from the captured VOLT layout"
+            }
+            Self::ClkShapeMismatch => {
+                "parsed P100 shape value differs from the captured CLK layout"
+            }
+            Self::ClkAdcCalibration => {
+                "VIN calibration inputs do not cover the parsed P100 VIN device IDs"
+            }
+            Self::ClkControllerExtra => {
+                "frequency-controller record has bytes outside the captured P100 layout"
             }
             Self::BufferLength { .. } => "output buffer is not the exact window length",
         }

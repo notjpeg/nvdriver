@@ -31,12 +31,17 @@
 //!   token in `gp100_pmu_volt_groups` and consumed by the guarded
 //!   `gp100_pmu_volt_upload` experiment; this Vbios-only dispatcher has no
 //!   parsed voltage tables and keeps refusing them.
-//! - `[U]` no THERM/CLK/class-6/class-5 payload encoder is proven on P100;
-//!   THERM classes 0x24/0x25 have no layout at all. The extra requests
-//!   #10..#13/#15 are observed only; #16 is the prerequisite of #20
-//!   `VOLT_LOAD` and has a proven body encoder in `gp100_voltage`, used by
-//!   the guarded experiment. PMGR #5..#9 and extras #10..#13/#15 are optional
-//!   in the recorded replay and marked [`Requirement::Optional`].
+//! - `[O]` the CLK `#30..#34`/`#37` (classes 0x01..0x06) windows are proven
+//!   behind the production
+//!   [`LayoutProvenance::p100`](super::gp100_pmu_clk_groups::LayoutProvenance::p100)
+//!   token in `gp100_pmu_clk_groups`; this Vbios-only dispatcher has no
+//!   parsed clock tables and keeps refusing them.
+//! - `[U]` no THERM payload encoder is proven on P100; THERM classes
+//!   0x24/0x25 have no layout at all. The extra requests #10..#13/#15 are
+//!   observed only; #16 is the prerequisite of #20 `VOLT_LOAD` and has a
+//!   proven body encoder in `gp100_voltage`, used by the guarded experiment.
+//!   PMGR #5..#9 and extras #10..#13/#15 are optional in the recorded replay
+//!   and marked [`Requirement::Optional`].
 //!
 //! Refusals: unknown/absent requests, out-of-order or missing prerequisites,
 //! unproven payloads/bodies, missing layouts, malformed VBIOS tables and the

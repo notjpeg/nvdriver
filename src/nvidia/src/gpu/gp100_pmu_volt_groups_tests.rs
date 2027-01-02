@@ -230,7 +230,7 @@ pub(crate) fn full_p100_image(stride: u8) -> Image {
     full_p100_shape(stride, if stride == 34 { 0x10 } else { 0x12 })
 }
 
-fn full_p100_shape(stride: u8, base_header: u8) -> Image {
+pub(crate) fn full_p100_shape(stride: u8, base_header: u8) -> Image {
     let mut image = Image::new();
     super::super::gp100_perf_tables::tests::install(&mut image, base_header);
     // The PERF/PMGR VFE encoder's fixed fuse map names fuse ids 7 and 8 at

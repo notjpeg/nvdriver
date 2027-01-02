@@ -119,8 +119,8 @@ const PROVEN_POWER_EQUATIONS: [u8; 2] = [0, 1];
 const PROVEN_PROGRAMMABLE_MASK: u32 = 0x137;
 const PROVEN_POLICY_SETTLE_US: u16 = 128;
 
-/// The two supported P100 VBIOS shapes whose VOLT super-surface layout was
-/// captured and matched by the oracle.
+/// The two supported P100 VBIOS shapes whose VOLT and CLK super-surface
+/// layouts were captured and matched by the oracles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum P100Shape {
     /// VBIOS 86.00.41.00.06: 34-byte frequency controllers and a 0x10-byte
@@ -133,7 +133,7 @@ pub enum P100Shape {
 
 impl P100Shape {
     /// Identify the shape from the parsed tables; `None` for any other shape.
-    fn from_tables<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Option<Self> {
+    pub(crate) fn from_tables<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Option<Self> {
         match (
             tables.clocks().controllers.stride,
             tables.base_clocks().header_size,
