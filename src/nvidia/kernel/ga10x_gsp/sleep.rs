@@ -1,6 +1,8 @@
 //! GSP-RM saves itself to system memory for a sleep and goes on from there: with the 580 GSP ABI on GPUs that boot
-//! through FSP and on Turing, with the 615 one on GA10x and AD10x. On all but the FSP ones Booter saves WPR2 and loads
-//! it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09 `g_kernel_gsp_nvoc.c`).
+//! through FSP and on Turing, with the 615 one (620 has the same) on Turing, GA10x and AD10x. On Turing, 615 and 620
+//! need #1818, which boots them there; without it this is not reached. On all but the FSP ones Booter saves WPR2 and
+//! loads it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09
+//! `g_kernel_gsp_nvoc.c`).
 //! The formats are in `nv_rs_core::gpu::gsp_sleep`.
 use super::*;
 use nv_rs_core::gpu::gsp_sleep;
@@ -61,16 +63,17 @@ fn heap_list_bytes(pages: u64) -> usize {
 pub(crate) struct HeapRequest(Bytes);
 
 impl Ga10xGsp {
-    /// A whole sleep, with the programs' memory.
+    /// A whole sleep, with the programs' memory: on GPUs that boot through FSP, and on AD10x. The other GPUs of
+    /// [`Self::saves_itself`] have only the self-test so far.
     pub(crate) fn sleep_supported(&self) -> bool {
-        self.saves_itself() && !self.sleeps_through_booter()
+        self.saves_itself() && (!self.sleeps_through_booter() || self.fw_family == GspFirmwareChipFamily::Ad10x)
     }
 
-    /// GSP-RM can save itself and boot from there. Where Booter does it, only the self-test uses it so far.
+    /// GSP-RM can save itself and boot from there.
     fn saves_itself(&self) -> bool {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::{Ad10x, Ga10x};
         if self.gmc {
-            return matches!(self.fw_family, Ga10x | Ad10x);
+            return self.turing() || matches!(self.fw_family, Ga10x | Ad10x);
         }
         (self.turing() || fsp::boots_through_cot(self.fw_family)) && !fw::is_zero_fb_family(self.fw_family)
     }
@@ -120,6 +123,9 @@ impl Ga10xGsp {
             sizes.map_or(0, |s| s.0),
             sizes.map_or(0, |s| s.1),
         );
+        // AD10x needs the scrubber after it lost its power, when no file can be read yet; stock keeps its image from
+        // the boot on (`kgspPrepareScrubberImageIfNeeded_TU102`)
+        self.scrubber_load()?;
         let (wpr, heap) = sizes.ok_or(EINVAL)?;
         let heap = heap.checked_add(fw::align_up(comptag_bytes, GSP_PAGE)).ok_or(EINVAL)?;
         if fw::rpc_records_for(heap_list_bytes(heap.div_ceil(GSP_PAGE)), self.rpc_record_bytes())
@@ -153,6 +159,7 @@ impl Ga10xGsp {
     pub(crate) fn sleep_release(&mut self) {
         self.save.wpr.free();
         self.save.meta.free(&mut self.dma);
+        self.frts.buf.free(&mut self.dma); // the scrubber's image, if the resume did not run it
         if !self.save.heap_registered {
             self.save.heap.free();
         }
@@ -350,7 +357,9 @@ impl Ga10xGsp {
             // no FWSEC-FRTS, no reset into RISC-V and no LibOS address: Booter restores WPR2 and starts the core. AD10x
             // runs the scrubber first when the GPU lost power (`KGSP_BOOT_MODE_SR_RESUME`)
             let meta = self.save.meta.addr();
-            self.run_ad10x_scrubber_if_needed().and_then(|()| self.booter_load(meta))
+            self.wait_gfw_boot_and_set_time()
+                .and_then(|()| self.run_ad10x_scrubber_if_needed())
+                .and_then(|()| self.booter_load(meta))
         } else {
             // the core is halted, so the boot firmware of the last boot is not read any more
             self.fmc.free(&mut self.dma);
@@ -394,7 +403,7 @@ mod tests {
     use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily as Family;
 
     #[test]
-    fn only_fsp_gpus_sleep_whole_and_615_saves_before_fsp() {
+    fn fsp_gpus_and_ad10x_with_615_sleep_whole() {
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         for (gmc, family, saves, sleeps) in [
@@ -402,14 +411,63 @@ mod tests {
             (false, Family::Ga10x, false, false),
             (false, Family::Ad10x, false, false),
             (false, Family::Gb20x, true, true),
-            (true, Family::Tu10x, false, false),
+            (true, Family::Tu10x, true, false),
+            (true, Family::Tu11x, true, false),
             (true, Family::Ga10x, true, false),
-            (true, Family::Ad10x, true, false),
+            (true, Family::Ad10x, true, true),
             (true, Family::Gb20x, false, false),
         ] {
             (gsp.gmc, gsp.fw_family) = (gmc, family);
             assert_eq!((gsp.saves_itself(), gsp.sleep_supported()), (saves, sleeps), "615 {gmc}, {family:?}");
         }
+    }
+
+    /// The GPU's clock is set once its own boot has completed, and GSP-RM is not started before that.
+    #[test]
+    fn a_start_without_fsp_waits_for_the_gpu_boot_and_sets_its_clock() {
+        with_test_gmc_pci(&[], |gsp| {
+            gsp.fw_family = Family::Ad10x;
+            let [cpuctl, plm, progress, ..] = fw::gsp_after_reset_regs(Family::Ad10x).unwrap();
+            for (reg, value) in [(cpuctl, 0x10), (plm, 1), (progress, 0x7f), (timer_init::CONTROL, 0x10)] {
+                gsp.wr(reg, value);
+            }
+            assert_eq!(gsp.wait_gfw_boot_and_set_time(), Err(ETIMEDOUT));
+            assert_eq!((gsp.rd(0x9410), gsp.rd(0x9400)), (0, 0));
+            gsp.wr(progress, 0xff);
+            assert_eq!(gsp.wait_gfw_boot_and_set_time(), Ok(()));
+            // the fixture's system time is 7 s and 8 us
+            assert_eq!(u64::from(gsp.rd(0x9410)) << 32 | u64::from(gsp.rd(0x9400)), 7_000_008_000);
+            // a clock that may not be written is left alone, and the start goes on
+            gsp.wr(timer_init::CONTROL, 0);
+            gsp.wr(0x9400, 1);
+            assert_eq!(gsp.wait_gfw_boot_and_set_time(), Ok(()));
+            assert_eq!(gsp.rd(0x9400), 1);
+            // through FSP the boot is another one
+            gsp.fw_family = Family::Gb20x;
+            gsp.wr(progress, 0);
+            assert_eq!(gsp.wait_gfw_boot_and_set_time(), Ok(()));
+        });
+    }
+
+    /// A GPU that comes out of D3cold has no memory size before its own boot is over: that is no size of 0.
+    #[test]
+    fn the_memory_size_is_read_after_the_gpu_boot() {
+        with_test_gmc_pci(&[], |gsp| {
+            for (family, reg, value, mb) in [
+                (Family::Ga10x, 0x11_83a4, 0x4000, 0x4000),
+                (Family::Tu10x, 0x10_0ce0, 0x8a, 0x2000),
+            ] {
+                gsp.fw_family = family;
+                let [cpuctl, plm, progress, ..] = fw::gsp_after_reset_regs(family).unwrap();
+                for (reg, value) in [(cpuctl, 0x10), (plm, 1), (progress, 1), (reg, 0)] {
+                    gsp.wr(reg, value);
+                }
+                assert_eq!(gsp.read_fb_mb(), Err(ETIMEDOUT), "{family:?}");
+                gsp.wr(progress, 0xff);
+                gsp.wr(reg, value);
+                assert_eq!(gsp.read_fb_mb(), Ok(mb), "{family:?}");
+            }
+        });
     }
 
     /// The record of a GMCAPI event with 8 bytes of data.
@@ -458,12 +516,17 @@ mod tests {
         fw::wr32(&mut halted, 8, length).unwrap();
         for records in [
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
             [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
         ] {
-            with_test_gmc_pci(&records, |gsp| assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV)));
+            with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
+                assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
+            });
             // a deadline that has passed ends a round after one record, with the other one still queued
             with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
                 let first = gsp.resume_done_gmc(0);
                 assert_ne!(first, Ok(true));
                 if first == Ok(false) {
@@ -471,6 +534,27 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn failed_falcon_command_stops_default_transport() {
+        with_test_gmc_pci(&[], |gsp| {
+            assert!(!gsp.strict);
+            assert_eq!(gsp.gmc_falcon_result(b"done\0", Err(super::super::NV_ERR_TIMEOUT)), Err(ENODEV));
+            assert!(!gsp.running);
+        });
+    }
+
+    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it.
+    #[test]
+    fn a_615_suspend_is_not_confirmed_after_a_refused_falcon_request() {
+        use nv_rs_core::gpu::gsp_rpc::{gmcapi_cmd::EXEC_HS_BINARY, NVDM_TYPE_GMCAPI};
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            gsp.fwr(GSP, 0x040, 0x8000_0000);
+            assert!(!gsp.suspend_gmc(0));
+            assert!(!gsp.running);
+            assert_eq!(gsp.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, 0), Err(ENODEV));
+        });
     }
 
     /// #3594 review (randomchaos7800-hub): a GPU that is lost after `GSP_SUSPEND` was sent has not suspended, whatever

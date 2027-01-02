@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * HMM (615-H step H3a), see hmm_adapter.h. After OGKM 615.71.09 kernel-open/nvidia-uvm/uvm_hmm.c and
  * uvm_va_space_mm.c; used by the fault worker's pass for deferred pageable faults (uvm_node.c, H3b-3).
@@ -12,7 +12,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/types.h>
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM))
 #include <linux/hmm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/userfaultfd_k.h>
@@ -52,7 +52,10 @@ bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length)
     return false;
 }
 
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
+/* stock divergence SD-5247: Linux HMM mirror and MMU interval notifier APIs are
+ * EXPORT_SYMBOL_GPL; default non-GPL module builds use the built-in non-HMM fallback
+ * below. Build with -DNV_RS_GPL_HMM=1 to enable HMM / pageable access. */
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM))
 
 /* hmm_pfns are unsigned long in the kernel; the Rust side hands u64 arrays. */
 static_assert(sizeof(unsigned long) == sizeof(u64));
@@ -301,6 +304,12 @@ bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq
     return !notifier || mmu_interval_read_retry(&notifier->mni, seq);
 }
 
+void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
+{
+    if (notifier)
+        mmu_interval_read_begin(&notifier->mni);
+}
+
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)
 {
     return (hmm_pfn & HMM_PFN_VALID) && (hmm_pfn & HMM_PFN_WRITE);
@@ -412,6 +421,10 @@ bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *notifier, unsigned long seq
     return true;
 }
 
+void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier)
+{
+}
+
 bool nv_rs_hmm_pfn_writable(u64 hmm_pfn)
 {
     return false;
@@ -436,7 +449,7 @@ void nv_rs_hmm_dma_unmap(void *dev_ptr, u64 dma)
 
 #endif
 
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && IS_ENABLED(CONFIG_DEVICE_PRIVATE) && \
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM)) && IS_ENABLED(CONFIG_DEVICE_PRIVATE) && \
     defined(NV_RS_HAVE_MIGRATE_DEVICE_RANGE) && !(defined(CONFIG_ARM64) && !defined(DIRECT_MAP_PHYSMEM_END))
 /*
  * HMM H4a: the device-private pages of a GPU's video memory (uvm_devmem.c:192-268, 615.71.09). One
