@@ -1,5 +1,6 @@
 //! Guarded, default-off Tesla P100 (GP100) board-table upload experiment
-//! (`gp100_volt_upload=1`) for the `VOLT_RAIL_GET_VOLTAGE` rail read.
+//! (`gp100_volt_upload=1`) for the `VOLT_RAIL_GET_VOLTAGE` rail read and the
+//! `CLK_MEASURE` boot snapshot.
 //!
 //! Scope: pure sequence metadata plus a driver over an already-started signed
 //! session's write handle ([`Session::post_start_write`]). The caller supplies
@@ -11,14 +12,25 @@
 //!
 //! Evidence:
 //! - `[O]`/`[A]` Stock sends the PERF `#1..#4` SETs, PMU GPIO `#16`, VOLT
-//!   `#17..#19` SETs, `VOLT_LOAD` `#20`, then the rail reads `#21/#22`; THERM
-//!   and CLK follow the rail reads and are not uploaded here. The metadata
-//!   (unit, class, request length, scratch, surface window) is
-//!   [`gp100_pmu_upload`]'s stock plan.
+//!   `#17..#19` SETs, `VOLT_LOAD` `#20`, the rail reads `#21/#22`, THERM
+//!   `#23..#29`, the CLK class SETs `#30..#34`, `CLK_LOAD` `#35/#36` and the
+//!   class-6 SET `#37`; this experiment sends `#1..#4`, `#16`, `#17..#20` and
+//!   `#30..#37` (THERM `#23..#29` remains unuploaded). The metadata (unit,
+//!   class, request length, scratch, surface window) is [`gp100_pmu_upload`]'s
+//!   stock plan.
 //! - `[O]` The VOLT windows come from the two-card capture and oracle in
 //!   [`gp100_pmu_volt_groups`] (both supported P100 shapes; complete
 //!   0x810/0xa20/0x410 windows byte-for-byte). The PERF `#1..#4` windows come
 //!   from [`gp100_pmu_tables::emit`].
+//! - `[O]` The CLK `#30..#34`/`#37` windows (`0x3270/0xaf80/0x830/0x830/
+//!   0x10110/0x1c20`) come from [`gp100_pmu_clk_groups`], byte-exact on the
+//!   captured 86.00.4D.00.01 super-surface and structurally validated on the
+//!   86.00.41.00.06 shape. The `#35/#36` `CLK_LOAD` requests come from
+//!   [`gp100_pmu_upload::build_clk_load_vin_rpc`] and
+//!   [`gp100_pmu_upload::build_clk_load_average_rpc`].
+//! - `[U]` The CLK ADC/VIN calibration words (`+0x18/+0x1c`) are per-card fuse
+//!   calibration absent from the VBIOS; this experiment supplies zero words
+//!   as a placeholder (device IDs come from the parsed VIN table).
 //! - `[A]` The `#16` PMU GPIO pin-table body (`unit 0x18`, `fn 0x04`,
 //!   0xd4 B) is the 16-byte RPC header, count 32 at `+0x10` and one 3-byte
 //!   record per DCB 4.1 pin column, encoded by
@@ -26,18 +38,23 @@
 //!   P100 PMU firmware requires it before `VOLT_LOAD`; a firmware refusal
 //!   fails closed and is reported, not retried.
 //! - `[U]` The upload writes only the captured table surfaces and sends the
-//!   allowlisted PERF/VOLT SET, `#16` GPIO pin-table and `VOLT_LOAD` requests
-//!   through the existing write handle; it is not production validated. A
-//!   default-off module parameter gates it.
+//!   allowlisted PERF/VOLT/CLK SET, `#16` GPIO pin-table, `VOLT_LOAD` and
+//!   `CLK_LOAD` requests through the existing write handle; it is not
+//!   production validated. A default-off module parameter gates it.
 //!
 //! Fail-closed: any precondition, payload, surface-write or request error
 //! returns an error (the caller records a bring-up note and refuses plan
 //! readiness). A property error before the write handle is opened sends
 //! nothing; a request failure marks/shuts the session through the `PostStart` handle
-//! and no later request is sent. No THERM/CLK table SET and no voltage or
+//! and no later request is sent. No THERM table SET and no voltage or
 //! clock register is written.
 
 use super::{
+    gp100_pmu_clk_groups::{
+        self, AdcCalibration, CLK_ADC_VIN_COUNT, CLK_ADC_VIN_REGION_BYTES, CLK_DOMAIN_REGION_BYTES,
+        CLK_FREQ_CONTROL_REGION_BYTES, CLK_NAFLL_REGION_BYTES, CLK_PROG_REGION_BYTES,
+        CLK_VF_POINT_REGION_BYTES,
+    },
     gp100_pmu_tables::{self, Vbios},
     gp100_pmu_upload::{self, UploadKind},
     gp100_pmu_volt_groups::{self, LayoutProvenance},
@@ -52,9 +69,12 @@ use super::{
 use crate::le;
 
 /// The exact stock-order decisions this experiment sends: PERF `#1..#4`, the
-/// `#16` PMU GPIO pin table, VOLT `#17..#19`, then `VOLT_LOAD` `#20`. Optional
-/// PMGR/extras, THERM and CLK are not sent.
-pub const STEPS: [u8; 9] = [1, 2, 3, 4, 16, 17, 18, 19, 20];
+/// `#16` PMU GPIO pin table, VOLT `#17..#19`, `VOLT_LOAD` `#20`, the CLK
+/// class SETs `#30..#34`, `CLK_LOAD` `#35/#36` and the class-6 CLK SET `#37`.
+/// Optional PMGR/extras and THERM `#23..#29` are not sent.
+pub const STEPS: [u8; 17] = [
+    1, 2, 3, 4, 16, 17, 18, 19, 20, 30, 31, 32, 33, 34, 35, 36, 37,
+];
 
 /// The stock `#16` PMU GPIO pin-table RPC (`unit 0x18`, `fn 0x04`, `0xd4` B).
 pub const GPIO_PIN_STOCK: u8 = 16;
@@ -72,7 +92,7 @@ const _: () = assert!(gp100_pmu_volt_groups::VOLT_POLICY_REGION_BYTES <= BUFFER_
 /// Why the guarded upload experiment refused or failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadError {
-    /// The parsed tables are not one of the proven P100 shapes, or a VOLT
+    /// The parsed tables are not one of the proven P100 shapes, or a VOLT/CLK
     /// window encoder refused a shape value. `stock` is the step that refused,
     /// or `0` before the first step.
     Provenance {
@@ -99,6 +119,9 @@ pub enum UploadError {
     GroupSet { stock: u8, error: PostStartError },
     /// The write session failed the `VOLT_LOAD` request.
     VoltLoad { error: PostStartError },
+    /// The write session failed a `CLK_LOAD` request (`#35`/`#36`); `stock` is
+    /// the failing request (`35` or `36`).
+    ClkLoad { stock: u8, error: PostStartError },
 }
 
 impl UploadError {
@@ -113,6 +136,7 @@ impl UploadError {
             Self::Surface { .. } => 5,
             Self::GroupSet { .. } => 6,
             Self::VoltLoad { .. } => 7,
+            Self::ClkLoad { .. } => 8,
         }
     }
 
@@ -127,6 +151,7 @@ impl UploadError {
             Self::Vbios | Self::Guard => 0,
             Self::GpioPins => GPIO_PIN_STOCK,
             Self::VoltLoad { .. } => 20,
+            Self::ClkLoad { stock, .. } => stock,
         }
     }
 
@@ -138,12 +163,15 @@ impl UploadError {
 
 /// Build one step's super-surface payload into `buffer[..region]`, validating
 /// every metadata entry, table shape and encoder before returning. `stock 20`
-/// has no surface payload and only validates its metadata.
+/// and the `CLK_LOAD` requests `#35/#36` have no surface payload and only
+/// validate their metadata.
 fn build_step_payload<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
     vb: &Vbios<'_>,
     gpio_rom: &Gp100Rom<'_>,
+    clk_provenance: gp100_pmu_clk_groups::LayoutProvenance,
+    calibration: &[AdcCalibration; CLK_ADC_VIN_COUNT],
     stock: u8,
     buffer: &mut [u8],
 ) -> Result<(), UploadError> {
@@ -289,6 +317,120 @@ fn build_step_payload<'r, T: Gp100TableSource<'r> + ?Sized>(
             }
             Ok(())
         }
+        35 | 36 => {
+            if spec.kind != UploadKind::BuiltRpc
+                || spec.unit != 0x0d
+                || spec.function != 0x0a
+                || spec.bytes != 0x20
+                || spec.scratch != 0
+                || spec.class.is_some()
+                || spec.set_surface.is_some()
+            {
+                return Err(UploadError::Plan {
+                    stock,
+                    refusal: gp100_pmu_upload::Refusal::UnprovenBody { stock },
+                });
+            }
+            Ok(())
+        }
+        30..=34 | 37 => {
+            let (Some(_surface), Some(region)) = (spec.set_surface, spec.set_region) else {
+                return Err(UploadError::Plan {
+                    stock,
+                    refusal: gp100_pmu_upload::Refusal::UnprovenPayload { stock },
+                });
+            };
+            if spec.kind != UploadKind::BoardObjectSet {
+                return Err(UploadError::Plan {
+                    stock,
+                    refusal: gp100_pmu_upload::Refusal::UnprovenPayload { stock },
+                });
+            }
+            let region = region as usize;
+            if buffer.len() < region {
+                return Err(UploadError::Buffer {
+                    stock,
+                    need: region,
+                    got: buffer.len(),
+                });
+            }
+            let out = &mut buffer[..region];
+            let refusal = |refusal| UploadError::Provenance { stock, refusal };
+            match stock {
+                30 => {
+                    if region != CLK_DOMAIN_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_DOMAIN_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_domain_window(tables, clk_provenance, out)
+                        .map_err(refusal)
+                }
+                31 => {
+                    if region != CLK_PROG_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_PROG_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_prog_window(tables, clk_provenance, out)
+                        .map_err(refusal)
+                }
+                32 => {
+                    if region != CLK_ADC_VIN_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_ADC_VIN_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_adc_vin_window(
+                        tables,
+                        calibration,
+                        clk_provenance,
+                        out,
+                    )
+                    .map_err(refusal)
+                }
+                33 => {
+                    if region != CLK_NAFLL_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_NAFLL_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_nafll_window(tables, clk_provenance, out)
+                        .map_err(refusal)
+                }
+                34 => {
+                    if region != CLK_VF_POINT_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_VF_POINT_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_vf_point_window(tables, clk_provenance, out)
+                        .map_err(refusal)
+                }
+                37 => {
+                    if region != CLK_FREQ_CONTROL_REGION_BYTES {
+                        return Err(UploadError::Buffer {
+                            stock,
+                            need: CLK_FREQ_CONTROL_REGION_BYTES,
+                            got: region,
+                        });
+                    }
+                    gp100_pmu_clk_groups::emit_clk_freq_control_window(tables, clk_provenance, out)
+                        .map_err(refusal)
+                }
+                _ => unreachable!(),
+            }
+        }
         _ => Err(UploadError::Plan {
             stock,
             refusal: gp100_pmu_upload::Refusal::UnknownRequest { stock },
@@ -309,19 +451,21 @@ fn guard_for<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Option<Voltage
     )
 }
 
-/// Uploads the PERF `#1..#4`, PMU GPIO `#16` and VOLT `#17..#19`
-/// super-surface SETs plus `#20 VOLT_LOAD` through the signed session's guarded write handle.
+/// Uploads the PERF `#1..#4`, PMU GPIO `#16`, VOLT `#17..#19` and CLK
+/// `#30..#34`/`#37` super-surface SETs plus `#20 VOLT_LOAD` and `#35/#36`
+/// `CLK_LOAD` through the signed session's guarded write handle.
 ///
 /// `tables` is the card's parsed P100 table set, `rom` its bounded PROM copy
 /// (for the PERF VBIOS encoder) and `buffer` a heap buffer of at least
 /// [`BUFFER_BYTES`]. Every table, payload and metadata check runs before the
 /// write handle is opened; then each step writes its pre-encoded region with
 /// [`Session::post_start_write`] write handle's `write_surface` and sends the allowlisted `BOARDOBJ_GRP_CMD`
-/// SET (or the bare `#16` GPIO pin-table RPC and `#20` `VOLT_LOAD` RPC) with
-/// the stock scratch size. THERM/CLK groups and clock/voltage registers are
-/// not touched. Any error fails closed: a payload/provenance error sends
-/// nothing, and a post-start error shuts the transport down and marks the
-/// session.
+/// SET (or the bare `#16` GPIO pin-table RPC, `#20` `VOLT_LOAD` RPC and
+/// `#35/#36` `CLK_LOAD` RPCs) with the stock scratch size. The CLK ADC/VIN
+/// calibration words are supplied as zero words in this experiment. THERM
+/// groups and clock/voltage registers are not touched. Any error fails closed:
+/// a payload/provenance error sends nothing, and a post-start error shuts the
+/// transport down and marks the session.
 #[inline(never)]
 pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
     session: &mut Session,
@@ -340,6 +484,22 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
     }
     let provenance = LayoutProvenance::p100(tables)
         .map_err(|refusal| UploadError::Provenance { stock: 0, refusal })?;
+    let clk_provenance = gp100_pmu_clk_groups::LayoutProvenance::p100(tables)
+        .map_err(|refusal| UploadError::Provenance { stock: 0, refusal })?;
+    let mut calibration = [AdcCalibration {
+        device_id: 0,
+        word_18: 0,
+        word_1c: 0,
+    }; CLK_ADC_VIN_COUNT];
+    for (slot, vin) in tables.clocks().vins.vins().enumerate() {
+        let Some(entry) = calibration.get_mut(slot) else {
+            return Err(UploadError::Provenance {
+                stock: 32,
+                refusal: gp100_pmu_volt_therm_clk::Refusal::ClkAdcCalibration,
+            });
+        };
+        entry.device_id = vin.device_id;
+    }
     let bit = rom_bit::locate_validated(rom).ok_or(UploadError::Vbios)?;
     let vb = Vbios::new(rom, bit as u32, 0, 0).ok_or(UploadError::Vbios)?;
     let gp100rom = Gp100Rom::new(rom).map_err(|_| UploadError::Vbios)?;
@@ -348,7 +508,16 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
     // Validate every step's payload before opening the write handle or
     // writing any surface; a refusal here sends nothing.
     for &stock in &STEPS {
-        build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
+        build_step_payload(
+            tables,
+            provenance,
+            &vb,
+            &gp100rom,
+            clk_provenance,
+            &calibration,
+            stock,
+            buffer,
+        )?;
     }
 
     let mut post = session
@@ -358,7 +527,16 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
         let spec = gp100_pmu_upload::plan_for(stock)
             .map_err(|refusal| UploadError::Plan { stock, refusal })?;
         if stock == GPIO_PIN_STOCK {
-            build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
+            build_step_payload(
+                tables,
+                provenance,
+                &vb,
+                &gp100rom,
+                clk_provenance,
+                &calibration,
+                stock,
+                buffer,
+            )?;
             post.call(host, &mut buffer[..GPIO_PIN_REQUEST_BYTES], 0)
                 .map_err(|error| UploadError::GroupSet { stock, error })?;
             continue;
@@ -375,6 +553,22 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
                 .map_err(|error| UploadError::VoltLoad { error })?;
             continue;
         }
+        if stock == 35 || stock == 36 {
+            let mut request = if stock == 35 {
+                gp100_pmu_upload::build_clk_load_vin_rpc()
+            } else {
+                gp100_pmu_upload::build_clk_load_average_rpc()
+            };
+            if request.len() != usize::from(spec.bytes) {
+                return Err(UploadError::Plan {
+                    stock,
+                    refusal: gp100_pmu_upload::Refusal::UnprovenBody { stock },
+                });
+            }
+            post.call(host, &mut request, usize::from(spec.scratch))
+                .map_err(|error| UploadError::ClkLoad { stock, error })?;
+            continue;
+        }
         let (Some(surface), Some(region)) = (spec.set_surface, spec.set_region) else {
             return Err(UploadError::Plan {
                 stock,
@@ -388,7 +582,16 @@ pub fn upload_volt_tables<'r, T: Gp100TableSource<'r> + ?Sized, H: Host>(
             });
         };
         let region = region as usize;
-        build_step_payload(tables, provenance, &vb, &gp100rom, stock, buffer)?;
+        build_step_payload(
+            tables,
+            provenance,
+            &vb,
+            &gp100rom,
+            clk_provenance,
+            &calibration,
+            stock,
+            buffer,
+        )?;
         let out = &buffer[..region];
         post.write_surface(host, surface, out)
             .map_err(|error| UploadError::Surface { stock, error })?;

@@ -34,7 +34,8 @@
 //! - `[O]` the CLK `#30..#34`/`#37` (classes 0x01..0x06) windows are proven
 //!   behind the production
 //!   [`LayoutProvenance::p100`](super::gp100_pmu_clk_groups::LayoutProvenance::p100)
-//!   token in `gp100_pmu_clk_groups`; this Vbios-only dispatcher has no
+//!   token in `gp100_pmu_clk_groups` and consumed by the guarded
+//!   `gp100_pmu_volt_upload` experiment; this Vbios-only dispatcher has no
 //!   parsed clock tables and keeps refusing them.
 //! - `[U]` no THERM payload encoder is proven on P100; THERM classes
 //!   0x24/0x25 have no layout at all. The extra requests #10..#13/#15 are

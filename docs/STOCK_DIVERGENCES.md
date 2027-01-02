@@ -459,14 +459,16 @@ Existing entries keep their original numbers.
   `gp100_plan` on (`2` auto, the default, on an exact `10de:15f8` only; `1` force keeps the historical
   `15f8` check; `0` off) it holds the application clock plan over the guarded move path (it asks for
   `TableSetup::Required` and by default is refused before any VOLT/CLK RPC: the signed start has
-  not sent the stock VOLT/CLK group SETs or `VOLT_LOAD` that `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE`
-  depend on. The opt-in `gp100_volt_upload=1` experiment uploads the proven PERF `#1..#4` and VOLT
-  `#17..#19` super-surface SETs, the `#16` PMU GPIO pin-table RPC and `#20 VOLT_LOAD` through the
-  signed session's guarded write handle (no THERM/CLK table SET and no clock or voltage register
-  write); only after that upload succeeds does `TableSetup::Required` readiness proceed to the boot
-  snapshot read (whose clock reply still needs the CLK tables), and any upload error refuses plan
-  readiness fail-closed with notes `4c47002e` and `4c470029` high byte `06` (experimental, not
-  production validated). A clean
+  not sent the stock VOLT/CLK group SETs or `VOLT_LOAD`/`CLK_LOAD` that
+  `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE` depend on. The opt-in `gp100_volt_upload=1` experiment
+  uploads the proven PERF `#1..#4`, VOLT `#17..#19` and CLK `#30..#34`/`#37` super-surface SETs,
+  the `#16` PMU GPIO pin-table RPC, `#20 VOLT_LOAD` and `#35/#36 CLK_LOAD` through the signed
+  session's guarded write handle (THERM `#23..#29` is not uploaded and no clock or voltage register
+  is written; the CLK ADC/VIN calibration words are zero placeholders in this experiment); only
+  after that upload succeeds does `TableSetup::Required` readiness proceed to the boot snapshot
+  read, and any upload error refuses plan readiness fail-closed with notes `4c47002e` and
+  `4c470029` high byte `06` (reason 8 is a `CLK_LOAD` failure; experimental, not production
+  validated). A clean
   firmware refusal of a boot snapshot
   request leaves the shared transport and board-power poller running; by default the measured boot
   rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each
@@ -493,8 +495,8 @@ Existing entries keep their original numbers.
   been posted, while a stop still waiting on `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. The write mode has no live caller except the `gp100_plan` path below (auto on an exact
-  `10de:15f8` by default, or forced), no validated P100
-  clock/voltage/thermal table encoders and no hardware run of a move or restore yet. No unload image for GP100 is known in 580.178.04. No channel has been
+  `10de:15f8` by default, or forced), no hardware-validated P100 clock/voltage upload or move/restore
+  yet and no THERM table encoder. No unload image for GP100 is known in 580.178.04. No channel has been
   validated on hardware behind this start, nor another memory clock. The firmware may use the sensor's I2C bus. The
   region has one place here, at the end of the video memory, and whether that is good would only show after it is
   protected. What stock does about a retired page there is not known. After the driver's shutdown callback nobody

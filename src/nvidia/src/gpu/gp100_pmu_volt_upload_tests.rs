@@ -8,9 +8,13 @@ use super::super::gp100_clock_move::{
     read_boot_snapshot, readiness_parts, readiness_parts_uploaded, NotReady as MoveNotReady,
     TableSetup,
 };
+use super::super::gp100_pmu_clk_groups::{
+    self, tests::clk_image, AdcCalibration, CLK_ADC_VIN_COUNT, CLK_ADC_VIN_REGION_BYTES,
+    CLK_DOMAIN_REGION_BYTES, CLK_FREQ_CONTROL_REGION_BYTES, CLK_NAFLL_REGION_BYTES,
+    CLK_PROG_REGION_BYTES, CLK_VF_POINT_REGION_BYTES,
+};
 use super::super::gp100_pmu_tables::Vbios;
 use super::super::gp100_pmu_upload::{plan_for, P100UploadReadiness};
-use super::super::gp100_pmu_volt_groups::tests::full_p100_image;
 use super::super::gp100_pmu_volt_groups::{
     self, emit_volt_device_window, emit_volt_policy_window, emit_volt_rail_window,
     LayoutProvenance, P100Shape,
@@ -47,7 +51,7 @@ fn expected_step(stock: u8) -> (u8, u8, Option<u8>) {
 fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
     for (stride, shape) in [(34u8, P100Shape::Image41), (42u8, P100Shape::Image4d)] {
         assert_eq!(shape.controller_stride(), stride);
-        let image = full_p100_image(stride);
+        let image = clk_image(stride);
         let tables = parse(&image);
         let provenance = LayoutProvenance::p100(&tables).expect("production provenance");
         assert_eq!(provenance.shape(), Some(shape));
@@ -81,17 +85,25 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                     );
                 } else if stock == GPIO_PIN_STOCK {
                     assert_eq!(*parameter & 0xff, 0x20, "stock #16 pin count");
+                } else if stock == 35 {
+                    assert_eq!(*parameter, 2, "CLK_LOAD VIN feature");
+                } else if stock == 36 {
+                    assert_eq!(*parameter, 4, "CLK_LOAD average feature");
                 } else {
                     assert_eq!(*parameter, 0, "stock #{stock} has no class");
                 }
             }
-            // #16 is sent once; THERM (#23..#29) and CLK (#30..#37) are not.
+            // #16 is sent once; THERM (#23..#29) is not sent; CLK (#30..#37)
+            // is sent.
             assert_eq!(
                 requests.iter().filter(|(unit, ..)| *unit == 0x18).count(),
                 1
             );
             assert!(!requests.iter().any(|(unit, ..)| *unit == 0x14));
-            assert!(!requests.iter().any(|(unit, ..)| *unit == 0x0d));
+            assert_eq!(
+                requests.iter().filter(|(unit, ..)| *unit == 0x0d).count(),
+                8
+            );
             assert!(STEPS.contains(&GPIO_PIN_STOCK));
             let mut readiness = P100UploadReadiness::new();
             for stock in 1..=4u8 {
@@ -156,6 +168,95 @@ fn upload_sends_the_proven_steps_in_stock_order_and_writes_the_windows() {
                     "VOLT stock #{stock}"
                 );
             }
+            let clk_provenance =
+                gp100_pmu_clk_groups::LayoutProvenance::p100(&tables).expect("CLK provenance");
+            let mut calibration = [AdcCalibration {
+                device_id: 0,
+                word_18: 0,
+                word_1c: 0,
+            }; CLK_ADC_VIN_COUNT];
+            for (slot, vin) in tables.clocks().vins.vins().enumerate() {
+                calibration[slot].device_id = vin.device_id;
+            }
+            for (stock, offset, region) in [
+                (
+                    30u8,
+                    plan_for(30).unwrap().set_surface.unwrap(),
+                    CLK_DOMAIN_REGION_BYTES,
+                ),
+                (
+                    31,
+                    plan_for(31).unwrap().set_surface.unwrap(),
+                    CLK_PROG_REGION_BYTES,
+                ),
+                (
+                    32,
+                    plan_for(32).unwrap().set_surface.unwrap(),
+                    CLK_ADC_VIN_REGION_BYTES,
+                ),
+                (
+                    33,
+                    plan_for(33).unwrap().set_surface.unwrap(),
+                    CLK_NAFLL_REGION_BYTES,
+                ),
+                (
+                    34,
+                    plan_for(34).unwrap().set_surface.unwrap(),
+                    CLK_VF_POINT_REGION_BYTES,
+                ),
+                (
+                    37,
+                    plan_for(37).unwrap().set_surface.unwrap(),
+                    CLK_FREQ_CONTROL_REGION_BYTES,
+                ),
+            ] {
+                let mut expected = vec![0u8; region];
+                match stock {
+                    30 => gp100_pmu_clk_groups::emit_clk_domain_window(
+                        &tables,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    31 => gp100_pmu_clk_groups::emit_clk_prog_window(
+                        &tables,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    32 => gp100_pmu_clk_groups::emit_clk_adc_vin_window(
+                        &tables,
+                        &calibration,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    33 => gp100_pmu_clk_groups::emit_clk_nafll_window(
+                        &tables,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    34 => gp100_pmu_clk_groups::emit_clk_vf_point_window(
+                        &tables,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    37 => gp100_pmu_clk_groups::emit_clk_freq_control_window(
+                        &tables,
+                        clk_provenance,
+                        &mut expected,
+                    )
+                    .unwrap(),
+                    _ => unreachable!(),
+                }
+                assert_eq!(
+                    surface_bytes(card, offset, region),
+                    expected,
+                    "CLK stock #{stock}"
+                );
+            }
 
             // The plan's next step (read-only boot snapshot) proceeds after
             // the upload: both rails and the four report clocks answer.
@@ -202,7 +303,7 @@ fn readiness_allows_table_setup_required_only_after_the_upload_experiment() {
 #[test]
 fn upload_refuses_a_non_proven_shape_before_any_request() {
     let image = {
-        let mut image = full_p100_image(42);
+        let mut image = clk_image(42);
         // Differing policy settle word: parses and validates generically,
         // refused by the production shape check.
         let policy =
@@ -241,7 +342,7 @@ fn upload_refuses_a_non_proven_shape_before_any_request() {
 
 #[test]
 fn upload_refuses_a_short_buffer_and_unusable_guard_before_any_request() {
-    let image = full_p100_image(42);
+    let image = clk_image(42);
     let tables = parse(&image);
     let mut card = Card::new();
     card.pmu_memory_bytes = 0x1000;
@@ -265,7 +366,7 @@ fn upload_refuses_a_short_buffer_and_unusable_guard_before_any_request() {
     });
 
     // A rail boot voltage above the device maximum cannot form a guard.
-    let mut bad_image = full_p100_image(42);
+    let mut bad_image = clk_image(42);
     let rails = u32::from_le_bytes(
         bad_image.rom[0x140 + 0x68..0x140 + 0x6c]
             .try_into()
@@ -300,7 +401,7 @@ fn upload_refuses_a_short_buffer_and_unusable_guard_before_any_request() {
 
 #[test]
 fn upload_set_failure_fails_the_session_closed_without_later_requests() {
-    let image = full_p100_image(42);
+    let image = clk_image(42);
     let tables = parse(&image);
     let mut card = Card::with(Wrong::Refuses(3));
     card.pmu_memory_bytes = 0x1000;
@@ -330,7 +431,7 @@ fn upload_set_failure_fails_the_session_closed_without_later_requests() {
 
 #[test]
 fn upload_surface_write_failure_fails_the_session_closed_before_any_set() {
-    let image = full_p100_image(42);
+    let image = clk_image(42);
     let tables = parse(&image);
     let mut card = Card::new();
     card.pmu_memory_bytes = 0x1000;
@@ -348,6 +449,39 @@ fn upload_surface_write_failure_fails_the_session_closed_before_any_set() {
             })
         );
         assert_eq!(card.requests.len(), requests, "no SET reached the PMU");
+        assert!(!transport.is_ready());
+        assert!(session.distrusted());
+        assert!(!session.pmu_runs());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
+}
+
+#[test]
+fn upload_clk_load_failure_fails_the_session_closed_without_later_requests() {
+    let image = clk_image(42);
+    let tables = parse(&image);
+    // The signed start sends three requests; the upload steps before `#35`
+    // are `#1..#4`, `#16`, `#17..#20` and `#30..#34` (14 requests), so `#35`
+    // is request index 17.
+    let mut card = Card::with(Wrong::Refuses(17));
+    card.pmu_memory_bytes = 0x1000;
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let mut buffer = vec![0u8; BUFFER_BYTES];
+        assert_eq!(
+            upload_volt_tables(session, transport, card, &image.rom, &tables, &mut buffer),
+            Err(UploadError::ClkLoad {
+                stock: 35,
+                error: gp100_secure_boot::Error::PmuFirmware,
+            })
+        );
+        assert_eq!(
+            card.requests.len(),
+            3 + STEPS.iter().position(|&stock| stock == 35).unwrap() + 1,
+            "only the requests through #35 reached the PMU"
+        );
         assert!(!transport.is_ready());
         assert!(session.distrusted());
         assert!(!session.pmu_runs());
@@ -408,5 +542,21 @@ fn upload_error_codes_and_notes_are_stable() {
         }
         .note(),
         (20 << 8) | 7
+    );
+    assert_eq!(
+        UploadError::ClkLoad {
+            stock: 35,
+            error: gp100_secure_boot::Error::PmuFirmware,
+        }
+        .note(),
+        (35 << 8) | 8
+    );
+    assert_eq!(
+        UploadError::ClkLoad {
+            stock: 36,
+            error: gp100_secure_boot::Error::Timeout,
+        }
+        .note(),
+        (36 << 8) | 8
     );
 }

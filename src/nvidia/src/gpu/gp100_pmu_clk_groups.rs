@@ -404,23 +404,39 @@ fn clk_header(out: &mut [u8], class: u8, kind: u8, tag: u8, count: u8) -> u32 {
 
 /// Serializes the CLK_DOMAIN group header (0x70 bytes): the captured E32
 /// prefix and DOMAIN extension words `[O]`.
-pub fn clk_domain_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+pub fn clk_domain_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
-) -> Result<[u8; CLK_DOMAIN_HEADER_BYTES], Refusal> {
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_DOMAIN_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_DOMAIN_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_DOMAIN, provenance)?;
-    let mut out = [0u8; CLK_DOMAIN_HEADER_BYTES];
     let slots = (32 - validated.clk.domain_mask.leading_zeros()) as u8;
-    clk_header(&mut out, CLASS_CLK_DOMAIN, 1, 0xff, slots);
-    le::idx::put_u32(&mut out, 0x0c, validated.clk.programmable_mask);
-    le::idx::put_u16(&mut out, 0x14, tables.clocks().domains.sampling_period_ms);
-    le::idx::put_u16(&mut out, 0x1a, 0xffff);
+    clk_header(out, CLASS_CLK_DOMAIN, 1, 0xff, slots);
+    le::idx::put_u32(out, 0x0c, validated.clk.programmable_mask);
+    le::idx::put_u16(out, 0x14, tables.clocks().domains.sampling_period_ms);
+    le::idx::put_u16(out, 0x1a, 0xffff);
     out[0x1c] = 0x31;
     out[0x1f] = 1;
     out[0x20] = 1;
     out[0x24] = 2;
     le::idx::copy(&mut out[0x50..0x60], &DOMAIN_HEADER_TAIL);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn clk_domain_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+) -> Result<[u8; CLK_DOMAIN_HEADER_BYTES], Refusal> {
+    let mut out = [0u8; CLK_DOMAIN_HEADER_BYTES];
+    clk_domain_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -433,8 +449,14 @@ pub fn clk_domain_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     domain: &ClockDomain,
     provenance: LayoutProvenance,
-    out: &mut [u8; CLK_DOMAIN_ENTRY_BYTES],
+    out: &mut [u8],
 ) -> Result<(), Refusal> {
+    if out.len() != CLK_DOMAIN_ENTRY_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_DOMAIN_ENTRY_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_DOMAIN, provenance)?;
     let clocks = tables.clocks();
@@ -519,46 +541,47 @@ pub fn emit_clk_domain_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_DOMAIN_REGION_BYTES, out.len())?;
-    let header = clk_domain_header(tables, provenance)?;
+    clk_domain_header_into(tables, provenance, &mut out[..CLK_DOMAIN_HEADER_BYTES])?;
+    le::idx::zero(&mut out[CLK_DOMAIN_HEADER_BYTES..]);
     for domain in tables.clocks().domains.domains() {
-        let mut entry = [0u8; CLK_DOMAIN_ENTRY_BYTES];
-        clk_domain_entry(tables, domain, provenance, &mut entry)?;
-    }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_DOMAIN_HEADER_BYTES], &header);
-    for domain in tables.clocks().domains.domains() {
-        let mut entry = [0u8; CLK_DOMAIN_ENTRY_BYTES];
-        clk_domain_entry(tables, domain, provenance, &mut entry)?;
         let at = CLK_DOMAIN_HEADER_BYTES + usize::from(domain.index) * CLK_DOMAIN_ENTRY_BYTES;
-        let end = at + CLK_DOMAIN_ENTRY_BYTES;
-        let Some(slot) = out.get_mut(at..end) else {
-            return Err(Refusal::BufferLength {
-                expected: end as u32,
-                got: out.len() as u32,
-            });
-        };
-        le::idx::copy(slot, &entry);
+        clk_domain_entry(
+            tables,
+            domain,
+            provenance,
+            &mut out[at..at + CLK_DOMAIN_ENTRY_BYTES],
+        )?;
     }
     Ok(())
 }
 
 /// Serializes the CLK_PROG group header (0x30 bytes) `[O]`.
+pub fn clk_prog_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_PROG_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_PROG_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
+    let validated = validate(tables)?;
+    refuse_template(tables, CLASS_CLK_PROG, provenance)?;
+    clk_header(out, CLASS_CLK_PROG, 2, 0xff, validated.clk.program_count);
+    out[0x28] = PROG_SLAVE_COUNT;
+    out[0x29] = PROG_VF_COUNT;
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn clk_prog_header<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
 ) -> Result<[u8; CLK_PROG_HEADER_BYTES], Refusal> {
-    let validated = validate(tables)?;
-    refuse_template(tables, CLASS_CLK_PROG, provenance)?;
     let mut out = [0u8; CLK_PROG_HEADER_BYTES];
-    clk_header(
-        &mut out,
-        CLASS_CLK_PROG,
-        2,
-        0xff,
-        validated.clk.program_count,
-    );
-    out[0x28] = PROG_SLAVE_COUNT;
-    out[0x29] = PROG_VF_COUNT;
+    clk_prog_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -567,8 +590,14 @@ pub fn clk_prog_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     program: &ClockProgram,
     provenance: LayoutProvenance,
-    out: &mut [u8; CLK_PROG_ENTRY_BYTES],
+    out: &mut [u8],
 ) -> Result<(), Refusal> {
+    if out.len() != CLK_PROG_ENTRY_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_PROG_ENTRY_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let _validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_PROG, provenance)?;
     let parsed = tables
@@ -642,41 +671,48 @@ pub fn emit_clk_prog_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_PROG_REGION_BYTES, out.len())?;
-    let header = clk_prog_header(tables, provenance)?;
+    clk_prog_header_into(tables, provenance, &mut out[..CLK_PROG_HEADER_BYTES])?;
+    le::idx::zero(&mut out[CLK_PROG_HEADER_BYTES..]);
     for program in tables.clocks().programs.programs() {
-        let mut entry = [0u8; CLK_PROG_ENTRY_BYTES];
-        clk_prog_entry(tables, program, provenance, &mut entry)?;
-    }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_PROG_HEADER_BYTES], &header);
-    for program in tables.clocks().programs.programs() {
-        let mut entry = [0u8; CLK_PROG_ENTRY_BYTES];
-        clk_prog_entry(tables, program, provenance, &mut entry)?;
         let at = CLK_PROG_HEADER_BYTES + usize::from(program.index) * CLK_PROG_ENTRY_BYTES;
-        let end = at + CLK_PROG_ENTRY_BYTES;
-        let Some(slot) = out.get_mut(at..end) else {
-            return Err(Refusal::BufferLength {
-                expected: end as u32,
-                got: out.len() as u32,
-            });
-        };
-        le::idx::copy(slot, &entry);
+        clk_prog_entry(
+            tables,
+            program,
+            provenance,
+            &mut out[at..at + CLK_PROG_ENTRY_BYTES],
+        )?;
     }
     Ok(())
 }
 
 /// Serializes the CLK_ADC_VIN group header (0x30 bytes) `[O]`.
+pub fn clk_adc_vin_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_ADC_VIN_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_ADC_VIN_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
+    let validated = validate(tables)?;
+    refuse_template(tables, CLASS_CLK_ADC_VIN, provenance)?;
+    let mask = clk_header(out, CLASS_CLK_ADC_VIN, 1, 3, validated.clk.vin_count);
+    out[0x0c] = 1;
+    out[0x0d] = (tables.clocks().vins.flags0 >> 3) & 1;
+    le::idx::put_u32(out, 0x10, mask);
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn clk_adc_vin_header<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
 ) -> Result<[u8; CLK_ADC_VIN_HEADER_BYTES], Refusal> {
-    let validated = validate(tables)?;
-    refuse_template(tables, CLASS_CLK_ADC_VIN, provenance)?;
     let mut out = [0u8; CLK_ADC_VIN_HEADER_BYTES];
-    let mask = clk_header(&mut out, CLASS_CLK_ADC_VIN, 1, 3, validated.clk.vin_count);
-    out[0x0c] = 1;
-    out[0x0d] = (tables.clocks().vins.flags0 >> 3) & 1;
-    le::idx::put_u32(&mut out, 0x10, mask);
+    clk_adc_vin_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -687,8 +723,14 @@ pub fn clk_adc_vin_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
     vin: &super::gp100_clock_tables::Vin,
     calibration: &AdcCalibration,
     provenance: LayoutProvenance,
-    out: &mut [u8; CLK_ADC_VIN_ENTRY_BYTES],
+    out: &mut [u8],
 ) -> Result<(), Refusal> {
+    if out.len() != CLK_ADC_VIN_ENTRY_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_ADC_VIN_ENTRY_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let _validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_ADC_VIN, provenance)?;
     let parsed = tables
@@ -734,57 +776,54 @@ pub fn emit_clk_adc_vin_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_ADC_VIN_REGION_BYTES, out.len())?;
-    let header = clk_adc_vin_header(tables, provenance)?;
     if usize::from(tables.clocks().vins.count()) != CLK_ADC_VIN_COUNT {
         return Err(Refusal::ClkShapeMismatch);
     }
     for vin in tables.clocks().vins.vins() {
-        let matching = calibration
+        if calibration
             .iter()
             .filter(|entry| entry.device_id == vin.device_id)
-            .count();
-        if matching != 1 {
+            .count()
+            != 1
+        {
             return Err(Refusal::ClkAdcCalibration);
         }
-        let entry = calibration
-            .iter()
-            .find(|entry| entry.device_id == vin.device_id)
-            .ok_or(Refusal::ClkAdcCalibration)?;
-        let mut scratch = [0u8; CLK_ADC_VIN_ENTRY_BYTES];
-        clk_adc_vin_entry(tables, vin, entry, provenance, &mut scratch)?;
     }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_ADC_VIN_HEADER_BYTES], &header);
+    clk_adc_vin_header_into(tables, provenance, &mut out[..CLK_ADC_VIN_HEADER_BYTES])?;
+    le::idx::zero(&mut out[CLK_ADC_VIN_HEADER_BYTES..]);
     for vin in tables.clocks().vins.vins() {
         let entry = calibration
             .iter()
             .find(|entry| entry.device_id == vin.device_id)
             .ok_or(Refusal::ClkAdcCalibration)?;
-        let mut scratch = [0u8; CLK_ADC_VIN_ENTRY_BYTES];
-        clk_adc_vin_entry(tables, vin, entry, provenance, &mut scratch)?;
         let at = CLK_ADC_VIN_HEADER_BYTES + usize::from(vin.index) * CLK_ADC_VIN_ENTRY_BYTES;
-        let end = at + CLK_ADC_VIN_ENTRY_BYTES;
-        let Some(slot) = out.get_mut(at..end) else {
-            return Err(Refusal::BufferLength {
-                expected: end as u32,
-                got: out.len() as u32,
-            });
-        };
-        le::idx::copy(slot, &scratch);
+        clk_adc_vin_entry(
+            tables,
+            vin,
+            entry,
+            provenance,
+            &mut out[at..at + CLK_ADC_VIN_ENTRY_BYTES],
+        )?;
     }
     Ok(())
 }
 
 /// Serializes the CLK_NAFLL group header (0x30 bytes) `[O]`.
-pub fn clk_nafll_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+pub fn clk_nafll_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
-) -> Result<[u8; CLK_NAFLL_HEADER_BYTES], Refusal> {
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_NAFLL_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_NAFLL_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_NAFLL, provenance)?;
     let clocks = tables.clocks();
-    let mut out = [0u8; CLK_NAFLL_HEADER_BYTES];
-    let mask = clk_header(&mut out, CLASS_CLK_NAFLL, 1, 1, validated.clk.fll_count);
+    let mask = clk_header(out, CLASS_CLK_NAFLL, 1, 1, validated.clk.fll_count);
     let mut gpc_mask = 0u32;
     for fll in clocks.flls.flls() {
         if fll.domain == 0 {
@@ -793,13 +832,23 @@ pub fn clk_nafll_header<'r, T: Gp100TableSource<'r> + ?Sized>(
                 .ok_or(Refusal::ClkShapeMismatch)?;
         }
     }
-    le::idx::put_u32(&mut out, 0x0c, mask);
-    le::idx::put_u32(&mut out, 0x10, NAFLL_LUT_STEP_UV);
-    le::idx::put_u32(&mut out, 0x14, NAFLL_LUT_MIN_UV);
-    le::idx::put_u16(&mut out, 0x18, NAFLL_GPC_POINTS);
-    le::idx::put_u16(&mut out, 0x1a, clocks.flls.max_min_freq_mhz);
-    le::idx::put_u32(&mut out, 0x1c, mask);
-    le::idx::put_u32(&mut out, 0x20, mask ^ gpc_mask);
+    le::idx::put_u32(out, 0x0c, mask);
+    le::idx::put_u32(out, 0x10, NAFLL_LUT_STEP_UV);
+    le::idx::put_u32(out, 0x14, NAFLL_LUT_MIN_UV);
+    le::idx::put_u16(out, 0x18, NAFLL_GPC_POINTS);
+    le::idx::put_u16(out, 0x1a, clocks.flls.max_min_freq_mhz);
+    le::idx::put_u32(out, 0x1c, mask);
+    le::idx::put_u32(out, 0x20, mask ^ gpc_mask);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn clk_nafll_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+) -> Result<[u8; CLK_NAFLL_HEADER_BYTES], Refusal> {
+    let mut out = [0u8; CLK_NAFLL_HEADER_BYTES];
+    clk_nafll_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -808,8 +857,14 @@ pub fn clk_nafll_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     fll: &super::gp100_clock_tables::Fll,
     provenance: LayoutProvenance,
-    out: &mut [u8; CLK_NAFLL_ENTRY_BYTES],
+    out: &mut [u8],
 ) -> Result<(), Refusal> {
+    if out.len() != CLK_NAFLL_ENTRY_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_NAFLL_ENTRY_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let _validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_NAFLL, provenance)?;
     let parsed = tables
@@ -868,40 +923,47 @@ pub fn emit_clk_nafll_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_NAFLL_REGION_BYTES, out.len())?;
-    let header = clk_nafll_header(tables, provenance)?;
+    clk_nafll_header_into(tables, provenance, &mut out[..CLK_NAFLL_HEADER_BYTES])?;
+    le::idx::zero(&mut out[CLK_NAFLL_HEADER_BYTES..]);
     for fll in tables.clocks().flls.flls() {
-        let mut entry = [0u8; CLK_NAFLL_ENTRY_BYTES];
-        clk_nafll_entry(tables, fll, provenance, &mut entry)?;
-    }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_NAFLL_HEADER_BYTES], &header);
-    for fll in tables.clocks().flls.flls() {
-        let mut entry = [0u8; CLK_NAFLL_ENTRY_BYTES];
-        clk_nafll_entry(tables, fll, provenance, &mut entry)?;
         let at = CLK_NAFLL_HEADER_BYTES + usize::from(fll.index) * CLK_NAFLL_ENTRY_BYTES;
-        let end = at + CLK_NAFLL_ENTRY_BYTES;
-        let Some(slot) = out.get_mut(at..end) else {
-            return Err(Refusal::BufferLength {
-                expected: end as u32,
-                got: out.len() as u32,
-            });
-        };
-        le::idx::copy(slot, &entry);
+        clk_nafll_entry(
+            tables,
+            fll,
+            provenance,
+            &mut out[at..at + CLK_NAFLL_ENTRY_BYTES],
+        )?;
     }
     Ok(())
 }
 
 /// Serializes the CLK_VF_POINT group header (0x110 bytes) `[O]`.
-pub fn clk_vf_point_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+pub fn clk_vf_point_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
-) -> Result<[u8; CLK_VF_POINT_HEADER_BYTES], Refusal> {
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_VF_POINT_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_VF_POINT_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     validate(tables)?;
     refuse_template(tables, CLASS_CLK_VF_POINT, provenance)?;
     let plan = VfPlan::from_tables(tables)?;
     let count = u8::try_from(plan.vf_count).map_err(|_| Refusal::ClkShapeMismatch)?;
+    clk_header(out, CLASS_CLK_VF_POINT, 5, 0xff, count);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn clk_vf_point_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+) -> Result<[u8; CLK_VF_POINT_HEADER_BYTES], Refusal> {
     let mut out = [0u8; CLK_VF_POINT_HEADER_BYTES];
-    clk_header(&mut out, CLASS_CLK_VF_POINT, 5, 0xff, count);
+    clk_vf_point_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -917,8 +979,8 @@ pub fn emit_clk_vf_point_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_VF_POINT_REGION_BYTES, out.len())?;
+    clk_vf_point_header_into(tables, provenance, &mut out[..CLK_VF_POINT_HEADER_BYTES])?;
     let plan = VfPlan::from_tables(tables)?;
-    let header = clk_vf_point_header(tables, provenance)?;
     let programs = tables.clocks().programs.programs();
     for &index in &plan.table_programs[..plan.table_count] {
         let _ = programs
@@ -928,8 +990,7 @@ pub fn emit_clk_vf_point_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     if VF_POINT_LUT_ENTRIES * VF_POINT_GPC_POINTS + plan.table_count * 2 != plan.vf_count {
         return Err(Refusal::ClkShapeMismatch);
     }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_VF_POINT_HEADER_BYTES], &header);
+    le::idx::zero(&mut out[CLK_VF_POINT_HEADER_BYTES..]);
     let mut slot = 0usize;
     for _ in 0..VF_POINT_LUT_ENTRIES {
         for point in 0..VF_POINT_GPC_POINTS {
@@ -960,25 +1021,41 @@ pub fn emit_clk_vf_point_window<'r, T: Gp100TableSource<'r> + ?Sized>(
 }
 
 /// Serializes the CLK_FREQ_CONTROL group header (0x20 bytes) `[O]`.
-pub fn clk_freq_control_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+pub fn clk_freq_control_header_into<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     provenance: LayoutProvenance,
-) -> Result<[u8; CLK_FREQ_CONTROL_HEADER_BYTES], Refusal> {
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    if out.len() != CLK_FREQ_CONTROL_HEADER_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_FREQ_CONTROL_HEADER_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_FREQ_CONTROL, provenance)?;
-    let mut out = [0u8; CLK_FREQ_CONTROL_HEADER_BYTES];
     clk_header(
-        &mut out,
+        out,
         CLASS_CLK_FREQ_CONTROL,
         1,
         0xff,
         validated.clk.controller_count,
     );
     le::idx::put_u32(
-        &mut out,
+        out,
         0x0c,
         u32::from(tables.clocks().controllers.sampling_period_ms),
     );
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn clk_freq_control_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+) -> Result<[u8; CLK_FREQ_CONTROL_HEADER_BYTES], Refusal> {
+    let mut out = [0u8; CLK_FREQ_CONTROL_HEADER_BYTES];
+    clk_freq_control_header_into(tables, provenance, &mut out)?;
     Ok(out)
 }
 
@@ -988,8 +1065,14 @@ pub fn clk_freq_control_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
     tables: &T,
     controller: &super::gp100_clock_tables::FreqController,
     provenance: LayoutProvenance,
-    out: &mut [u8; CLK_FREQ_CONTROL_ENTRY_BYTES],
+    out: &mut [u8],
 ) -> Result<(), Refusal> {
+    if out.len() != CLK_FREQ_CONTROL_ENTRY_BYTES {
+        return Err(Refusal::BufferLength {
+            expected: CLK_FREQ_CONTROL_ENTRY_BYTES as u32,
+            got: out.len() as u32,
+        });
+    }
     let _validated = validate(tables)?;
     refuse_template(tables, CLASS_CLK_FREQ_CONTROL, provenance)?;
     let parsed = tables
@@ -997,7 +1080,19 @@ pub fn clk_freq_control_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
         .controllers
         .get(controller.index)
         .ok_or(Refusal::ClkShapeMismatch)?;
-    if parsed != controller {
+    let mut differs = parsed.index != controller.index
+        || parsed.domain != controller.domain
+        || parsed.id != controller.id
+        || parsed.freq_mode != controller.freq_mode
+        || parsed.slowdown_pct_min != controller.slowdown_pct_min
+        || parsed.poison != controller.poison;
+    for n in 0..7 {
+        differs |= parsed.params[n] != controller.params[n];
+    }
+    for n in 0..8 {
+        differs |= parsed.extra[n] != controller.extra[n];
+    }
+    if differs {
         return Err(Refusal::ClkShapeMismatch);
     }
     if controller.extra[3] != 0 || controller.extra[7] != 0 {
@@ -1017,7 +1112,7 @@ pub fn clk_freq_control_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
         le::idx::put_u32(out, 0x24 + 4 * n, param);
     }
     out[0x38] = controller.slowdown_pct_min;
-    out[0x39] = u8::from(controller.poison);
+    out[0x39] = controller.poison;
     out[0x3a] = controller.extra[4];
     out[0x3c] = controller.extra[5];
     out[0x3d] = controller.extra[6];
@@ -1037,26 +1132,21 @@ pub fn emit_clk_freq_control_window<'r, T: Gp100TableSource<'r> + ?Sized>(
     out: &mut [u8],
 ) -> Result<(), Refusal> {
     check_window_len(CLK_FREQ_CONTROL_REGION_BYTES, out.len())?;
-    let header = clk_freq_control_header(tables, provenance)?;
+    clk_freq_control_header_into(
+        tables,
+        provenance,
+        &mut out[..CLK_FREQ_CONTROL_HEADER_BYTES],
+    )?;
+    le::idx::zero(&mut out[CLK_FREQ_CONTROL_HEADER_BYTES..]);
     for controller in tables.clocks().controllers.controllers() {
-        let mut entry = [0u8; CLK_FREQ_CONTROL_ENTRY_BYTES];
-        clk_freq_control_entry(tables, controller, provenance, &mut entry)?;
-    }
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..CLK_FREQ_CONTROL_HEADER_BYTES], &header);
-    for controller in tables.clocks().controllers.controllers() {
-        let mut entry = [0u8; CLK_FREQ_CONTROL_ENTRY_BYTES];
-        clk_freq_control_entry(tables, controller, provenance, &mut entry)?;
         let at = CLK_FREQ_CONTROL_HEADER_BYTES
             + usize::from(controller.index) * CLK_FREQ_CONTROL_ENTRY_BYTES;
-        let end = at + CLK_FREQ_CONTROL_ENTRY_BYTES;
-        let Some(slot) = out.get_mut(at..end) else {
-            return Err(Refusal::BufferLength {
-                expected: end as u32,
-                got: out.len() as u32,
-            });
-        };
-        le::idx::copy(slot, &entry);
+        clk_freq_control_entry(
+            tables,
+            controller,
+            provenance,
+            &mut out[at..at + CLK_FREQ_CONTROL_ENTRY_BYTES],
+        )?;
     }
     Ok(())
 }

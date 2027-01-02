@@ -235,7 +235,7 @@ fn install_clk_tables(image: &mut Image, stride: u8) {
 
 /// A synthetic P100 image with the captured clock-table shape and values
 /// for both supported controller strides (no vendor bytes embedded).
-fn clk_image(stride: u8) -> Image {
+pub(crate) fn clk_image(stride: u8) -> Image {
     let mut image = full_p100_image(stride);
     extend_vfe(&mut image, 0x60);
     install_clk_tables(&mut image, stride);

@@ -9,13 +9,13 @@
 //! the signed P100 start leaves only the PMU firmware and graphics bootstraps running, so the
 //! board tables and `VOLT_LOAD` the stock `VOLT_RAIL_GET_VOLTAGE` read depends on have not been
 //! sent, and no direct rail read is sent to the unloaded unit. The opt-in `gp100_volt_upload=1`
-//! experiment uploads the PERF `#1..#4` and VOLT `#17..#19` super-surface SETs, the `#16` PMU
-//! GPIO pin table and `#20 VOLT_LOAD` through the signed session's guarded write handle (no
-//! THERM/CLK table and no clock or voltage register write); only after that upload returns
-//! success does `TableSetup::Required` readiness proceed to the boot snapshot read (whose clock
-//! reply still needs the CLK tables this experiment does not upload). Any upload error records
-//! note `4c47002e`, refuses with `4c470029` high byte `06`, and fails closed. The experiment is
-//! not production validated.
+//! experiment uploads the PERF `#1..#4`, VOLT `#17..#19` and CLK `#30..#34`/`#37` super-surface
+//! SETs, the `#16` PMU GPIO pin table, `#20 VOLT_LOAD` and `#35/#36` `CLK_LOAD` through the signed
+//! session's guarded write handle (THERM `#23..#29` is not uploaded and no clock or voltage
+//! register is written); only after that upload returns success does `TableSetup::Required`
+//! readiness proceed to the boot snapshot read (the CLK ADC/VIN calibration words are zero
+//! placeholder inputs in this experiment). Any upload error records note `4c47002e`, refuses with
+//! `4c470029` high byte `06`, and fails closed. The experiment is not production validated.
 //!
 //! An enabled plan (`gp100_plan` on: `2` auto on exact `10de:15f8` by default, or `1` force)
 //! validates its boot point and every move target against the
@@ -126,10 +126,10 @@ pub(crate) const NOTE_GP100_PLAN_THERMAL: u32 = 0x4c47_002c;
 /// (`0xffff` when none).
 pub(crate) const NOTE_GP100_PLAN_IDLE: u32 = 0x4c47_002d;
 /// GP100 guarded board-table upload experiment (`gp100_volt_upload=1`, `4c47002e`): `0` when all
-/// nine stock-order steps (`#1..#4`, `#16`, `#17..#19`, `#20`) uploaded, otherwise
-/// `(stock << 8) | reason` with `reason` 1 tables/provenance, 2 plan metadata/payload, 3 buffer,
-/// 4 guard, 5 surface write, 6 SET/RPC request (the `#16` call is stock 16), 7 `VOLT_LOAD` and
-/// `stock` 0 before the first step.
+/// seventeen stock-order steps (`#1..#4`, `#16`, `#17..#19`, `#20`, `#30..#34`, `#35`, `#36`,
+/// `#37`) uploaded, otherwise `(stock << 8) | reason` with `reason` 1 tables/provenance, 2 plan
+/// metadata/payload, 3 buffer, 4 guard, 5 surface write, 6 SET/RPC request (the `#16` call is
+/// stock 16), 7 `VOLT_LOAD`, 8 `CLK_LOAD` (`#35`/`#36`), and `stock` 0 before the first step.
 pub(crate) const NOTE_GP100_PLAN_UPLOAD: u32 = 0x4c47_002e;
 
 /// Upper bound of the PROM bytes copied for the P100 plan tables. A table pointing beyond it is
@@ -149,7 +149,8 @@ pub(crate) enum PlanRefusal {
     /// 4 table encoders (unproven board-table uploads).
     Readiness(u8),
     /// The guarded board-table upload experiment refused: 1 tables/provenance, 2 plan
-    /// metadata/payload, 3 buffer, 4 guard, 5 surface write, 6 SET request, 7 `VOLT_LOAD`.
+    /// metadata/payload, 3 buffer, 4 guard, 5 surface write, 6 SET request, 7 `VOLT_LOAD`,
+    /// 8 `CLK_LOAD`.
     Upload(u8),
     /// The boot snapshot or its validation was refused: 1 not ready, 2 reply, 3 rail, 4 clock
     /// reply, 5 clock mismatch, 6 rail-target validation, 7 live fuse read of the VFE variables,

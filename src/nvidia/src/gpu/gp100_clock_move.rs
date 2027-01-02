@@ -35,8 +35,9 @@
 //! RM API lock and register mutex are held, instead of 16 s with the full 8 s watch); the
 //! guarded session checks the rail window on every request and readback meanwhile.
 //!
-//! Readiness is never claimed for a caller that needs the THERM/CLK board tables uploaded
-//! before a move, and the default [`readiness`] refuses [`TableSetup::Required`] with
+//! Readiness is never claimed for a caller that needs the board tables uploaded
+//! before a move unless the guarded upload experiment already returned success,
+//! and the default [`readiness`] refuses [`TableSetup::Required`] with
 //! [`NotReady::TableEncoders`]. The signed P100 start leaves only the PMU firmware and the
 //! graphics bootstraps running: the stock `VOLT`/`CLK` board-object SETs and
 //! `VOLT_LOAD`/`CLK_LOAD` requests ([`TableSetup::Required`]) have not run, so a direct
@@ -123,8 +124,9 @@ impl<'a> CardTables<'a> {
 pub enum TableSetup {
     /// No board-table upload is needed: the allowlisted `VOLT` and `CLK` RPCs of a move suffice.
     None,
-    /// The caller needs the VOLT/THERM/CLK board tables uploaded before the move. Readiness is
-    /// never claimed for this: the byte-exact P100 encoders are not proven in this tree.
+    /// The caller needs the VOLT/THERM/CLK board tables uploaded before the move. Default
+    /// readiness refuses this; [`readiness_parts_uploaded`] admits it only after the guarded
+    /// upload experiment already returned success.
     Required,
 }
 
@@ -139,8 +141,8 @@ pub enum NotReady {
     Transport,
     /// The card's own VBIOS tables did not give the clock plan, voltage and VFE tables.
     Tables(TableRefusal),
-    /// The caller needs the board tables uploaded before a move, and their P100 encoders are not
-    /// proven in this tree.
+    /// The caller needs the board tables uploaded before a move, and the default readiness
+    /// refuses that without a successful guarded upload.
     TableEncoders,
 }
 
@@ -1213,8 +1215,8 @@ mod tests {
                 readiness(session, transport, Ok(tables), TableSetup::None),
                 Ok(())
             );
-            // Table encoders are not proven: a caller that needs the board tables uploaded is
-            // never ready.
+            // Table encoders are not loaded: a caller that needs the board tables uploaded is
+            // refused unless the guarded upload experiment already returned success.
             assert_eq!(
                 readiness(session, transport, Ok(tables), TableSetup::Required),
                 Err(NotReady::TableEncoders)

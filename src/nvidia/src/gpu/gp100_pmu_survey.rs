@@ -6,9 +6,9 @@
 //! then `CLK_MEASURE` for the four report domains. It sends no SET, no `VOLT_LOAD` or `CLK_LOAD`,
 //! and writes no clock or voltage register. Every reply must be clean and carry a plausible value;
 //! on any failure the survey stops and sends nothing further. Readiness asks for the board-table
-//! setup (`TableSetup::Required`): until the P100 VOLT/THERM/CLK board-table encoders exist,
-//! [`survey_session`] refuses with [`SurveyError::TableEncoders`] before any request (the signed
-//! start has not sent the stock table SETs or `VOLT_LOAD` those reads depend on). A clean firmware
+//! setup (`TableSetup::Required`): no guarded upload is wired to the survey, so [`survey_session`]
+//! refuses with [`SurveyError::TableEncoders`] before any request (the signed start has not sent
+//! the stock table SETs or `VOLT_LOAD`/`CLK_LOAD` those reads depend on). A clean firmware
 //! refusal stops only the survey and leaves the session and shared transport usable; transport,
 //! framing, timeout and voltage failures mark the session and stop the PMU through [`PostStart`]
 //! as for other post-start requests (matching the board-power I2C path).
@@ -60,8 +60,8 @@ impl Request {
 pub enum SurveyError {
     /// No running signed session or no ready retained transport; no request was sent.
     NotReady,
-    /// The caller needs the VOLT/THERM/CLK board tables uploaded before a read, and their P100
-    /// encoders are not proven in this tree; no request was sent.
+    /// The caller needs the board tables uploaded before a read, and no guarded upload loaded
+    /// them; no request was sent.
     TableEncoders,
     /// The request timed out; the session was marked failed and the PMU stopped.
     Timeout(Request),
@@ -154,9 +154,9 @@ where
 }
 
 /// Runs the read-only survey through a running signed session. Readiness requires the board
-/// tables ([`TableSetup::Required`]): while the P100 VOLT/THERM/CLK board-table encoders are
-/// unproven it refuses with [`SurveyError::TableEncoders`] and sends no request; a session or
-/// transport that is not ready refuses with [`SurveyError::NotReady`] and sends no request.
+/// tables ([`TableSetup::Required`]): no guarded upload is wired to the survey, so it refuses
+/// with [`SurveyError::TableEncoders`] and sends no request; a session or transport that is not
+/// ready refuses with [`SurveyError::NotReady`] and sends no request.
 pub fn survey_session<H: Host>(
     session: &mut Session,
     transport: &mut Transport,
