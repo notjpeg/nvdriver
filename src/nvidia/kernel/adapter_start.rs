@@ -2854,7 +2854,6 @@ fn run_legacy_acr_hs_falcon(
     falcon_base: u32,
     cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
     pci_device: u16,
-    cold_post_attempted: bool,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -2959,11 +2958,11 @@ fn run_legacy_acr_hs_falcon(
     // upload goes to the same falcon: stop it and clear its IMEM/DMEM first, as Nouveau does before
     // every signed firmware (`nvkm_falcon_fw_boot` -> `gm200_flcn_fw_reset`). Only here, after the
     // records have unpacked and their ranges are checked, so that a bad firmware file leaves the
-    // PMU alone. `cold_post_attempted` says this module load already tried a cold POST on the
-    // card, which may have left PRE_OS running; a retry of that open reads the card as warm.
+    // PMU alone. In `2` auto the 15f8 board is always reset here, because a cold POST from an
+    // earlier open or module load may have left PRE_OS running and reads as warm now.
     #[cfg(not(nv_rs_edu_guest))]
     if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && cold_post.resets_pmu_before_acr(pci_device, cold_post_attempted)
+        && cold_post.resets_pmu_before_acr(pci_device)
     {
         crate::gp100_pmu_reset::reset_pmu(guard)?;
     }
@@ -4330,11 +4329,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        #[cfg(not(nv_rs_edu_guest))]
-                        let cold_post_attempted = profile.id == ChipId::Gp100
-                            && crate::gp100_devinit::attempted_this_load(&guard);
-                        #[cfg(nv_rs_edu_guest)]
-                        let cold_post_attempted = false;
                         let result = run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
@@ -4342,7 +4336,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             plan.falcon_base,
                             gp100_cold_post_mode,
                             pci_device,
-                            cold_post_attempted,
                         );
                         if let Ok(mb0) = result {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
@@ -8027,22 +8020,19 @@ mod pm_verify_tests {
     const PMC: u64 = 0x200;
 
     /// Runs the ACR image of `chip` on the PMU, which the fixture halts at its start.
-    /// `cold_post` is the tri-state module value (0 off, 1 force, 2 auto), `pci_device` the
-    /// board the ACR upload runs on and `attempted` whether this load already tried a cold POST
-    /// on it; the production start reads the mode through the C accessor and the latch, this
-    /// helper passes them directly.
+    /// `cold_post` is the tri-state module value (0 off, 1 force, 2 auto) and `pci_device` the
+    /// board the ACR upload runs on; the production start reads the mode through the C accessor,
+    /// this helper passes it directly. No latch is read: the reset does not depend on one.
     fn run_acr_on_pmu(
         chip: ChipId,
         cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
         pci_device: u16,
-        attempted: bool,
         pmc: u32,
     ) -> Result<u32, i32> {
         run_acr_pack_on_pmu(
             chip,
             cold_post,
             pci_device,
-            attempted,
             pmc,
             &acr_pack(chip, [4, 4, 4]),
         )
@@ -8052,7 +8042,6 @@ mod pm_verify_tests {
         chip: ChipId,
         cold_post: nv_rs_core::gpu::gp100_cold_post::ColdPostMode,
         pci_device: u16,
-        attempted: bool,
         pmc: u32,
         bytes: &[u8],
     ) -> Result<u32, i32> {
@@ -8066,15 +8055,7 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture holds a live GPU lease and serializes register access.
         let mut guard = unsafe { lease.lock_register_io().unwrap() };
-        run_legacy_acr_hs_falcon(
-            &mut guard,
-            &pack,
-            chip,
-            PMU as u32,
-            cold_post,
-            pci_device,
-            attempted,
-        )
+        run_legacy_acr_hs_falcon(&mut guard, &pack, chip, PMU as u32, cold_post, pci_device)
     }
 
     /// PMU + 0x084 takes the chip id at the end of the PMU reset, and only there.
@@ -8087,7 +8068,7 @@ mod pm_verify_tests {
         };
         // Force (1) keeps the historical unconditional reset.
         assert_eq!(
-            run_acr_on_pmu(ChipId::Gp100, ColdPostMode::Force, 0x15f7, false, 0x4000_2020),
+            run_acr_on_pmu(ChipId::Gp100, ColdPostMode::Force, 0x15f7, 0x4000_2020),
             Ok(0)
         );
         assert!(reset_seen());
@@ -8097,23 +8078,23 @@ mod pm_verify_tests {
             assert_eq!(fixture_mmio_get(PMU + 0x184), 0x1111_1111);
             assert_eq!(fixture_mmio_get(PMU + 0x100), 0x12);
         }
-        // Auto (2) resets the admitted board only after this load tried a cold POST on it
-        // (a failed open's retry included). A firmware-started card is not reset.
-        for (mode, device, attempted, resets) in [
-            (ColdPostMode::Auto, 0x15f8, false, false),
-            (ColdPostMode::Auto, 0x15f8, true, true),
-            (ColdPostMode::Auto, 0x15f7, true, false),
-            // Off (0), and any mode on a GM200, never reset.
-            (ColdPostMode::Off, 0x15f8, true, false),
+        // Auto (2) resets the admitted 15f8 board on every open, with no latch, so a cold POST
+        // left in PRE_OS by an earlier open or module load is reset too. Other boards are not.
+        for (mode, device, resets) in [
+            (ColdPostMode::Auto, 0x15f8, true),
+            (ColdPostMode::Auto, 0x15f7, false),
+            // Off (0) never resets.
+            (ColdPostMode::Off, 0x15f8, false),
         ] {
             assert_eq!(
-                run_acr_on_pmu(ChipId::Gp100, mode, device, attempted, 0x4000_2020),
+                run_acr_on_pmu(ChipId::Gp100, mode, device, 0x4000_2020),
                 Ok(0)
             );
-            assert_eq!(reset_seen(), resets, "{mode:?} {device:#x} {attempted}");
+            assert_eq!(reset_seen(), resets, "{mode:?} {device:#x}");
         }
+        // A GM200 never resets.
         assert_eq!(
-            run_acr_on_pmu(ChipId::Gm200, ColdPostMode::Force, 0x15f8, false, 0x4000_2020),
+            run_acr_on_pmu(ChipId::Gm200, ColdPostMode::Force, 0x15f8, 0x4000_2020),
             Ok(0)
         );
         assert!(!reset_seen());
@@ -8129,7 +8110,6 @@ mod pm_verify_tests {
                 ChipId::Gp100,
                 nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
                 0x15f8,
-                false,
                 0x4000_2020,
                 &pack,
             );
@@ -8148,7 +8128,6 @@ mod pm_verify_tests {
                 ChipId::Gp100,
                 nv_rs_core::gpu::gp100_cold_post::ColdPostMode::Force,
                 0x15f8,
-                false,
                 0xbadf_1100
             ),
             Err(-5)

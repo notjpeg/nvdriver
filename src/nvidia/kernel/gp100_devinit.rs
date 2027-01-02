@@ -71,18 +71,6 @@ impl FbIo for KernelIo<'_> {
     }
 }
 
-/// True when this module load already tried a cold POST on this card (its latch is set, success
-/// or not), so the PMU may still be running PRE_OS from that attempt. Reads no registers beyond
-/// the probe identity.
-pub(crate) fn attempted_this_load(guard: &LockedGpuRegisters) -> bool {
-    match guard.probe_inputs() {
-        Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device())
-            .attempted()
-            .is_some(),
-        Err(_) => false,
-    }
-}
-
 /// Run the cold POST if the card is cold, do nothing if it is warm, refuse otherwise.
 /// Called from the GP100 runtime branch before `read_usable_bytes`, under the BAR0 lock;
 /// the caller has already applied `gp100_cold_post` (auto admits `10de:15f8` only).
