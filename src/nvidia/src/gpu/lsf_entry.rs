@@ -60,6 +60,7 @@ pub struct Placement {
     /// and, for a loader client, the reservation that follows it.
     pub span_bytes: u32,
 }
+
 impl Placement {
     pub(super) fn calculate(
         cursor: u32,
@@ -95,7 +96,6 @@ impl Placement {
         })
     }
 }
-
 /// The words of a loader descriptor that043182 and028607 read, named by their
 /// offset in the 0x28c-byte layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +196,11 @@ impl Segments {
         // Stock divergence SD-3763: the original wraps these 32-bit segment totals;
         // refuse an overflow so a wrapped total never reaches the LSB header.
         let add = |acc: u32, term: u32| {
-            let overflow = if image_bytes.is_some() { Error::Descriptor } else { Error::Overflow };
+            let overflow = if image_bytes.is_some() {
+                Error::Descriptor
+            } else {
+                Error::Overflow
+            };
             acc.checked_add(term).ok_or(overflow)
         };
         let check_range = |offset: u32, size: u32| -> Result<(), Error> {
@@ -624,18 +628,9 @@ mod tests {
     fn segment_totals_reject_overflow() {
         // Count 1: ucode at word 6, data at word 8, trailing word at word 10.
         let parse = |words: [u32; 11]| Segments::parse(&table(&words));
-        assert_eq!(
-            parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]),
-            Err(Error::Overflow)
-        );
-        assert_eq!(
-            parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]),
-            Err(Error::Overflow)
-        );
-        assert_eq!(
-            parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]),
-            Err(Error::Overflow)
-        );
+        assert_eq!(parse([0, u32::MAX, 0, 0, 1, 0, 1, 0, 0, 0, 0]), Err(Error::Overflow));
+        assert_eq!(parse([0, 0, 0, 0, 1, 0, 1, 0, 0, 0, u32::MAX]), Err(Error::Overflow));
+        assert_eq!(parse([0, 0, 0, u32::MAX, 1, 0, 0, 0, 1, 0, 0]), Err(Error::Overflow));
         assert_eq!(
             parse([0, u32::MAX - 1, 0, u32::MAX, 1, 0, 1, 0, 0, 0, 0]),
             Ok(Segments {
