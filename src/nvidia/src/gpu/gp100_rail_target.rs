@@ -560,32 +560,32 @@ mod tests {
                 })
             );
 
-            // Raw fuse 1 gives value 0.5: at 800 mV the delta maximum is 90_625 uV.
-            let mut halves = [None; MAX_VARIABLES];
-            halves[1] = Some(1);
+            // A fuse is a whole number: raw 1 with the 0.5 scale is 0, so at
+            // 800 mV the delta maximum is 0 uV.
+            let mut half = [None; MAX_VARIABLES];
+            half[1] = Some(1);
+            assert_eq!(check(FusePolicy::Raw(half), [800_000, 800_000]), Ok(()));
             assert_eq!(
-                check(FusePolicy::Raw(halves), [800_000, 900_000]),
+                check(FusePolicy::Raw(half), [800_000, 900_000]),
                 Err(Refusal::DeltaAbove {
                     delta_uv: 100_000,
-                    max_uv: 90_625,
+                    max_uv: 0,
                 })
             );
 
-            // Raw fuse 3 gives value 1.5: at 700 mV the delta maximum is 237_891 uV,
-            // while the defaults refuse the same 200_000 uV delta.
-            let mut ones_and_a_half = [None; MAX_VARIABLES];
-            ones_and_a_half[1] = Some(3);
+            // Raw fuse 4 gives value 2: at 700 mV the delta maximum is 317_187 uV,
+            // while the defaults (raw 2, value 1) give 158_593 uV and refuse the
+            // same 200_000 uV delta.
+            let mut two = [None; MAX_VARIABLES];
+            two[1] = Some(4);
             assert_eq!(
                 check(FusePolicy::Defaults, [700_000, 900_000]),
                 Err(Refusal::DeltaAbove {
                     delta_uv: 200_000,
-                    max_uv: 158_594,
+                    max_uv: 158_593,
                 })
             );
-            assert_eq!(
-                check(FusePolicy::Raw(ones_and_a_half), [700_000, 900_000]),
-                Ok(())
-            );
+            assert_eq!(check(FusePolicy::Raw(two), [700_000, 900_000]), Ok(()));
         });
     }
 
@@ -740,10 +740,11 @@ mod tests {
             );
         });
 
-        // A huge over-voltage constant overflows the fixed-point range.
+        // An over-voltage answer of 2^31 or more overflows the answer range.
         let mut overflow = fixture_image();
-        let at = equation_at(&overflow, 1) + 11;
-        overflow.rom[at..at + 4].copy_from_slice(&f32::MAX.to_le_bytes());
+        let at = equation_at(&overflow, 1);
+        overflow.rom[at + 7..at + 11].copy_from_slice(&f32::MAX.to_le_bytes());
+        overflow.rom[at + 11..at + 15].copy_from_slice(&f32::MAX.to_le_bytes());
         with_tables(&overflow, |vfe, voltage| {
             let rails = rails(voltage, u32::MAX);
             assert_eq!(
