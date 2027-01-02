@@ -19,8 +19,9 @@
 //!   voltage and read back, the boot clocks are set and measured, and only then are the rails
 //!   lowered to boot and read back.
 //! - Droop acceptance (#3648) is not in this tree: the clock must reach its target within the
-//!   tolerance of `Point::reached`, and a reading below it is a refusal. Wiring the bounded NAFLL
-//!   droop window remains.
+//!   tolerance of `Point::reached`. Above the open-loop clock (810 MHz) a reading below that
+//!   tolerance is a refusal too; at or below it only the upper bound and a nonzero reading are
+//!   checked. Wiring the bounded NAFLL droop window remains.
 //!
 //! Whether the voltages are enough for the clocks can't be seen here. They have to come from the
 //! voltage curve that the firmware calculates for the card it runs on; [`super::gp100_rail_target`]
@@ -231,7 +232,9 @@ pub struct Outcome {
     /// The forward move sent a voltage or clock set message, whatever became of it. The restore's
     /// messages are not counted, so this can be `false` although the restore set a rail or a clock.
     pub changed: bool,
-    /// The boot snapshot was restored and verified after a failed move.
+    /// The boot snapshot was restored and verified after a failed move. For a boot clock at or
+    /// below the open-loop clock, the verified clock is checked for an upper bound and a nonzero
+    /// reading only, not a lower one.
     pub restored: bool,
     /// Why the move did not finish.
     pub error: Option<Error>,
@@ -254,7 +257,9 @@ impl Outcome {
 /// Moves the card to `to` and returns it to the boot snapshot if the move fails.
 ///
 /// `boot` is the snapshot point (its clocks and rails) and `now_uv` the voltages at which the rails
-/// were last read back. `validate` runs before any message and refuses a target without sending
+/// were last read back. `boot` must be the card's own boot state: at or above the P0 nominal clock,
+/// with rails that are adequate for it. A lower snapshot would restore to a clock and voltage the
+/// card never ran at. `validate` runs before any message and refuses a target without sending
 /// anything; the rail direction is checked before any message too. A mixed rail direction sends
 /// nothing. After any failure once the move has started, one restore to `boot` is attempted in the
 /// order that the card's state asks for and verified; if a restore message is refused, no further
