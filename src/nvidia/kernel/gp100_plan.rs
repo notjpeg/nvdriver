@@ -725,12 +725,13 @@ pub(crate) fn read_temperature(guard: &mut LockedGpuRegisters) -> Option<Tempera
     Temperature::from_sensor_word(raw).ok()
 }
 
-/// The heap ROM copy of the P100 VBIOS, or `None` when a word did not read cleanly or looked like
-/// a PRI error. The caller holds the RM API lock and the register lock (`start_gp100_plan` keeps
-/// the copy under the register guard so no PRAMIN window move or register user overlaps it).
+/// The heap ROM copy of the P100 VBIOS, or `None` when a word did not read cleanly. Every word
+/// that read cleanly is copied as is: a real P100 image has `0xffff_ffff` padding words and
+/// `0xbad0_xxxx` table data words, so no readback value is filtered. The caller holds the RM API
+/// lock and the register lock (`start_gp100_plan` keeps the copy under the register guard so no
+/// PRAMIN window move or register user overlaps it).
 #[inline(never)]
 pub(crate) unsafe fn copy_prom(pci: *mut core::ffi::c_void) -> Option<HeapBuf> {
-    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     let mut buffer = HeapBuf::alloc(PLAN_PROM_BYTES)?;
     let base = 0x30_0000u64;
     let bytes = buffer.as_mut_slice();
@@ -738,9 +739,6 @@ pub(crate) unsafe fn copy_prom(pci: *mut core::ffi::c_void) -> Option<HeapBuf> {
         let mut word = 0u32;
         // SAFETY: `pci` is the caller's live adapter token and `word` is a live local.
         if unsafe { nv_rs_pci_read32(pci, base + 4 * index as u64, &mut word) } != 0 {
-            return None;
-        }
-        if is_pri_fault_word(word) {
             return None;
         }
         chunk.copy_from_slice(&word.to_le_bytes());

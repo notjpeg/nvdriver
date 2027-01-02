@@ -837,18 +837,19 @@ fn derived_rails_proof_refusal_fails_closed_without_a_move() {
     assert!(!state.hold.guard_trip());
 }
 
+unsafe extern "C" {
+    fn fixture_pci_create() -> *mut c_void;
+    fn fixture_pci_close(pci: *mut c_void) -> i32;
+    fn fixture_mmio_enable();
+    fn fixture_mmio_disable();
+    fn fixture_mmio_fail_read(offset: u64);
+    fn fixture_mmio_set(offset: u64, value: u32);
+    fn fixture_prom_set(bytes: *const u8, size: usize);
+    fn fixture_register_accesses() -> u32;
+}
+
 #[test]
-fn copy_prom_reads_exactly_the_plan_window_and_refuses_bad_words() {
-    unsafe extern "C" {
-        fn fixture_pci_create() -> *mut c_void;
-        fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_mmio_enable();
-        fn fixture_mmio_disable();
-        fn fixture_mmio_fail_read(offset: u64);
-        fn fixture_mmio_set(offset: u64, value: u32);
-        fn fixture_prom_set(bytes: *const u8, size: usize);
-        fn fixture_register_accesses() -> u32;
-    }
+fn copy_prom_reads_exactly_the_plan_window_and_refuses_read_errors() {
     let mut prom = vec![0u8; PLAN_PROM_BYTES];
     for (index, chunk) in prom.chunks_exact_mut(4).enumerate() {
         chunk.copy_from_slice(&(0x1234_0000u32.wrapping_add(index as u32)).to_le_bytes());
@@ -897,18 +898,49 @@ fn copy_prom_reads_exactly_the_plan_window_and_refuses_bad_words() {
     let before = unsafe { fixture_register_accesses() };
     assert!(unsafe { copy_prom(pci) }.is_none());
     assert_eq!(unsafe { fixture_register_accesses() } - before, 8);
+}
 
-    // A PRI fault or all-ones word is refused and returned as no buffer.
-    for bad in [u32::MAX, 0xbad0_0000] {
-        unsafe {
-            fixture_mmio_enable();
-            fixture_prom_set(prom.as_ptr(), prom.len());
-            fixture_mmio_set(0x30_0000 + 4 * 3, bad);
-        }
-        let before = unsafe { fixture_register_accesses() };
-        assert!(unsafe { copy_prom(pci) }.is_none());
-        assert_eq!(unsafe { fixture_register_accesses() } - before, 4);
+#[test]
+fn copy_prom_keeps_all_ones_padding_and_pri_range_data_words() {
+    // A real P100 image (86.00.41.00.06) fills unused space with `0xffff_ffff` (for example at
+    // 0x61bc and 0x73bc) and holds `0xbad0_xxxx` as table data (0xbad0122e at 0x1c6f4); both are
+    // copied verbatim instead of refusing the whole PROM.
+    let mut prom = vec![0u8; PLAN_PROM_BYTES];
+    for (index, chunk) in prom.chunks_exact_mut(4).enumerate() {
+        chunk.copy_from_slice(&(0x1234_0000u32.wrapping_add(index as u32)).to_le_bytes());
     }
+    // SAFETY: the fixture owns the isolated PCI token and MMIO/PROM map for this test.
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    let _close = crate::gp100_signed_gr::tests::Restore(|| {
+        // SAFETY: the fixture's own token, after the register guard is dropped.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    });
+    let _cleanup = crate::gp100_signed_gr::tests::Restore(|| {
+        // SAFETY: restores the global MMIO/PROM fixtures even when the test fails.
+        unsafe {
+            fixture_mmio_disable();
+            fixture_prom_set(core::ptr::null(), 0);
+        }
+    });
+    // SAFETY: the test exclusively owns the MMIO/PROM fixtures while it runs.
+    unsafe {
+        fixture_mmio_enable();
+        fixture_prom_set(prom.as_ptr(), prom.len());
+        fixture_mmio_set(0x30_0000 + 0x61bc, u32::MAX);
+        fixture_mmio_set(0x30_0000 + 0x1c6f4, 0xbad0_122e);
+    }
+    let before = unsafe { fixture_register_accesses() };
+    let copy = unsafe { copy_prom(pci) }.expect("PROM copy with padding and PRI-range data");
+    assert_eq!(
+        unsafe { fixture_register_accesses() } - before,
+        (PLAN_PROM_BYTES / 4) as u32
+    );
+    let bytes = copy.as_slice();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!(word(0x61bc), u32::MAX);
+    assert_eq!(word(0x1c6f4), 0xbad0_122e);
+    assert_eq!(word(4), 0x1234_0001);
 }
 
 #[test]
