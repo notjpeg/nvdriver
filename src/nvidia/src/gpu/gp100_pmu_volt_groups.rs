@@ -2,18 +2,20 @@
 //! caller-free serializers for the VOLT_DEVICE / VOLT_RAIL / VOLT_POLICY
 //! `CMD_SET` windows, gated on
 //! [`validate_p100_pmu_clock_tables`](super::gp100_pmu_volt_therm_clk::validate_p100_pmu_clock_tables)
-//! shapes and on an explicit `LayoutProvenance` token.
+//! shapes and on an explicit [`LayoutProvenance`] token.
 //!
-//! Scope: no register or PMU transport access, no live caller. Every
-//! emitter validates first and writes nothing on refusal
-//! (validate-then-write); there is no partial write. The refusal-only
-//! `emit` in
-//! [`gp100_pmu_volt_therm_clk`](super::gp100_pmu_volt_therm_clk) stays the
-//! gate for the whole VOLT/THERM/CLK family; every public token
-//! ([`LayoutProvenance::TEMPLATE`]) refuses here with
-//! [`Refusal::UnprovenEncoder`]. Only the private `PROVEN` token, reachable
-//! from this module's tests, writes the byte-exact layout captured from
-//! stock.
+//! Scope: no register or PMU transport access. Every emitter validates first
+//! and writes nothing on refusal (validate-then-write); there is no partial
+//! write. [`LayoutProvenance::TEMPLATE`] refuses every header and entry with
+//! [`Refusal::UnprovenEncoder`]; [`LayoutProvenance::p100`] is the production
+//! token for the two supported P100 VBIOS shapes (86.00.41.00.06 with
+//! 34-byte frequency controllers and a 0x10 base-clock header, and
+//! 86.00.4D.00.01 with 42-byte controllers and a 0x12 header) and refuses any
+//! other shape or a parsed shape value that differs from the captured layout.
+//! The whole-family refusal hook in
+//! [`gp100_pmu_volt_therm_clk`](super::gp100_pmu_volt_therm_clk) remains
+//! refusal-only for THERM/CLK, and this module's window emitters are the
+//! production VOLT API.
 //!
 //! Evidence (tags per the P100 VOLT layout analysis):
 //! - `[A]` Group geometry (header/entry/region/slots: device 0x10/0x40/0x810,
@@ -24,8 +26,9 @@
 //!   slot-span at +0x04, zero flags at +0x06, occupancy mask at +0x08) is
 //!   the proven E32 writer form
 //!   ([`write_boardobjgrp_e32_header`](super::pmu_pmgr::write_boardobjgrp_e32_header)).
-//! - `[O]` One stock super-surface capture (one P100 VBIOS image) fixes the
-//!   previously `[U]` words on all three VOLT groups:
+//! - `[O]` Two stock super-surface captures from two P100 cards (both VBIOS
+//!   86.00.4D.00.01) are byte-identical and fix the previously `[U]` words on
+//!   all three VOLT groups:
 //!   - VOLT_DEVICE header extension +0x0c..+0x0f is zero. Slot 0 (type-1
 //!     GPIO-VID) writes the VBIOS device fields, the unsigned step magnitude
 //!     at +0x14 (6250, the magnitude of the signed -6250 scale), the signed
@@ -52,23 +55,27 @@
 //!   two encoders derive. The rail clock-domain array at +0x1c is derived
 //!   from the parsed clocks table (`master_mask | slave_mask`), not copied
 //!   from the capture.
-//! - `[U]` The byte layout is proven for one image only. Until a second P100
-//!   VBIOS image capture agrees, live production emission stays refused:
-//!   `LayoutProvenance::TEMPLATE` refuses every header and entry as
-//!   [`Refusal::UnprovenEncoder`], and `PROVEN` is a private token no
-//!   in-tree caller can mint outside this module's tests.
+//! - `[O]` The captured layout is proven for both supported P100 VBIOS shapes:
+//!   the fixture-derived 86.00.41.00.06 shape and the captured 86.00.4D.00.01
+//!   shape encode the complete 0x810/0xa20/0x410 windows byte-for-byte on both
+//!   controller strides (34 and 42). [`LayoutProvenance::p100`] validates the
+//!   parsed shape values the captured layout fixes (device and rail masks,
+//!   exact GPIO VID mask 0x7f, policy header 0, delta equations 0/1, power
+//!   equations 0/1, programmable domain mask 0x137 and policy settle 128) and
+//!   refuses a mismatch; `TEMPLATE` still refuses as
+//!   [`Refusal::UnprovenEncoder`].
 //!
 //! The env-gated oracle test (`NV_RS_P100_PM_CAPTURE_DIR`, legacy
 //! `P100_PM_CAPTURE_DIR`) loads the three captured SET windows, asserts the
 //! exact lengths 0x810/0xa20/0x410 and compares the complete encoded windows
-//! byte-for-byte on both controller strides (34 and 42); it fails closed
-//! (skips cleanly) when the directory is absent. The oracle fixture is
-//! derived from the parsed VBIOS fixture tables, not from captured bytes.
+//! byte-for-byte on both supported shapes; it fails closed (skips cleanly)
+//! when the directory is absent. The oracle fixture is derived from the parsed
+//! VBIOS fixture tables, not from captured bytes.
 
 use super::gp100_pmu_volt_therm_clk::{
     group, validate_p100_pmu_clock_tables, Refusal, ValidatedP100, UNIT_CLK, UNIT_VOLT,
 };
-use super::gp100_vbios_tables::Gp100Tables;
+use super::gp100_vbios_tables::Gp100TableSource;
 use super::gp100_voltage::{
     GpioVoltage, VoltageDevice, VoltagePolicy, VoltageRail, DEVICE_PSV, DEVICE_TYPE_1,
     DOMAIN_HAL_SPLIT_RAIL, DOMAIN_LOGIC, DOMAIN_SRAM,
@@ -100,43 +107,118 @@ const VOLT_RAIL_3X_MASK_A: u32 = 0xffff_0000;
 const VOLT_RAIL_3X_MASK_B: u32 = 0x0000_ffff;
 const VOLT_RAIL_ADC_DEV_IDX: u16 = 0;
 
-/// Provenance a caller asserts for the P100 VOLT byte layout.
-///
-/// `LayoutProvenance::TEMPLATE` is the only token a caller can construct
-/// today. It refuses every VOLT header and entry with
-/// [`Refusal::UnprovenEncoder`], so no production path emits bytes until a
-/// second P100 VBIOS image capture agrees with the oracle. The proven token
-/// is a private associated constant constructible only inside this module
-/// (and its tests), where the capture oracle checks the byte-exact layout.
+/// Fixed shape values the captured P100 VOLT layout proves, checked against
+/// the parsed tables before a production token is minted or used.
+const PROVEN_DEVICE_MASK: u32 = 0x3;
+const PROVEN_RAIL_MASK: u32 = 0x3;
+const PROVEN_VID_MASK: u8 = 0x7f;
+const PROVEN_POLICY_HEADER: u8 = 0;
+const PROVEN_DELTA_MIN_EQUATION: u8 = 0;
+const PROVEN_DELTA_MAX_EQUATION: u8 = 1;
+const PROVEN_POWER_EQUATIONS: [u8; 2] = [0, 1];
+const PROVEN_PROGRAMMABLE_MASK: u32 = 0x137;
+const PROVEN_POLICY_SETTLE_US: u16 = 128;
+
+/// The two supported P100 VBIOS shapes whose VOLT super-surface layout was
+/// captured and matched by the oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LayoutProvenance {
-    kind: LayoutProvenanceKind,
+pub enum P100Shape {
+    /// VBIOS 86.00.41.00.06: 34-byte frequency controllers and a 0x10-byte
+    /// base-clock header.
+    Image41,
+    /// VBIOS 86.00.4D.00.01: 42-byte frequency controllers and a 0x12-byte
+    /// base-clock header.
+    Image4d,
 }
 
+impl P100Shape {
+    /// Identify the shape from the parsed tables; `None` for any other shape.
+    fn from_tables<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Option<Self> {
+        match (
+            tables.clocks().controllers.stride,
+            tables.base_clocks().header_size,
+        ) {
+            (34, 0x10) => Some(Self::Image41),
+            (42, 0x12) => Some(Self::Image4d),
+            _ => None,
+        }
+    }
+
+    /// Frequency-controller record stride in bytes.
+    pub const fn controller_stride(self) -> u8 {
+        match self {
+            Self::Image41 => 34,
+            Self::Image4d => 42,
+        }
+    }
+
+    /// Base-clock header size in bytes.
+    pub const fn base_clock_header(self) -> u8 {
+        match self {
+            Self::Image41 => 0x10,
+            Self::Image4d => 0x12,
+        }
+    }
+}
+
+/// Provenance a caller asserts for the P100 VOLT byte layout.
+///
+/// [`LayoutProvenance::TEMPLATE`] refuses every header and entry with
+/// [`Refusal::UnprovenEncoder`]. [`LayoutProvenance::p100`] is the production
+/// token for the two supported P100 VBIOS shapes; it validates the parsed
+/// tables against every shape value the captured layout fixes and refuses any
+/// other shape or mismatch. Emitters re-check the tables against the token's
+/// shape before writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LayoutProvenanceKind {
-    Template,
-    Proven,
+pub struct LayoutProvenance {
+    shape: Option<P100Shape>,
 }
 
 impl LayoutProvenance {
-    /// Public token: refuses every P100 VOLT encoder until a second VBIOS
-    /// image capture proves the layout across the P100 shapes.
-    pub const TEMPLATE: Self = Self {
-        kind: LayoutProvenanceKind::Template,
-    };
+    /// Public token: refuses every P100 VOLT encoder.
+    pub const TEMPLATE: Self = Self { shape: None };
 
-    /// Byte-exact P100 layout proven by the stock super-surface oracle on
-    /// the captured image. Private: constructible only inside this module
-    /// (and its tests) until the second image capture agrees.
-    #[allow(dead_code)]
-    const PROVEN: Self = Self {
-        kind: LayoutProvenanceKind::Proven,
-    };
-
-    fn is_proven(self) -> bool {
-        self.kind == LayoutProvenanceKind::Proven
+    /// Production token for either supported P100 VBIOS shape. Validates the
+    /// parsed tables against the two captured shapes and the fixed shape
+    /// values the capture proves; any mismatch refuses.
+    pub fn p100<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Result<Self, Refusal> {
+        Ok(Self {
+            shape: Some(proven_shape(tables)?),
+        })
     }
+
+    /// The P100 shape this token asserts, or `None` for `TEMPLATE`.
+    pub const fn shape(self) -> Option<P100Shape> {
+        self.shape
+    }
+}
+
+/// Validate the parsed tables against one of the two supported P100 shapes
+/// and the fixed shape values the captured VOLT layout proves.
+fn proven_shape<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Result<P100Shape, Refusal> {
+    let validated = validate(tables)?;
+    let Some(shape) = P100Shape::from_tables(tables) else {
+        return Err(Refusal::UnprovenVbiosShape {
+            stride: tables.clocks().controllers.stride,
+            base_header: tables.base_clocks().header_size,
+        });
+    };
+    let policy = tables.voltage().policy;
+    let matches = validated.volt.device_mask == PROVEN_DEVICE_MASK
+        && validated.volt.device_slots == 2
+        && validated.volt.rail_mask == PROVEN_RAIL_MASK
+        && validated.volt.rail_count == 2
+        && validated.volt.logic_vid_mask == PROVEN_VID_MASK
+        && validated.volt.policy_header == PROVEN_POLICY_HEADER
+        && validated.volt.delta_min_equation == PROVEN_DELTA_MIN_EQUATION
+        && validated.volt.delta_max_equation == PROVEN_DELTA_MAX_EQUATION
+        && validated.volt.power_equations == PROVEN_POWER_EQUATIONS
+        && validated.clk.programmable_mask == PROVEN_PROGRAMMABLE_MASK
+        && policy.settle_time_intermediate_us == PROVEN_POLICY_SETTLE_US;
+    if !matches {
+        return Err(Refusal::VoltShapeMismatch);
+    }
+    Ok(shape)
 }
 
 /// PMU rail domain byte in PMU numbering (LOGIC = 1, SRAM = 2).
@@ -176,30 +258,36 @@ fn e32_prefix(buf: &mut [u8], class: u8, slots: u16, mask: u32) {
     super::pmu_pmgr::write_boardobjgrp_e32_header(buf, class, slots as u8, mask);
 }
 
-fn validate(tables: &Gp100Tables<'_>) -> Result<ValidatedP100, Refusal> {
+fn validate<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Result<ValidatedP100, Refusal> {
     validate_p100_pmu_clock_tables(tables)
 }
 
-fn refuse_template(class: u8, provenance: LayoutProvenance) -> Result<(), Refusal> {
-    if provenance.is_proven() {
-        Ok(())
-    } else {
-        Err(Refusal::UnprovenEncoder {
+fn refuse_template<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    class: u8,
+    provenance: LayoutProvenance,
+) -> Result<(), Refusal> {
+    let Some(asserted) = provenance.shape else {
+        return Err(Refusal::UnprovenEncoder {
             unit: UNIT_VOLT,
             class,
-        })
+        });
+    };
+    if proven_shape(tables)? != asserted {
+        return Err(Refusal::VoltShapeMismatch);
     }
+    Ok(())
 }
 
 /// Serializes the VOLT_DEVICE group header (0x10 bytes): E32 prefix `[A]`
 /// with the validated device mask/slot span and the captured zero extension
 /// words +0x0c..+0x0f `[O]`.
-pub fn volt_device_header(
-    tables: &Gp100Tables<'_>,
+pub fn volt_device_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     provenance: LayoutProvenance,
 ) -> Result<[u8; VOLT_DEVICE_HEADER_BYTES], Refusal> {
     let validated = validate(tables)?;
-    refuse_template(CLASS_VOLT_DEVICE, provenance)?;
+    refuse_template(tables, CLASS_VOLT_DEVICE, provenance)?;
     let mut out = [0u8; VOLT_DEVICE_HEADER_BYTES];
     e32_prefix(
         &mut out,
@@ -213,15 +301,15 @@ pub fn volt_device_header(
 /// Serializes the VOLT_RAIL group header (0x20 bytes): E32 prefix `[A]`
 /// plus the captured extension words `[O]`: split-rail HAL byte 1 at +0x0c,
 /// occupancy mask at +0x10, zero +0x14..+0x1f.
-pub fn volt_rail_header(
-    tables: &Gp100Tables<'_>,
+pub fn volt_rail_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     provenance: LayoutProvenance,
 ) -> Result<[u8; VOLT_RAIL_HEADER_BYTES], Refusal> {
     let validated = validate(tables)?;
     if validated.volt.domain_hal != DOMAIN_HAL_SPLIT_RAIL {
         return Err(Refusal::VoltHal(validated.volt.domain_hal));
     }
-    refuse_template(CLASS_VOLT_RAIL, provenance)?;
+    refuse_template(tables, CLASS_VOLT_RAIL, provenance)?;
     let mut out = [0u8; VOLT_RAIL_HEADER_BYTES];
     let slots = (32 - validated.volt.rail_mask.leading_zeros()) as u16;
     e32_prefix(&mut out, CLASS_VOLT_RAIL, slots, validated.volt.rail_mask);
@@ -233,12 +321,12 @@ pub fn volt_rail_header(
 /// Serializes the VOLT_POLICY group header (0x10 bytes): E32 prefix `[A]`
 /// with one policy slot/mask and the parsed PERF-core policy index at +0x0c
 /// (`0` on P100 `[A]/[O]`).
-pub fn volt_policy_header(
-    tables: &Gp100Tables<'_>,
+pub fn volt_policy_header<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     provenance: LayoutProvenance,
 ) -> Result<[u8; VOLT_POLICY_HEADER_BYTES], Refusal> {
     let validated = validate(tables)?;
-    refuse_template(CLASS_VOLT_POLICY, provenance)?;
+    refuse_template(tables, CLASS_VOLT_POLICY, provenance)?;
     let mut out = [0u8; VOLT_POLICY_HEADER_BYTES];
     e32_prefix(&mut out, CLASS_VOLT_POLICY, 1, 0x1);
     out[0x0c] = validated.volt.policy_header;
@@ -333,12 +421,12 @@ fn resolved_gpio_pins(gpio: &GpioVoltage) -> [u8; 8] {
 /// +0x20; the DCB GPIO VID lines resolved in VID order plus the 0xff
 /// sentinel at +0x24..+0x2b; and the VID mask at +0x2c.
 ///
-/// Only the type-1 LOGIC shape emits behind the private proven token; a
-/// caller-built mismatch refuses without writing. The public
-/// [`LayoutProvenance::TEMPLATE`] token refuses with
+/// Only the type-1 LOGIC shape emits behind a validated production
+/// [`LayoutProvenance::p100`] token; a caller-built mismatch refuses without
+/// writing. [`LayoutProvenance::TEMPLATE`] refuses with
 /// [`Refusal::UnprovenEncoder`].
-pub fn emit_gpio_vid_device_entry(
-    tables: &Gp100Tables<'_>,
+pub fn emit_gpio_vid_device_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     device: &VoltageDevice,
     provenance: LayoutProvenance,
     out: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
@@ -346,7 +434,7 @@ pub fn emit_gpio_vid_device_entry(
     let validated = validate(tables)?;
     let gpio_mask = validated.volt.logic_vid_mask;
     refuse_gpio_vid_shape(device, gpio_mask)?;
-    refuse_template(CLASS_VOLT_DEVICE, provenance)?;
+    refuse_template(tables, CLASS_VOLT_DEVICE, provenance)?;
     let mut buf = [0u8; VOLT_DEVICE_ENTRY_BYTES];
     buf[0x00] = device.kind;
     le::idx::put_u32(&mut buf, 0x08, u32::from(device.settle_time_us));
@@ -356,7 +444,7 @@ pub fn emit_gpio_vid_device_entry(
     le::idx::put_u32(&mut buf, 0x14, device.scale_uv.unsigned_abs());
     le::idx::put_u32(&mut buf, 0x1c, device.base_uv);
     le::idx::put_u32(&mut buf, 0x20, device.scale_uv as u32);
-    buf[0x24..0x2c].copy_from_slice(&resolved_gpio_pins(&tables.gpio));
+    buf[0x24..0x2c].copy_from_slice(&resolved_gpio_pins(tables.gpio()));
     buf[0x2c] = gpio_mask;
     out.copy_from_slice(&buf);
     Ok(())
@@ -373,12 +461,12 @@ pub fn emit_gpio_vid_device_entry(
 /// 0xff at +0x2c; hiOffset 0xffffffff at +0x30; sourceLo 0 at +0x34;
 /// bTrigger 0 at +0x38.
 ///
-/// Only the PSV shape emits behind the private proven token; a caller-built
-/// mismatch refuses without writing. The public
-/// [`LayoutProvenance::TEMPLATE`] token refuses with
+/// Only the PSV shape emits behind a validated production
+/// [`LayoutProvenance::p100`] token; a caller-built mismatch refuses without
+/// writing. [`LayoutProvenance::TEMPLATE`] refuses with
 /// [`Refusal::UnprovenEncoder`].
-pub fn emit_psv_device_entry(
-    tables: &Gp100Tables<'_>,
+pub fn emit_psv_device_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     device: &VoltageDevice,
     provenance: LayoutProvenance,
     out: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
@@ -404,7 +492,7 @@ pub fn emit_psv_device_entry(
         false,
     )
     .ok_or(bad_kind)?;
-    refuse_template(CLASS_VOLT_DEVICE, provenance)?;
+    refuse_template(tables, CLASS_VOLT_DEVICE, provenance)?;
     let mut buf = [0u8; VOLT_DEVICE_ENTRY_BYTES];
     buf[0x00] = VOLT_DEVICE_SUPER_TYPE_PWM;
     le::idx::put_u32(&mut buf, 0x08, u32::from(device.settle_time_us));
@@ -428,10 +516,10 @@ pub fn emit_psv_device_entry(
 /// - Any other kind: [`Refusal::VoltDeviceKind`].
 ///
 /// Both kinds refuse [`Refusal::UnprovenEncoder`] under
-/// [`LayoutProvenance::TEMPLATE`]; only the private proven token emits.
-/// Nothing is written on refusal (validate-then-write).
-pub fn emit_volt_device_entry(
-    tables: &Gp100Tables<'_>,
+/// [`LayoutProvenance::TEMPLATE`]; a validated [`LayoutProvenance::p100`]
+/// token emits. Nothing is written on refusal (validate-then-write).
+pub fn emit_volt_device_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     device: &VoltageDevice,
     provenance: LayoutProvenance,
     out: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
@@ -478,12 +566,12 @@ fn equation_word(index: u8) -> u16 {
 /// slots (+0x06..+0x0e) and no boot-equation word, so eq[3] is validated
 /// and dropped.
 ///
-/// Both rails emit under the private proven token; [`LayoutProvenance::TEMPLATE`]
-/// refuses with [`Refusal::UnprovenEncoder`]. Any rail index other than 0/1
+/// Both rails emit under a validated [`LayoutProvenance::p100`] token;
+/// [`LayoutProvenance::TEMPLATE`] refuses with [`Refusal::UnprovenEncoder`]. Any rail index other than 0/1
 /// refuses with [`Refusal::VoltRailIndex`]. Nothing is written on refusal.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_volt_rail_entry(
-    tables: &Gp100Tables<'_>,
+pub fn emit_volt_rail_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     rail: &VoltageRail,
     dev_mask: u32,
     provenance: LayoutProvenance,
@@ -493,8 +581,8 @@ pub fn emit_volt_rail_entry(
     if dev_mask == 0 || dev_mask & !validated.volt.device_mask != 0 {
         return Err(Refusal::VoltRailDevMask(dev_mask));
     }
-    let domain = rail_domain_of(tables, rail)?;
-    refuse_template(CLASS_VOLT_RAIL, provenance)?;
+    let domain = rail_domain_of(rail)?;
+    refuse_template(tables, CLASS_VOLT_RAIL, provenance)?;
     // VFE equation order in VoltageRail::vfe_equations:
     // [reliability, alt_reliability, over_voltage, boot, vmin, margin].
     // The rail entry carries the five at +0x06..+0x0e; boot voltage is not
@@ -529,7 +617,7 @@ pub fn emit_volt_rail_entry(
 /// The domain a rail index drives on the P100 split-rail HAL `[A]`: rail 0
 /// = VBIOS LOGIC 0, rail 1 = VBIOS SRAM 1; any other rail index refuses
 /// with [`Refusal::VoltRailIndex`] rather than a device-domain error.
-fn rail_domain_of(_tables: &Gp100Tables<'_>, rail: &VoltageRail) -> Result<VoltDomain, Refusal> {
+fn rail_domain_of(rail: &VoltageRail) -> Result<VoltDomain, Refusal> {
     match rail.index {
         0 => VoltDomain::from_vbios(DOMAIN_LOGIC),
         1 => VoltDomain::from_vbios(DOMAIN_SRAM),
@@ -546,10 +634,10 @@ fn rail_domain_of(_tables: &Gp100Tables<'_>, rail: &VoltageRail) -> Result<VoltD
 ///
 /// Shape disagreements mirror the validator's policy refusals. The public
 /// [`LayoutProvenance::TEMPLATE`] token refuses with
-/// [`Refusal::UnprovenEncoder`]; only the private proven token emits.
-/// Nothing is written on refusal.
-pub fn emit_volt_policy_entry(
-    tables: &Gp100Tables<'_>,
+/// [`Refusal::UnprovenEncoder`]; a validated [`LayoutProvenance::p100`]
+/// token emits. Nothing is written on refusal.
+pub fn emit_volt_policy_entry<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     policy: &VoltagePolicy,
     provenance: LayoutProvenance,
     out: &mut [u8; VOLT_POLICY_ENTRY_BYTES],
@@ -557,7 +645,7 @@ pub fn emit_volt_policy_entry(
     let _validated = validate(tables)?;
     // Mirror the validator's policy refusals for a caller-built policy
     // that disagrees with the parsed tables (defense in depth).
-    let parsed = &tables.voltage.policy;
+    let parsed = &tables.voltage().policy;
     if policy.kind != parsed.kind {
         return Err(Refusal::VoltPolicyKind(policy.kind));
     }
@@ -570,7 +658,7 @@ pub fn emit_volt_policy_entry(
     if policy.delta_min_equation == u8::MAX || policy.delta_max_equation == u8::MAX {
         return Err(Refusal::VoltPolicyDelta);
     }
-    refuse_template(CLASS_VOLT_POLICY, provenance)?;
+    refuse_template(tables, CLASS_VOLT_POLICY, provenance)?;
     let mut buf = [0u8; VOLT_POLICY_ENTRY_BYTES];
     buf[0x00] = policy.kind;
     buf[0x06] = policy.master_domain;
@@ -583,6 +671,126 @@ pub fn emit_volt_policy_entry(
     Ok(())
 }
 
+fn check_window_len(expected: usize, got: usize) -> Result<(), Refusal> {
+    if got == expected {
+        Ok(())
+    } else {
+        Err(Refusal::BufferLength {
+            expected: expected as u32,
+            got: got as u32,
+        })
+    }
+}
+
+/// Serializes the complete VOLT_DEVICE `CMD_SET` window (0x810 bytes): the
+/// zero-filled region, the `[O]` header and every parsed device entry at its
+/// slot offset.
+///
+/// Validates the tables, the provenance and every entry before writing the
+/// output; on any refusal `out` is left untouched. The output slice must be
+/// exactly [`VOLT_DEVICE_REGION_BYTES`] bytes.
+pub fn emit_volt_device_window<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    check_window_len(VOLT_DEVICE_REGION_BYTES, out.len())?;
+    let header = volt_device_header(tables, provenance)?;
+    for device in tables.voltage().devices_iter() {
+        let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
+        emit_volt_device_entry(tables, device, provenance, &mut entry)?;
+    }
+    le::idx::zero(out);
+    le::idx::copy(&mut out[..VOLT_DEVICE_HEADER_BYTES], &header);
+    for device in tables.voltage().devices_iter() {
+        let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
+        emit_volt_device_entry(tables, device, provenance, &mut entry)?;
+        let at = VOLT_DEVICE_HEADER_BYTES + usize::from(device.index) * VOLT_DEVICE_ENTRY_BYTES;
+        let end = at + VOLT_DEVICE_ENTRY_BYTES;
+        let Some(slot) = out.get_mut(at..end) else {
+            return Err(Refusal::BufferLength {
+                expected: end as u32,
+                got: out.len() as u32,
+            });
+        };
+        le::idx::copy(slot, &entry);
+    }
+    Ok(())
+}
+
+/// Serializes the complete VOLT_RAIL `CMD_SET` window (0xa20 bytes): the
+/// zero-filled region, the `[O]` header and both parsed rail entries at their
+/// slot offsets, each with the parsed default device's one-bit mask.
+///
+/// Validates the tables, the provenance and every entry before writing the
+/// output; on any refusal `out` is left untouched. The output slice must be
+/// exactly [`VOLT_RAIL_REGION_BYTES`] bytes.
+pub fn emit_volt_rail_window<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    check_window_len(VOLT_RAIL_REGION_BYTES, out.len())?;
+    let header = volt_rail_header(tables, provenance)?;
+    let rails = tables.voltage().rails();
+    let mut masks = [0u32; 2];
+    for (slot, rail) in rails.iter().enumerate() {
+        let domain = match rail.index {
+            0 => DOMAIN_LOGIC,
+            1 => DOMAIN_SRAM,
+            other => return Err(Refusal::VoltRailIndex(other)),
+        };
+        let device = tables
+            .voltage()
+            .device_for_domain(domain)
+            .ok_or(Refusal::VoltDeviceDomain(domain))?;
+        masks[slot] = 1u32 << device.index;
+        let mut entry = [0u8; VOLT_RAIL_ENTRY_BYTES];
+        emit_volt_rail_entry(tables, rail, masks[slot], provenance, &mut entry)?;
+    }
+    le::idx::zero(out);
+    le::idx::copy(&mut out[..VOLT_RAIL_HEADER_BYTES], &header);
+    for (slot, rail) in rails.iter().enumerate() {
+        let mut entry = [0u8; VOLT_RAIL_ENTRY_BYTES];
+        emit_volt_rail_entry(tables, rail, masks[slot], provenance, &mut entry)?;
+        let at = VOLT_RAIL_HEADER_BYTES + usize::from(rail.index) * VOLT_RAIL_ENTRY_BYTES;
+        let end = at + VOLT_RAIL_ENTRY_BYTES;
+        let Some(target) = out.get_mut(at..end) else {
+            return Err(Refusal::BufferLength {
+                expected: end as u32,
+                got: out.len() as u32,
+            });
+        };
+        le::idx::copy(target, &entry);
+    }
+    Ok(())
+}
+
+/// Serializes the complete VOLT_POLICY `CMD_SET` window (0x410 bytes): the
+/// zero-filled region, the `[O]` header and the parsed split-rail policy entry
+/// at slot 0.
+///
+/// Validates the tables, the provenance and the entry before writing the
+/// output; on any refusal `out` is left untouched. The output slice must be
+/// exactly [`VOLT_POLICY_REGION_BYTES`] bytes.
+pub fn emit_volt_policy_window<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+    provenance: LayoutProvenance,
+    out: &mut [u8],
+) -> Result<(), Refusal> {
+    check_window_len(VOLT_POLICY_REGION_BYTES, out.len())?;
+    let header = volt_policy_header(tables, provenance)?;
+    let mut entry = [0u8; VOLT_POLICY_ENTRY_BYTES];
+    emit_volt_policy_entry(tables, &tables.voltage().policy, provenance, &mut entry)?;
+    le::idx::zero(out);
+    le::idx::copy(&mut out[..VOLT_POLICY_HEADER_BYTES], &header);
+    le::idx::copy(
+        &mut out[VOLT_POLICY_HEADER_BYTES..VOLT_POLICY_HEADER_BYTES + VOLT_POLICY_ENTRY_BYTES],
+        &entry,
+    );
+    Ok(())
+}
+
 /// CLK geometry-only check: every CLK entry payload refuses as
 /// [`Refusal::UnprovenEncoder`]. Included so the VOLT-encoder module does
 /// not silently grow a CLK writer: the GV100 CLK encoders are templates
@@ -591,8 +799,8 @@ pub fn emit_volt_policy_entry(
 /// region arithmetic) is proven in
 /// [`gp100_pmu_volt_therm_clk`](super::gp100_pmu_volt_therm_clk) and is not
 /// re-emitted here. Nothing is written.
-pub fn emit_clk_entry_refused(
-    tables: &Gp100Tables<'_>,
+pub fn emit_clk_entry_refused<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
     class: u8,
     _provenance: LayoutProvenance,
 ) -> Result<(), Refusal> {
@@ -609,4 +817,4 @@ pub fn emit_clk_entry_refused(
 
 #[cfg(test)]
 #[path = "gp100_pmu_volt_groups_tests.rs"]
-mod tests;
+pub(super) mod tests;

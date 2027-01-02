@@ -6,8 +6,8 @@ use std::vec;
 use std::vec::Vec;
 
 use super::super::gp100_clock_tables::{DOMAIN_COUNT, FIXED, MASTER, SLAVE};
-use super::super::gp100_vbios_tables::fixture::{table, Image, PERF};
-use super::super::gp100_vbios_tables::Gp100Rom;
+use super::super::gp100_vbios_tables::fixture::{table, Image, PERF, VIRT};
+use super::super::gp100_vbios_tables::{Gp100Rom, Gp100Tables};
 use super::super::gp100_voltage::DEVICE_TYPE_1;
 
 const PROGRAM_BYTES: usize = 29;
@@ -226,13 +226,46 @@ fn install_gpio(image: &mut Image) {
 
 /// A hand-made P100-shaped image (no bytes from a real board) that
 /// satisfies `validate_p100_pmu_clock_tables` on both controller strides.
-fn full_p100_image(stride: u8) -> Image {
+pub(crate) fn full_p100_image(stride: u8) -> Image {
+    full_p100_shape(stride, if stride == 34 { 0x10 } else { 0x12 })
+}
+
+fn full_p100_shape(stride: u8, base_header: u8) -> Image {
     let mut image = Image::new();
-    super::super::gp100_perf_tables::tests::install(&mut image, 0x10);
+    super::super::gp100_perf_tables::tests::install(&mut image, base_header);
+    // The PERF/PMGR VFE encoder's fixed fuse map names fuse ids 7 and 8 at
+    // 0x214a8 and 0x214a0; point the fixture's VFIELD registers there so the
+    // same image covers both the VOLT and PERF encoders.
+    let read16 = |rom: &[u8], at: usize| usize::from(u16::from_le_bytes([rom[at], rom[at + 1]]));
+    let registers = read16(&image.rom, VIRT + 2) + 3;
+    image.rom[registers + 1..registers + 5].copy_from_slice(&0x0002_14a8u32.to_le_bytes());
+    image.rom[registers + 13 + 1..registers + 13 + 5]
+        .copy_from_slice(&0x0002_14a0u32.to_le_bytes());
     install_volt(&mut image);
+    // The PERF/PMGR VFE serializer skips type-4 EQU_QUADRATIC_FXP equations,
+    // so a MINMAX that branches on one would refuse; make the fixture's
+    // equation 1 a normal quadratic so the same image covers both encoders.
+    let vfe = perf_pointer(&image, 0x20);
+    image.rom[vfe + 7 + 4 * 25 + 24] = 1;
+    // No type-0 gaps in the leading equation run: the PERF/PMGR VFE encoder
+    // refuses a sparse table. Keep every unimplemented equation as the
+    // unsent QUADRATIC_FXP entry the encoder skips.
+    for index in 4..0x42usize {
+        let at = vfe + 7 + 4 * 25 + index * 24;
+        image.rom[at..at + 24].fill(0);
+        image.rom[at] = 4;
+        image.rom[at + 1] = 0;
+        image.rom[at + 2] = 0xff;
+        image.rom[at + 0x17] = 1;
+    }
     install_clock(&mut image, stride);
     install_gpio(&mut image);
     image
+}
+
+/// The production provenance token for a valid P100 fixture.
+fn proven(tables: &Gp100Tables<'_>) -> LayoutProvenance {
+    LayoutProvenance::p100(tables).expect("supported P100 shape")
 }
 
 fn parse(image: &Image) -> super::super::gp100_vbios_tables::Gp100Tables<'_> {
@@ -291,8 +324,7 @@ fn volt_device_header_golden_bytes() {
                 class: CLASS_VOLT_DEVICE,
             })
         );
-        let hdr =
-            volt_device_header(&tables, LayoutProvenance::PROVEN).expect("device header emits");
+        let hdr = volt_device_header(&tables, proven(&tables)).expect("device header emits");
         // E32 prefix [A] plus the captured zero extension words [O]:
         // [0x01, 0xff, class, 0], slot span 2, flags 0, mask 0x3, zero tail.
         let mut expected = [0u8; VOLT_DEVICE_HEADER_BYTES];
@@ -316,10 +348,10 @@ fn volt_rail_header_template_refuses_proven_emits_extension() {
             class: CLASS_VOLT_RAIL,
         })
     );
-    // The private proven token (reachable here because tests are a child
-    // module) emits the GV100-proven extension bytes [A]: HAL 1 at +0x0c
+    // The production proven token emits the captured extension bytes [O]:
+    // HAL 1 at +0x0c
     // and the repeated mask at +0x10, over the proven E32 prefix.
-    let hdr = volt_rail_header(&tables, LayoutProvenance::PROVEN).expect("proven rail header");
+    let hdr = volt_rail_header(&tables, proven(&tables)).expect("proven rail header");
     assert_eq!(&hdr[0..4], &[0x01, 0xff, 0x12, 0x00]);
     assert_eq!(u16_at(&hdr, 4), 2, "slot span");
     assert_eq!(u16_at(&hdr, 6), 0, "flags");
@@ -340,7 +372,7 @@ fn volt_policy_header_refuses_template_and_emits_proven_bytes() {
             class: CLASS_VOLT_POLICY,
         })
     );
-    let hdr = volt_policy_header(&tables, LayoutProvenance::PROVEN).expect("policy header");
+    let hdr = volt_policy_header(&tables, proven(&tables)).expect("policy header");
     let mut expected = [0u8; VOLT_POLICY_HEADER_BYTES];
     expected[0] = 0x01;
     expected[1] = 0xff;
@@ -371,11 +403,11 @@ fn psv_entry_proven_golden_offsets() {
     );
     assert_unchanged(&out);
 
-    // PROVEN writes the captured P100 PWM layout [O]:
+    // The production proven token writes the captured P100 PWM layout [O]:
     // super.type 3, source 5, hiOffset 0xffffffff.
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
-    emit_psv_device_entry(&tables, &sram, LayoutProvenance::PROVEN, &mut out)
-        .expect("PSV entry emits behind PROVEN");
+    emit_psv_device_entry(&tables, &sram, proven(&tables), &mut out)
+        .expect("PSV entry emits behind the proven token");
     assert_eq!(out[0x00], 0x03, "super.type 3 (PWM) [O]");
     assert_eq!(out[0x01], 0);
     assert_eq!(u32_at(&out, 0x04), 0);
@@ -411,7 +443,7 @@ fn psv_entry_refusals_write_nothing() {
     neg.scale_uv = -6_250;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &neg, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &neg, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -424,7 +456,7 @@ fn psv_entry_refusals_write_nothing() {
     zero_freq.frequency_hz = 0;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert!(matches!(
-        emit_psv_device_entry(&tables, &zero_freq, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &zero_freq, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind { .. })
     ));
     assert_unchanged(&out);
@@ -436,7 +468,7 @@ fn psv_entry_refusals_write_nothing() {
         .expect("LOGIC device");
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &logic, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &logic, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_LOGIC,
             kind: DEVICE_TYPE_1,
@@ -449,7 +481,7 @@ fn psv_entry_refusals_write_nothing() {
     zero_settle.settle_time_us = 0;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &zero_settle, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &zero_settle, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -462,7 +494,7 @@ fn psv_entry_refusals_write_nothing() {
     wrong_slot.index = 0;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &wrong_slot, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &wrong_slot, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -475,7 +507,7 @@ fn psv_entry_refusals_write_nothing() {
     low_base.base_uv = sram.min_uv - 1;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &low_base, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &low_base, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -486,7 +518,7 @@ fn psv_entry_refusals_write_nothing() {
     high_base.base_uv = sram.max_uv + 1;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &high_base, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &high_base, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -501,7 +533,7 @@ fn psv_entry_refusals_write_nothing() {
     huge_base.base_uv = 0x8000_0000;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_psv_device_entry(&tables, &huge_base, LayoutProvenance::PROVEN, &mut out),
+        emit_psv_device_entry(&tables, &huge_base, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -531,8 +563,8 @@ fn gpio_vid_entry_proven_matches_captured_layout() {
     assert_unchanged(&out);
 
     let mut out = [0u8; VOLT_DEVICE_ENTRY_BYTES];
-    emit_volt_device_entry(&tables, &logic, LayoutProvenance::PROVEN, &mut out)
-        .expect("GPIO-VID entry emits via dispatch behind PROVEN");
+    emit_volt_device_entry(&tables, &logic, proven(&tables), &mut out)
+        .expect("GPIO-VID entry emits via dispatch behind the proven token");
     assert_eq!(out[0x00], 1, "kind = type-1 GPIO-VID");
     assert!(out[0x01..0x08].iter().all(|&b| b == 0));
     assert_eq!(u32_at(&out, 0x08), 128, "settle");
@@ -553,11 +585,11 @@ fn gpio_vid_entry_proven_matches_captured_layout() {
 
     // The direct emitter produces the same entry.
     let mut direct = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
-    emit_gpio_vid_device_entry(&tables, &logic, LayoutProvenance::PROVEN, &mut direct)
+    emit_gpio_vid_device_entry(&tables, &logic, proven(&tables), &mut direct)
         .expect("direct GPIO-VID entry");
     assert_eq!(out, direct);
 
-    // The PSV device through the dispatching emitter emits behind PROVEN
+    // The PSV device through the dispatching emitter emits behind the proven token
     // and refuses under TEMPLATE.
     let sram = *tables
         .voltage
@@ -573,10 +605,10 @@ fn gpio_vid_entry_proven_matches_captured_layout() {
     );
     assert_unchanged(&out);
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
-    emit_volt_device_entry(&tables, &sram, LayoutProvenance::PROVEN, &mut out)
-        .expect("PSV emits via dispatch behind PROVEN");
-    assert_eq!(out[0x00], 0x03, "type written behind PROVEN");
-    assert_eq!(out[0x28], 0x05, "source written behind PROVEN");
+    emit_volt_device_entry(&tables, &sram, proven(&tables), &mut out)
+        .expect("PSV emits via dispatch behind the proven token");
+    assert_eq!(out[0x00], 0x03, "type written behind the proven token");
+    assert_eq!(out[0x28], 0x05, "source written behind the proven token");
     assert_eq!(u32_at(&out, 0x24), 1_000_000, "PSV tail written");
 }
 
@@ -596,7 +628,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     // Wrong kind through the GPIO-VID emitter.
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &sram, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &sram, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_SRAM,
             kind: DEVICE_PSV,
@@ -609,7 +641,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     bad.volt_domain = DOMAIN_SRAM;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &bad, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &bad, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceDomain(DOMAIN_SRAM))
     );
     assert_unchanged(&out);
@@ -619,7 +651,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     wrong_slot.index = 1;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &wrong_slot, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &wrong_slot, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_LOGIC,
             kind: DEVICE_TYPE_1,
@@ -630,7 +662,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     zero_settle.settle_time_us = 0;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &zero_settle, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &zero_settle, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_LOGIC,
             kind: DEVICE_TYPE_1,
@@ -641,7 +673,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     positive_scale.scale_uv = 6_250;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &positive_scale, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &positive_scale, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_LOGIC,
             kind: DEVICE_TYPE_1,
@@ -652,7 +684,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     low_base.base_uv = logic.min_uv - 1;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &low_base, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &low_base, proven(&tables), &mut out),
         Err(Refusal::VoltDeviceKind {
             domain: DOMAIN_LOGIC,
             kind: DEVICE_TYPE_1,
@@ -665,7 +697,7 @@ fn gpio_vid_entry_refusals_write_nothing() {
     bad_mask.frequency_hz = 0x0a_003f;
     let mut out = [SENTINEL; VOLT_DEVICE_ENTRY_BYTES];
     assert_eq!(
-        emit_gpio_vid_device_entry(&tables, &bad_mask, LayoutProvenance::PROVEN, &mut out),
+        emit_gpio_vid_device_entry(&tables, &bad_mask, proven(&tables), &mut out),
         Err(Refusal::VoltVidMask {
             device: 0x3f,
             gpio: 0x7f,
@@ -734,7 +766,7 @@ fn rail_entries_proven_match_captured_layout() {
     // Rail 0 (LOGIC): parsed equations [rel 2, alt ff, ov 5, boot 4,
     // vmin 0x31, margin ff], power 0; captured layout values [O].
     let mut out = [0u8; VOLT_RAIL_ENTRY_BYTES];
-    emit_volt_rail_entry(&tables, &rails[0], 0x1, LayoutProvenance::PROVEN, &mut out)
+    emit_volt_rail_entry(&tables, &rails[0], 0x1, proven(&tables), &mut out)
         .expect("LOGIC rail entry emits");
     assert_eq!(out[0x00], 0x02, "super.type VOLT_RAIL [A]");
     assert_eq!(u16_at(&out, 0x06), 2, "reliability");
@@ -768,8 +800,8 @@ fn rail_entries_proven_match_captured_layout() {
     // Rail 1 (SRAM): parsed equations [rel 7, alt ff, ov 0x0a, boot 9,
     // vmin 0x41, margin ff], power 1.
     let mut out = [0u8; VOLT_RAIL_ENTRY_BYTES];
-    emit_volt_rail_entry(&tables, &rails[1], 0x2, LayoutProvenance::PROVEN, &mut out)
-        .expect("SRAM rail entry emits behind PROVEN");
+    emit_volt_rail_entry(&tables, &rails[1], 0x2, proven(&tables), &mut out)
+        .expect("SRAM rail entry emits behind the proven token");
     assert_eq!(out[0x00], 0x02, "super.type VOLT_RAIL [A]");
     assert_eq!(u16_at(&out, 0x06), 7);
     assert_eq!(u16_at(&out, 0x08), 0xffff);
@@ -854,8 +886,8 @@ fn policy_entry_proven_matches_captured_layout() {
     assert_unchanged(&out);
 
     let mut out = [0u8; VOLT_POLICY_ENTRY_BYTES];
-    emit_volt_policy_entry(&tables, &policy, LayoutProvenance::PROVEN, &mut out)
-        .expect("policy entry emits behind PROVEN");
+    emit_volt_policy_entry(&tables, &policy, proven(&tables), &mut out)
+        .expect("policy entry emits behind the proven token");
     let mut expected = [0u8; VOLT_POLICY_ENTRY_BYTES];
     expected[0x00] = 2;
     expected[0x06] = 0;
@@ -873,7 +905,7 @@ fn policy_entry_proven_matches_captured_layout() {
     bad.slave_domain = DOMAIN_LOGIC;
     let mut out = [SENTINEL; VOLT_POLICY_ENTRY_BYTES];
     assert_eq!(
-        emit_volt_policy_entry(&tables, &bad, LayoutProvenance::PROVEN, &mut out),
+        emit_volt_policy_entry(&tables, &bad, proven(&tables), &mut out),
         Err(Refusal::VoltPolicyDomains {
             master: DOMAIN_SRAM,
             slave: DOMAIN_LOGIC,
@@ -885,7 +917,7 @@ fn policy_entry_proven_matches_captured_layout() {
     bad.delta_min_equation = 0xff;
     let mut out = [SENTINEL; VOLT_POLICY_ENTRY_BYTES];
     assert_eq!(
-        emit_volt_policy_entry(&tables, &bad, LayoutProvenance::PROVEN, &mut out),
+        emit_volt_policy_entry(&tables, &bad, proven(&tables), &mut out),
         Err(Refusal::VoltPolicyDelta)
     );
     assert_unchanged(&out);
@@ -894,7 +926,7 @@ fn policy_entry_proven_matches_captured_layout() {
     bad.kind = 1;
     let mut out = [SENTINEL; VOLT_POLICY_ENTRY_BYTES];
     assert_eq!(
-        emit_volt_policy_entry(&tables, &bad, LayoutProvenance::PROVEN, &mut out),
+        emit_volt_policy_entry(&tables, &bad, proven(&tables), &mut out),
         Err(Refusal::VoltPolicyKind(1))
     );
     assert_unchanged(&out);
@@ -948,6 +980,147 @@ fn clk_entry_payloads_refuse_geometry_only() {
     assert_eq!(desc.set.region as usize, VOLT_POLICY_REGION_BYTES);
 }
 
+#[test]
+fn production_provenance_emits_both_p100_shapes_and_window_emitters_match() {
+    for (stride, expected_shape) in [(34u8, P100Shape::Image41), (42u8, P100Shape::Image4d)] {
+        let image = full_p100_image(stride);
+        let tables = parse(&image);
+        let provenance = LayoutProvenance::p100(&tables).expect("production token");
+        assert_eq!(provenance.shape(), Some(expected_shape));
+        assert_eq!(expected_shape.controller_stride(), stride);
+        assert_eq!(
+            expected_shape.base_clock_header(),
+            if stride == 34 { 0x10 } else { 0x12 }
+        );
+
+        // The complete window emitters emit the same bytes as the
+        // header/entry oracle helpers.
+        let mut device = vec![0u8; VOLT_DEVICE_REGION_BYTES];
+        emit_volt_device_window(&tables, provenance, &mut device).expect("device window");
+        assert_eq!(device, encode_device_window(&tables));
+        let mut rail = vec![0u8; VOLT_RAIL_REGION_BYTES];
+        emit_volt_rail_window(&tables, provenance, &mut rail).expect("rail window");
+        assert_eq!(rail, encode_rail_window(&tables));
+        let mut policy = vec![0u8; VOLT_POLICY_REGION_BYTES];
+        emit_volt_policy_window(&tables, provenance, &mut policy).expect("policy window");
+        assert_eq!(policy, encode_policy_window(&tables));
+
+        // TEMPLATE refuses every window and leaves its buffer untouched.
+        let mut out = vec![SENTINEL; VOLT_DEVICE_REGION_BYTES];
+        assert_eq!(
+            emit_volt_device_window(&tables, LayoutProvenance::TEMPLATE, &mut out),
+            Err(Refusal::UnprovenEncoder {
+                unit: UNIT_VOLT,
+                class: CLASS_VOLT_DEVICE,
+            })
+        );
+        assert_unchanged(&out);
+        let mut out = vec![SENTINEL; VOLT_RAIL_REGION_BYTES];
+        assert_eq!(
+            emit_volt_rail_window(&tables, LayoutProvenance::TEMPLATE, &mut out),
+            Err(Refusal::UnprovenEncoder {
+                unit: UNIT_VOLT,
+                class: CLASS_VOLT_RAIL,
+            })
+        );
+        assert_unchanged(&out);
+        let mut out = vec![SENTINEL; VOLT_POLICY_REGION_BYTES];
+        assert_eq!(
+            emit_volt_policy_window(&tables, LayoutProvenance::TEMPLATE, &mut out),
+            Err(Refusal::UnprovenEncoder {
+                unit: UNIT_VOLT,
+                class: CLASS_VOLT_POLICY,
+            })
+        );
+        assert_unchanged(&out);
+    }
+}
+
+#[test]
+fn production_provenance_refuses_unknown_shapes_and_shape_value_mismatches() {
+    // A stride/header pair outside the two supported P100 images parses in
+    // the generic tables but the production token refuses it.
+    let image = full_p100_shape(34, 0x12);
+    assert!(parse_err(&image).is_none());
+    let tables = parse(&image);
+    assert_eq!(
+        LayoutProvenance::p100(&tables),
+        Err(Refusal::UnprovenVbiosShape {
+            stride: 34,
+            base_header: 0x12,
+        })
+    );
+    let mut out = vec![SENTINEL; VOLT_DEVICE_REGION_BYTES];
+    assert_eq!(
+        emit_volt_device_window(&tables, LayoutProvenance::TEMPLATE, &mut out),
+        Err(Refusal::UnprovenEncoder {
+            unit: UNIT_VOLT,
+            class: CLASS_VOLT_DEVICE,
+        })
+    );
+    assert_unchanged(&out);
+
+    // The policy settle word at record +5 is not checked by the generic
+    // validator, so a differing value is refused by the proven shape check.
+    let mut image = full_p100_image(42);
+    let policy = perf_pointer(&image, 0x70);
+    image.rom[policy + 5 + 5..policy + 5 + 7].copy_from_slice(&64u16.to_le_bytes());
+    assert!(parse_err(&image).is_none());
+    let tables = parse(&image);
+    assert_eq!(
+        LayoutProvenance::p100(&tables),
+        Err(Refusal::VoltShapeMismatch)
+    );
+
+    // A different rail power equation is likewise outside the captured shape.
+    let mut image = full_p100_image(42);
+    let rails = perf_pointer(&image, 0x68);
+    image.rom[rails + 5 + 7] = 2;
+    assert!(parse_err(&image).is_none());
+    let tables = parse(&image);
+    assert_eq!(
+        LayoutProvenance::p100(&tables),
+        Err(Refusal::VoltShapeMismatch)
+    );
+
+    // A token minted for one shape is refused against the other shape's tables.
+    let image_41 = full_p100_image(34);
+    let tables_41 = parse(&image_41);
+    let provenance_41 = LayoutProvenance::p100(&tables_41).unwrap();
+    let image_4d = full_p100_image(42);
+    let tables_4d = parse(&image_4d);
+    let mut out = vec![SENTINEL; VOLT_DEVICE_REGION_BYTES];
+    assert_eq!(
+        emit_volt_device_window(&tables_4d, provenance_41, &mut out),
+        Err(Refusal::VoltShapeMismatch)
+    );
+    assert_unchanged(&out);
+
+    // Wrong output lengths refuse before any write.
+    let mut short = vec![SENTINEL; VOLT_DEVICE_REGION_BYTES - 4];
+    assert_eq!(
+        emit_volt_device_window(&tables_41, provenance_41, &mut short),
+        Err(Refusal::BufferLength {
+            expected: VOLT_DEVICE_REGION_BYTES as u32,
+            got: (VOLT_DEVICE_REGION_BYTES - 4) as u32,
+        })
+    );
+    assert_unchanged(&short);
+    assert!(!Refusal::VoltShapeMismatch.reason().is_empty());
+    assert!(!Refusal::UnprovenVbiosShape {
+        stride: 34,
+        base_header: 0x12,
+    }
+    .reason()
+    .is_empty());
+    assert!(!Refusal::BufferLength {
+        expected: 4,
+        got: 2
+    }
+    .reason()
+    .is_empty());
+}
+
 // ------------------------------------------------------------------ oracle
 
 fn capture_window(dir: &std::path::Path, captured: &str, legacy: &str) -> Vec<u8> {
@@ -977,12 +1150,11 @@ fn assert_window_equal(name: &str, captured: &[u8], encoded: &[u8]) {
 
 fn encode_device_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
     let mut window = vec![0u8; VOLT_DEVICE_REGION_BYTES];
-    let hdr = volt_device_header(tables, LayoutProvenance::PROVEN).expect("device header");
+    let hdr = volt_device_header(tables, proven(tables)).expect("device header");
     window[..VOLT_DEVICE_HEADER_BYTES].copy_from_slice(&hdr);
     for device in tables.voltage.devices_iter() {
         let mut entry = [0u8; VOLT_DEVICE_ENTRY_BYTES];
-        emit_volt_device_entry(tables, device, LayoutProvenance::PROVEN, &mut entry)
-            .expect("device entry");
+        emit_volt_device_entry(tables, device, proven(tables), &mut entry).expect("device entry");
         let at = VOLT_DEVICE_HEADER_BYTES + usize::from(device.index) * VOLT_DEVICE_ENTRY_BYTES;
         window[at..at + VOLT_DEVICE_ENTRY_BYTES].copy_from_slice(&entry);
     }
@@ -991,7 +1163,7 @@ fn encode_device_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
 
 fn encode_rail_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
     let mut window = vec![0u8; VOLT_RAIL_REGION_BYTES];
-    let hdr = volt_rail_header(tables, LayoutProvenance::PROVEN).expect("rail header");
+    let hdr = volt_rail_header(tables, proven(tables)).expect("rail header");
     window[..VOLT_RAIL_HEADER_BYTES].copy_from_slice(&hdr);
     for rail in tables.voltage.rails() {
         let domain = match rail.index {
@@ -1005,7 +1177,7 @@ fn encode_rail_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
             .expect("rail voltage device");
         let dev_mask = 1u32 << device.index;
         let mut entry = [0u8; VOLT_RAIL_ENTRY_BYTES];
-        emit_volt_rail_entry(tables, rail, dev_mask, LayoutProvenance::PROVEN, &mut entry)
+        emit_volt_rail_entry(tables, rail, dev_mask, proven(tables), &mut entry)
             .expect("rail entry");
         let at = VOLT_RAIL_HEADER_BYTES + usize::from(rail.index) * VOLT_RAIL_ENTRY_BYTES;
         window[at..at + VOLT_RAIL_ENTRY_BYTES].copy_from_slice(&entry);
@@ -1015,16 +1187,11 @@ fn encode_rail_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
 
 fn encode_policy_window(tables: &Gp100Tables<'_>) -> Vec<u8> {
     let mut window = vec![0u8; VOLT_POLICY_REGION_BYTES];
-    let hdr = volt_policy_header(tables, LayoutProvenance::PROVEN).expect("policy header");
+    let hdr = volt_policy_header(tables, proven(tables)).expect("policy header");
     window[..VOLT_POLICY_HEADER_BYTES].copy_from_slice(&hdr);
     let mut entry = [0u8; VOLT_POLICY_ENTRY_BYTES];
-    emit_volt_policy_entry(
-        tables,
-        &tables.voltage.policy,
-        LayoutProvenance::PROVEN,
-        &mut entry,
-    )
-    .expect("policy entry");
+    emit_volt_policy_entry(tables, &tables.voltage.policy, proven(tables), &mut entry)
+        .expect("policy entry");
     window[VOLT_POLICY_HEADER_BYTES..VOLT_POLICY_HEADER_BYTES + VOLT_POLICY_ENTRY_BYTES]
         .copy_from_slice(&entry);
     window

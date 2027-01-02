@@ -48,6 +48,7 @@ unsigned int nv_rs_gp100_cold_fb(void);
 unsigned int nv_rs_gp100_signed_gr(void);
 bool nv_rs_gp100_pmu_i2c(void);
 bool nv_rs_gp100_pmu_survey(void);
+bool nv_rs_gp100_volt_upload(void);
 unsigned int nv_rs_gp100_plan(void);
 bool nv_rs_gp100_plan_rails(void);
 bool nv_rs_gp100_pwr_cap(void);

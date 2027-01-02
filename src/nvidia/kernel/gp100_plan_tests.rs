@@ -1109,6 +1109,9 @@ fn plan_refusal_codes_cover_a_clean_boot_snapshot_refusal() {
         }),
         PlanRefusal::Snapshot(8)
     );
+    assert_eq!(PlanRefusal::Upload(1).code(), 0x0601);
+    assert_eq!(PlanRefusal::Upload(7).code(), 0x0607);
+    assert_eq!(NOTE_GP100_PLAN_UPLOAD, 0x4c47_002e);
 }
 
 #[test]

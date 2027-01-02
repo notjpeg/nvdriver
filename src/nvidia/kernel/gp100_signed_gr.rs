@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> u32;
     fn nv_rs_gp100_pmu_i2c() -> bool;
     fn nv_rs_gp100_pmu_survey() -> bool;
+    fn nv_rs_gp100_volt_upload() -> bool;
     fn nv_rs_gp100_plan_rails() -> bool;
     fn nv_rs_gp100_pwr_cap() -> bool;
     fn nv_rs_gp100_idle_s() -> u32;
@@ -362,6 +363,14 @@ pub(super) fn pmu_i2c_enabled() -> bool {
 pub(super) fn pmu_survey_enabled() -> bool {
     // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
     unsafe { nv_rs_gp100_pmu_survey() }
+}
+
+/// Whether the module parameter `gp100_volt_upload` is on. Only an enabled plan on a running
+/// signed GP100 session attempts the guarded board-table upload experiment; without it the
+/// option changes nothing.
+pub(super) fn volt_upload_enabled() -> bool {
+    // SAFETY: gpu_owner.c returns a read-only (0400) module parameter; no argument, no state.
+    unsafe { nv_rs_gp100_volt_upload() }
 }
 
 /// Whether the module parameter `gp100_plan` is on (`1` force or `2` auto; `0` off and any
@@ -866,10 +875,12 @@ impl SignedGr {
     }
 
     /// Enables the P100 clock plan over the running signed session: parses the card's
-    /// own VBIOS tables from `rom`, checks the guarded move readiness (`TableSetup::Required`,
-    /// refused until the board-table encoders exist), reads the boot point through the read-only
-    /// post-start handle and validates it against the card's voltage/VFE tables at `temperature`.
-    /// Sends no write. On refusal nothing is kept and no register or PMU state changes.
+    /// own VBIOS tables from `rom`, optionally runs the guarded board-table upload experiment
+    /// (`gp100_volt_upload=1`) through the write handle, checks the guarded move readiness
+    /// (`TableSetup::Required`, refused unless that upload succeeded), reads the boot point
+    /// through the read-only post-start handle and validates it against the card's voltage/VFE
+    /// tables at `temperature`. With the experiment off no write is sent. On refusal nothing is
+    /// kept and no register or PMU state changes.
     #[inline(never)]
     pub(super) fn enable_plan(
         &mut self,
@@ -900,6 +911,7 @@ impl SignedGr {
                 reading_fresh,
                 rails_plan,
                 idle_after_ms(),
+                volt_upload_enabled(),
             )
             .map_err(crate::gp100_plan::PlanRefusal::code)?
         };

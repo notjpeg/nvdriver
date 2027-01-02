@@ -185,6 +185,8 @@ pub struct Card {
     pub i2c_reply: Option<fn(u8, u8) -> u16>,
     /// What `VOLT_RAIL_GET_VOLTAGE` answers for each rail, in microvolts.
     pub rails_uv: [u32; 2],
+    /// DMEM command heap bytes the firmware's INIT message advertises.
+    pub pmu_memory_bytes: u16,
     /// Clock replies of a read-only PMU survey, in the order of `gp100_pmu_survey::DOMAINS`.
     pub survey_clocks_khz: [u32; 4],
     /// Whether a clean `CLK_SET` moves the measured clocks to the requested values. `false`: the
@@ -263,6 +265,7 @@ impl Card {
             requests: Vec::new(),
             i2c_reply: None,
             rails_uv: RAILS_AT_REST,
+            pmu_memory_bytes: 0x200,
             survey_clocks_khz: [810_000, 1_544_000, 1_544_000, 1_670_000],
             clocks_follow: true,
             stuck_rail: None,
@@ -420,7 +423,11 @@ impl Card {
             Wrong::Silent => return,
             Wrong::Garbage => [7; 64],
             Wrong::BadStatus => init_message(&[("status".into(), 1)].into()),
-            _ => init_message(&BTreeMap::new()),
+            _ => {
+                let mut fields = BTreeMap::new();
+                fields.insert("size".into(), u32::from(self.pmu_memory_bytes));
+                init_message(&fields)
+            }
         };
         self.post(&message);
     }

@@ -35,14 +35,16 @@
 //! RM API lock and register mutex are held, instead of 16 s with the full 8 s watch); the
 //! guarded session checks the rail window on every request and readback meanwhile.
 //!
-//! Readiness is never claimed for a caller that needs the VOLT/THERM/CLK board tables uploaded
-//! before a move: the byte-exact P100 table encoders are not proven in this tree, so
-//! [`readiness`] refuses [`TableSetup::Required`] with [`NotReady::TableEncoders`]. The signed
-//! P100 start leaves only the PMU firmware and the graphics bootstraps running: the stock
-//! `VOLT`/`CLK` board-object SETs and `VOLT_LOAD`/`CLK_LOAD` requests ([`TableSetup::Required`])
-//! have not run, so a direct `VOLT_RAIL_GET_VOLTAGE` or `CLK_MEASURE` is not served there. The
-//! kernel plan therefore asks for `TableSetup::Required`; `TableSetup::None` is for a PMU whose
-//! board tables another path already loaded.
+//! Readiness is never claimed for a caller that needs the THERM/CLK board tables uploaded
+//! before a move, and the default [`readiness`] refuses [`TableSetup::Required`] with
+//! [`NotReady::TableEncoders`]. The signed P100 start leaves only the PMU firmware and the
+//! graphics bootstraps running: the stock `VOLT`/`CLK` board-object SETs and
+//! `VOLT_LOAD`/`CLK_LOAD` requests ([`TableSetup::Required`]) have not run, so a direct
+//! `VOLT_RAIL_GET_VOLTAGE` or `CLK_MEASURE` is not served there. The kernel plan therefore asks
+//! for `TableSetup::Required`; [`readiness_parts_uploaded`] lets that readiness pass only when
+//! the guarded opt-in P100 board-table upload experiment already returned success
+//! (`gp100_volt_upload=1`). `TableSetup::None` is for a PMU whose board tables another path
+//! already loaded.
 
 use super::{
     gp100_clock_plan::{ClockPlan, Refused as ClockPlanRefused, CLOCKS},
@@ -155,8 +157,8 @@ pub fn transport_ready(transport: &Transport) -> bool {
 /// Whether a guarded move may run: a running signed session, its retained transport ready and the
 /// card's own tables parsed. The session and transport checks are those
 /// [`Session::post_start_write`] makes. `tables` is the result of [`CardTables::from_rom`]. A
-/// caller that needs the board tables uploaded first ([`TableSetup::Required`]) is always refused
-/// here.
+/// caller that needs the board tables uploaded first ([`TableSetup::Required`]) is refused here
+/// without the guarded upload path; see [`readiness_parts_uploaded`].
 /// Checks the signed session and retained transport without a table object.
 fn session_transport_ready(session: &Session, transport: &Transport) -> Result<(), NotReady> {
     let signed = session.needs_stop()
@@ -200,7 +202,23 @@ pub fn readiness_parts(
     transport: &Transport,
     setup: TableSetup,
 ) -> Result<(), NotReady> {
+    readiness_parts_uploaded(session, transport, setup, false)
+}
+
+/// [`readiness_parts`] for the opt-in P100 board-table upload experiment: `uploaded` is true
+/// only after the guarded upload returned success. With `uploaded` false the default refusal of
+/// [`TableSetup::Required`] is unchanged; with `uploaded` true that setup is allowed to proceed
+/// to its reads while the session and retained transport are still checked to be ready.
+pub fn readiness_parts_uploaded(
+    session: &Session,
+    transport: &Transport,
+    setup: TableSetup,
+    uploaded: bool,
+) -> Result<(), NotReady> {
     session_transport_ready(session, transport)?;
+    if uploaded {
+        return Ok(());
+    }
     check_setup(setup)
 }
 

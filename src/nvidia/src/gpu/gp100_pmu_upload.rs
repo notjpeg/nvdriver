@@ -25,11 +25,17 @@
 //!   `pmu_vfe::build_gv100_vfe_load_rpc(true)`), VFE variable copy-out #39,
 //!   the #40 VFE evaluate SET envelope (the rest of its `0x214`-byte request
 //!   is unproven) and the #41 VFE evaluate GET with the mask at `+0x50`.
-//! - `[U]` no VOLT/THERM/CLK/class-6/class-5 payload encoder is proven on
-//!   P100; THERM classes 0x24/0x25 have no layout at all. The extra requests
-//!   #10..#13/#15/#16 are observed only; #16 is the proven prerequisite of
-//!   #20 `VOLT_LOAD`, while PMGR #5..#9 and extras #10..#13/#15 are optional
-//!   in the recorded replay and marked [`Requirement::Optional`].
+//! - `[O]` the VOLT `#17..#19` windows are proven behind the production
+//!   [`LayoutProvenance::p100`](super::gp100_pmu_volt_groups::LayoutProvenance::p100)
+//!   token in `gp100_pmu_volt_groups` and consumed by the guarded
+//!   `gp100_pmu_volt_upload` experiment; this Vbios-only dispatcher has no
+//!   parsed voltage tables and keeps refusing them.
+//! - `[U]` no THERM/CLK/class-6/class-5 payload encoder is proven on P100;
+//!   THERM classes 0x24/0x25 have no layout at all. The extra requests
+//!   #10..#13/#15/#16 are observed only; #16 is the prerequisite of #20
+//!   `VOLT_LOAD` and its body is not proven, so the guarded experiment skips
+//!   it. PMGR #5..#9 and extras #10..#13/#15 are optional in the recorded
+//!   replay and marked [`Requirement::Optional`].
 //!
 //! Refusals: unknown/absent requests, out-of-order or missing prerequisites,
 //! unproven payloads/bodies, missing layouts, malformed VBIOS tables and the
@@ -601,10 +607,13 @@ const fn bit(stock: u8) -> u64 {
 /// `emit_set_payload` first runs it against a no-op sink and only then runs it
 /// against `sink`. A malformed VBIOS therefore refuses
 /// [`Refusal::MalformedTables`] without writing to `sink`. Every other
-/// request refuses without writing: THERM class `0x24` (`#27`) refuses
-/// [`Refusal::MissingLayout`], the other unproven SET surfaces refuse
-/// [`Refusal::UnprovenPayload`], and requests without a SET surface refuse
-/// [`Refusal::UnprovenBody`]. `#14` refuses [`Refusal::AbsentRequest`].
+/// request refuses without writing: the proven VOLT `#17..#19` windows need
+/// parsed voltage tables and the `LayoutProvenance::p100` token (they are
+/// emitted by `gp100_pmu_volt_upload`, not this Vbios-only dispatcher), THERM
+/// class `0x24` (`#27`) refuses [`Refusal::MissingLayout`], the other
+/// unproven SET surfaces refuse [`Refusal::UnprovenPayload`], and requests
+/// without a SET surface refuse [`Refusal::UnprovenBody`]. `#14` refuses
+/// [`Refusal::AbsentRequest`].
 pub fn emit_set_payload<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     stock: u8,

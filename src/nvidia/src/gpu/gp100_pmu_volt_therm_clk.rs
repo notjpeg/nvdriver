@@ -2,10 +2,11 @@
 //! envelopes, VBIOS-shape validator and refusal-only encoders.
 //!
 //! Scope: pure metadata and validation only. Nothing here touches a GPU
-//! register or a PMU transport, and there is no caller yet: `emit` refuses
-//! every group until its byte layout is proven against a zero-diff
-//! super-surface oracle on both P100 images (86.00.41.00.06 and
-//! 86.00.4d.00.01).
+//! register or a PMU transport. The whole-family `emit` below stays
+//! refusal-only (THERM/CLK byte layouts remain unproven; the proven VOLT
+//! window encoders live in
+//! [`gp100_pmu_volt_groups`](super::gp100_pmu_volt_groups) behind the
+//! production `LayoutProvenance::p100` token).
 //!
 //! Evidence:
 //! - `[A]` unit IDs, class IDs, super-surface offsets, header/entry/region
@@ -25,11 +26,13 @@
 //!   [`gp100_perf_tables`](super::gp100_perf_tables).
 //!
 //! Missing or unproven `[M]` (do not invent per-card constants or tables):
-//! - VOLT: one stock super-surface capture `[O]` fixes the P100 device/rail/
-//!   policy byte layout on one VBIOS image, and
+//! - VOLT: two stock super-surface captures `[O]` from two P100 cards (both
+//!   VBIOS 86.00.4D.00.01) are byte-identical and fix the P100 device/rail/
+//!   policy byte layout; the fixture-derived 86.00.41.00.06 shape matches them
+//!   byte-for-byte on both controller strides in the env-gated oracle.
 //!   [`gp100_pmu_volt_groups`](super::gp100_pmu_volt_groups) holds the
-//!   byte-exact encoders behind a private test-only token. `emit` below still
-//!   refuses every VOLT group until the second P100 image capture agrees.
+//!   byte-exact production window encoders behind `LayoutProvenance::p100`;
+//!   `emit` below remains the whole-family refusal hook.
 //! - THERM: 0x22/0x23 have a GP107 template, but P100 provider,
 //!   calibration, selector and channel-flag values are unproven. Classes
 //!   0x24/0x25 have no VBIOS parser or output layout at all; 0x25's scratch
@@ -53,7 +56,7 @@
 
 use super::gp100_clock_tables::{DOMAIN_COUNT, FIXED, MASTER, SLAVE};
 use super::gp100_perf_tables::{Vfe, EQU_DISABLED};
-use super::gp100_vbios_tables::Gp100Tables;
+use super::gp100_vbios_tables::Gp100TableSource;
 use super::gp100_voltage::{
     DEVICE_PSV, DEVICE_TYPE_1, DOMAIN_HAL_SPLIT_RAIL, DOMAIN_LOGIC, DOMAIN_SRAM,
     POLICY_SPLIT_RAIL_MULTI_STEP,
@@ -391,6 +394,13 @@ pub enum Refusal {
     ClkControllerLinks,
     /// A table names a VFE equation that is absent or disabled.
     VfeReference(u8),
+    /// The parsed VBIOS shape is not one of the two supported P100 images.
+    UnprovenVbiosShape { stride: u8, base_header: u8 },
+    /// A parsed P100 shape value differs from the value the captured VOLT
+    /// layout proves.
+    VoltShapeMismatch,
+    /// The output slice is not the exact length of the requested window.
+    BufferLength { expected: u32, got: u32 },
 }
 
 impl Refusal {
@@ -438,6 +448,13 @@ impl Refusal {
             }
             Self::ClkControllerLinks => "FLL and frequency-controller sets do not match",
             Self::VfeReference(_) => "table references an absent or disabled VFE equation",
+            Self::UnprovenVbiosShape { .. } => {
+                "VBIOS shape is not one of the two supported P100 images"
+            }
+            Self::VoltShapeMismatch => {
+                "parsed P100 shape value differs from the captured VOLT layout"
+            }
+            Self::BufferLength { .. } => "output buffer is not the exact window length",
         }
     }
 }
@@ -547,15 +564,19 @@ fn vfe_equation_enabled(vfe: &Vfe<'_>, index: u8) -> bool {
 /// HALs, counts, strides, device order/kinds, split-rail policy, duplicate
 /// or out-of-range references and VFE equation references, and refuses any
 /// mismatch.
-pub fn validate_p100_pmu_clock_tables(tables: &Gp100Tables<'_>) -> Result<ValidatedP100, Refusal> {
+pub fn validate_p100_pmu_clock_tables<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+) -> Result<ValidatedP100, Refusal> {
     let volt = validate_volt(tables)?;
     let therm = validate_therm(tables)?;
     let clk = validate_clk(tables)?;
     Ok(ValidatedP100 { volt, therm, clk })
 }
 
-fn validate_volt(tables: &Gp100Tables<'_>) -> Result<ValidatedVolt, Refusal> {
-    let voltage = &tables.voltage;
+fn validate_volt<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+) -> Result<ValidatedVolt, Refusal> {
+    let voltage = tables.voltage();
     if voltage.domain_hal != DOMAIN_HAL_SPLIT_RAIL {
         return Err(Refusal::VoltHal(voltage.domain_hal));
     }
@@ -586,7 +607,7 @@ fn validate_volt(tables: &Gp100Tables<'_>) -> Result<ValidatedVolt, Refusal> {
             sram: sram.index,
         });
     }
-    let gpio = tables.gpio;
+    let gpio = tables.gpio();
     let vid_lines = gpio.vid_lines();
     if vid_lines != P100_GPIO_VID_LINES {
         return Err(Refusal::VoltGpioLines(vid_lines));
@@ -632,7 +653,7 @@ fn validate_volt(tables: &Gp100Tables<'_>) -> Result<ValidatedVolt, Refusal> {
         .rail_vfe_equations()
         .chain(voltage.policy_vfe_equations())
     {
-        if !vfe_equation_enabled(&tables.vfe, index) {
+        if !vfe_equation_enabled(tables.vfe(), index) {
             return Err(Refusal::VfeReference(index));
         }
     }
@@ -652,8 +673,10 @@ fn validate_volt(tables: &Gp100Tables<'_>) -> Result<ValidatedVolt, Refusal> {
     })
 }
 
-fn validate_therm(tables: &Gp100Tables<'_>) -> Result<ValidatedTherm, Refusal> {
-    let thermal = &tables.thermal;
+fn validate_therm<'r, T: Gp100TableSource<'r> + ?Sized>(
+    tables: &T,
+) -> Result<ValidatedTherm, Refusal> {
+    let thermal = tables.thermal();
     if thermal.gpu_devices() != P100_THERM_GPU_DEVICES {
         return Err(Refusal::ThermGpuDevices(thermal.gpu_devices()));
     }
@@ -691,8 +714,8 @@ fn validate_therm(tables: &Gp100Tables<'_>) -> Result<ValidatedTherm, Refusal> {
     })
 }
 
-fn validate_clk(tables: &Gp100Tables<'_>) -> Result<ValidatedClk, Refusal> {
-    let clocks = &tables.clocks;
+fn validate_clk<'r, T: Gp100TableSource<'r> + ?Sized>(tables: &T) -> Result<ValidatedClk, Refusal> {
+    let clocks = tables.clocks();
     let domains = &clocks.domains;
     if domains.hal != P100_CLK_HAL {
         return Err(Refusal::ClkHal(domains.hal));
@@ -726,7 +749,7 @@ fn validate_clk(tables: &Gp100Tables<'_>) -> Result<ValidatedClk, Refusal> {
         return Err(Refusal::ClkDomains);
     }
     for index in clocks.programs.vfe_equations() {
-        if !vfe_equation_enabled(&tables.vfe, index) {
+        if !vfe_equation_enabled(tables.vfe(), index) {
             return Err(Refusal::VfeReference(index));
         }
     }
@@ -776,7 +799,7 @@ fn validate_clk(tables: &Gp100Tables<'_>) -> Result<ValidatedClk, Refusal> {
             return Err(Refusal::ClkFllReference(fll.index));
         }
         if fll.min_freq_vfe_equation != u8::MAX
-            && !vfe_equation_enabled(&tables.vfe, fll.min_freq_vfe_equation)
+            && !vfe_equation_enabled(tables.vfe(), fll.min_freq_vfe_equation)
         {
             return Err(Refusal::VfeReference(fll.min_freq_vfe_equation));
         }

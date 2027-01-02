@@ -417,6 +417,10 @@ static bool gp100_pmu_survey;
 module_param(gp100_pmu_survey, bool, 0400);
 MODULE_PARM_DESC(gp100_pmu_survey, "Opt in to a one-shot read-only Tesla P100 (10de:15f8) PMU survey of rails 0 and 1 and the four report clocks through the running signed PMU firmware's retained transport (needs a running signed start: gp100_signed_gr=1, or auto=2 on 10de:15f8; no clock, voltage or table writes; default: 0)");
 bool nv_rs_gp100_pmu_survey(void) { return gp100_pmu_survey; }
+static bool gp100_volt_upload;
+module_param(gp100_volt_upload, bool, 0400);
+MODULE_PARM_DESC(gp100_volt_upload, "Opt in to the guarded Tesla P100 (10de:15f8) board-table upload experiment before the clock plan starts (needs a running signed start: gp100_signed_gr=1 or auto=2 on 10de:15f8, and the plan on): uploads the proven PERF #1..#4 and VOLT #17..#19 super-surface SETs and #20 VOLT_LOAD through the signed session's write handle, skips the unproven #16 GPIO pin table, sends no THERM/CLK table and writes no clock or voltage register, then lets the plan's TableSetup::Required readiness proceed to the boot snapshot read; any error refuses plan readiness fail-closed; experimental, not production validated; default: 0)");
+bool nv_rs_gp100_volt_upload(void) { return gp100_volt_upload; }
 /* It was a bool, so the bare name and the letters of a bool still work (1/0 as before); the new
  * value 2 is auto. Only 0, 1 and 2 themselves are taken, or an old setting could turn on more than
  * it did (the sleep_save_vram rule). */

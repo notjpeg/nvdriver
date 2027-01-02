@@ -594,16 +594,23 @@ impl Vfield {
                 return None;
             }
         }
-        let mut ids = [false; 256];
+        // Four 64-bit words keep the seen fuse-id set free of a memset call.
+        let mut ids = [0u64; 4];
         for i in 0..fcount {
             let at = fields_at + VFIELD_HEADER_BYTES + i * VFIELD_FIELD_BYTES;
             let desc = vb.u16(at + 1)?;
             let (start, stop, register) = (desc & 0x1f, (desc >> 5) & 0x1f, (desc >> 10) & 0xf);
             let id = usize::from(vb.b(at)?);
-            if desc >> 14 != 0 || start > stop || usize::from(register) >= rcount || ids[id] {
+            let word = id >> 6;
+            let mask = 1u64 << (id & 63);
+            if desc >> 14 != 0
+                || start > stop
+                || usize::from(register) >= rcount
+                || ids[word] & mask != 0
+            {
                 return None;
             }
-            ids[id] = true;
+            ids[word] |= mask;
         }
         Some(Self {
             fields: fields_at + VFIELD_HEADER_BYTES,

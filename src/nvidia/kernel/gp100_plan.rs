@@ -5,11 +5,16 @@
 //! The runtime side of [`nv_rs_core::gpu::gp100_plan`]: it holds the card's own VBIOS tables
 //! parsed from a bounded PROM copy, reads the boot point through the signed session's read-only
 //! post-start handle, and drives `gp100_clock_move` for at most one checked move per hold tick.
-//! Readiness asks for the board-table setup (`TableSetup::Required`) and refuses while the
-//! unproven VOLT/THERM/CLK board-table encoders are missing: the signed P100 start leaves only
-//! the PMU firmware and graphics bootstraps running, so the board tables and `VOLT_LOAD` the
-//! stock `VOLT_RAIL_GET_VOLTAGE` read depends on have not been sent, and no direct rail read is
-//! sent to the unloaded unit.
+//! Readiness asks for the board-table setup (`TableSetup::Required`) and refuses by default:
+//! the signed P100 start leaves only the PMU firmware and graphics bootstraps running, so the
+//! board tables and `VOLT_LOAD` the stock `VOLT_RAIL_GET_VOLTAGE` read depends on have not been
+//! sent, and no direct rail read is sent to the unloaded unit. The opt-in `gp100_volt_upload=1`
+//! experiment uploads the proven PERF `#1..#4` and VOLT `#17..#19` super-surface SETs plus
+//! `#20 VOLT_LOAD` through the signed session's guarded write handle (skipping the unproven
+//! `#16` GPIO pin table, with no THERM/CLK table and no clock or voltage register write); only
+//! after that upload returns success does `TableSetup::Required` readiness proceed to the boot
+//! snapshot read. Any upload error records note `4c47002e`, refuses with `4c470029` high byte
+//! `06`, and fails closed. The experiment is not production validated.
 //!
 //! An enabled plan (`gp100_plan` on: `2` auto on exact `10de:15f8` by default, or `1` force)
 //! validates its boot point and every move target against the
@@ -68,17 +73,18 @@ use nv_rs_core::gpu::{
     gp100_clock_tables::{ClockProgram, ClockTables},
     gp100_idle,
     gp100_operating_point::{Arrival, Rails, MESSAGE_BYTES, RAILS},
-    gp100_perf_tables::{Pstates, Thermal, Vfe, MAX_VARIABLES},
+    gp100_perf_tables::{BaseClocks, Pstates, Thermal, Vfe, MAX_VARIABLES},
     gp100_plan::{
         self, fill_rungs, Hold, HoldDecision, HoldInput, MoveOutcome, MovePath, RuntimeStatus,
         MAX_RUNGS,
     },
+    gp100_pmu_volt_upload::{self, UploadError},
     gp100_rail_plan::derive_rung_target,
     gp100_rail_target::{self, Target, Temperature},
     gp100_secure_boot::{Host, Session},
-    gp100_vbios_tables::Gp100Rom,
+    gp100_vbios_tables::{Gp100Rom, Gp100TableRefs},
     gp100_vfe_fuses::read_live_fuses_into,
-    gp100_voltage::VoltageTables,
+    gp100_voltage::{self, VoltageTables},
     pmu_fbq::Transport,
     thermal_power::{temperature_register, DieSensor},
 };
@@ -96,7 +102,9 @@ pub(crate) fn mode() -> Option<nv_rs_core::gpu::gp100_plan::PlanMode> {
 
 /// GP100 plan activation result (`4c470029`): `0` ready; high byte `01` VBIOS tables/plan
 /// refused, `02` guarded move readiness refused, `03` boot snapshot/point refused, `04` PROM
-/// copy failed, `05` environment (0 no signed session, 1 temperature, 2 memory, 3 register lock).
+/// copy failed, `05` environment (0 no signed session, 1 temperature, 2 memory, 3 register lock),
+/// `06` guarded board-table upload experiment refused (`1` tables/provenance, `2` plan
+/// metadata/payload, `3` buffer, `4` guard, `5` surface write, `6` SET request, `7` VOLT_LOAD).
 pub(crate) const NOTE_GP100_PLAN_START: u32 = 0x4c47_0029;
 /// GP100 plan move/restore (`4c47002a`): `(kind << 24) | (from << 16) | (to << 8) | outcome`,
 /// kind 1 move (outcome 1 moved, 2 refused, 3 guard trip), kind 2 restore (1 restored,
@@ -115,6 +123,11 @@ pub(crate) const NOTE_GP100_PLAN_THERMAL: u32 = 0x4c47_002c;
 /// went idle after `ms` quiet, 2 woke after `ms` idle, then the rung aimed at after the tick
 /// (`0xffff` when none).
 pub(crate) const NOTE_GP100_PLAN_IDLE: u32 = 0x4c47_002d;
+/// GP100 guarded board-table upload experiment (`gp100_volt_upload=1`, `4c47002e`): `0` when all
+/// eight stock-order steps (`#1..#4`, `#17..#19`, `#20`; `#16` skipped) uploaded, otherwise
+/// `(stock << 8) | reason` with `reason` 1 tables/provenance, 2 plan metadata/payload, 3 buffer,
+/// 4 guard, 5 surface write, 6 SET request, 7 `VOLT_LOAD` and `stock` 0 before the first step.
+pub(crate) const NOTE_GP100_PLAN_UPLOAD: u32 = 0x4c47_002e;
 
 /// Upper bound of the PROM bytes copied for the P100 plan tables. A table pointing beyond it is
 /// refused as truncated rather than read past the copy.
@@ -132,6 +145,9 @@ pub(crate) enum PlanRefusal {
     /// The guarded move readiness predicate refused: 1 signed session, 2 transport, 3 tables,
     /// 4 table encoders (unproven board-table uploads).
     Readiness(u8),
+    /// The guarded board-table upload experiment refused: 1 tables/provenance, 2 plan
+    /// metadata/payload, 3 buffer, 4 guard, 5 surface write, 6 SET request, 7 `VOLT_LOAD`.
+    Upload(u8),
     /// The boot snapshot or its validation was refused: 1 not ready, 2 reply, 3 rail, 4 clock
     /// reply, 5 clock mismatch, 6 rail-target validation, 7 live fuse read of the VFE variables,
     /// 8 clean firmware refusal of a boot snapshot request.
@@ -149,6 +165,7 @@ impl PlanRefusal {
             Self::Tables(reason) => 0x0100 | reason as u32,
             Self::Readiness(reason) => 0x0200 | reason as u32,
             Self::Snapshot(reason) => 0x0300 | reason as u32,
+            Self::Upload(reason) => 0x0600 | reason as u32,
             Self::Temperature => 0x0501,
             Self::Memory => 0x0502,
         }
@@ -294,10 +311,13 @@ impl PlanState {
 }
 
 impl Plan {
-    /// Parses the card's VBIOS tables (the large tables on heap storage), checks the guarded
-    /// move readiness (`TableSetup::Required`; refused while the board-table encoders are
-    /// unproven, before any RPC), reads the boot point through the read-only post-start handle
-    /// and validates it against the card's own voltage/VFE tables. Sends no write.
+    /// Parses the card's VBIOS tables (the large tables on heap storage), optionally runs the
+    /// guarded board-table upload experiment (`volt_upload`, module parameter
+    /// `gp100_volt_upload=1`), checks the guarded move readiness (`TableSetup::Required`; refused
+    /// while no guarded upload loaded the prerequisites, before any RPC), reads the boot point
+    /// through the read-only post-start handle and validates it against the card's own
+    /// voltage/VFE tables. The default path sends no write.
+    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     pub(crate) fn new<H: Host>(
         rom: &[u8],
@@ -309,6 +329,7 @@ impl Plan {
         reading_fresh: bool,
         rails_plan: bool,
         idle_after_ms: u64,
+        volt_upload: bool,
     ) -> Result<Heap<Self>, PlanRefusal> {
         let gp100rom = Gp100Rom::new(rom).map_err(|_| PlanRefusal::Tables(1))?;
         // SAFETY: `ClockTables`, `Pstates` and `VoltageTables` hold only integer fields and
@@ -338,16 +359,73 @@ impl Plan {
                 TableRefusal::ClockPlan(_) => PlanRefusal::Tables(2),
                 TableRefusal::VoltageDevice(_) => PlanRefusal::Tables(3),
             })?;
-        gp100_clock_move::readiness_parts(session, transport, TableSetup::Required).map_err(
-            |refusal| {
-                PlanRefusal::Readiness(match refusal {
-                    NotReady::SignedSession => 1,
-                    NotReady::Transport => 2,
-                    NotReady::Tables(_) => 3,
-                    NotReady::TableEncoders => 4,
-                })
-            },
-        )?;
+        let readiness_refusal = |refusal| {
+            PlanRefusal::Readiness(match refusal {
+                NotReady::SignedSession => 1,
+                NotReady::Transport => 2,
+                NotReady::Tables(_) => 3,
+                NotReady::TableEncoders => 4,
+            })
+        };
+        let mut uploaded = false;
+        if volt_upload {
+            // Refuse a missing session or unready transport before trying the write handle,
+            // keeping the existing readiness refusal codes.
+            gp100_clock_move::readiness_parts_uploaded(
+                session,
+                transport,
+                TableSetup::None,
+                false,
+            )
+            .map_err(readiness_refusal)?;
+            let gpio = gp100_voltage::gpio_voltage(&gp100rom)
+                .map_err(|_| PlanRefusal::Tables(1))?;
+            let base_clocks =
+                BaseClocks::from_rom(&gp100rom, pstates.get())
+                    .map_err(|_| PlanRefusal::Tables(1))?;
+            let tables = Gp100TableRefs {
+                gpio: &gpio,
+                voltage: voltage.get(),
+                clocks: clocks.get(),
+                pstates: pstates.get(),
+                base_clocks: &base_clocks,
+                thermal: &thermal,
+                vfe: &vfe,
+            };
+            let Some(mut buffer) = HeapBuf::alloc(gp100_pmu_volt_upload::BUFFER_BYTES) else {
+                let error = UploadError::Buffer {
+                    stock: 0,
+                    need: gp100_pmu_volt_upload::BUFFER_BYTES,
+                    got: 0,
+                };
+                host.note(NOTE_GP100_PLAN_UPLOAD, error.note());
+                return Err(PlanRefusal::Upload(error.code()));
+            };
+            match gp100_pmu_volt_upload::upload_volt_tables(
+                session,
+                transport,
+                host,
+                rom,
+                &tables,
+                buffer.as_mut_slice(),
+            ) {
+                Ok(()) => {
+                    uploaded = true;
+                    host.note(NOTE_GP100_PLAN_UPLOAD, 0);
+                }
+                Err(error) => {
+                    host.note(NOTE_GP100_PLAN_UPLOAD, error.note());
+                    return Err(PlanRefusal::Upload(error.code()));
+                }
+            }
+        }
+        gp100_clock_move::readiness_parts_uploaded(
+            session,
+            transport,
+            TableSetup::Required,
+            uploaded,
+        )
+        .map_err(readiness_refusal)?;
         // SAFETY: all-zero is a valid `Rungs` (integer arrays only).
         let mut rungs = unsafe { Heap::<Rungs>::zeroed() }.ok_or(PlanRefusal::Memory)?;
         let count = fill_rungs(&clock_plan, &mut rungs.get().slots);

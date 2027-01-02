@@ -458,9 +458,15 @@ Existing entries keep their original numbers.
   receive requests once a second and clears live power on stop or teardown. With
   `gp100_plan` on (`2` auto, the default, on an exact `10de:15f8` only; `1` force keeps the historical
   `15f8` check; `0` off) it holds the application clock plan over the guarded move path (it asks for
-  `TableSetup::Required` and is refused before any VOLT/CLK RPC while the P100 board-table encoders
-  are unproven: the signed start has not sent the stock VOLT/CLK group SETs or `VOLT_LOAD` that
-  `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE` depend on, and a clean firmware refusal of a boot snapshot
+  `TableSetup::Required` and by default is refused before any VOLT/CLK RPC: the signed start has
+  not sent the stock VOLT/CLK group SETs or `VOLT_LOAD` that `VOLT_RAIL_GET_VOLTAGE`/`CLK_MEASURE`
+  depend on. The opt-in `gp100_volt_upload=1` experiment uploads the proven PERF `#1..#4` and VOLT
+  `#17..#19` super-surface SETs plus `#20 VOLT_LOAD` through the signed session's guarded write
+  handle (skipping the unproven `#16` PMU GPIO pin table, with no THERM/CLK table SET and no clock
+  or voltage register write); only after that upload succeeds does `TableSetup::Required` readiness
+  proceed to the boot snapshot read, and any upload error refuses plan readiness fail-closed with
+  notes `4c47002e` and `4c470029` high byte `06` (experimental, not production validated). A clean
+  firmware refusal of a boot snapshot
   request leaves the shared transport and board-power poller running; by default the measured boot
   rail voltages and never a rung above the measured boot rung, while with `gp100_plan_rails=1` each
   move proves the card's GPC master program from the live fuse words and derives the validated
@@ -469,8 +475,8 @@ Existing entries keep their original numbers.
   the boot rails; bounded 4.5 s arrival watch per move or restore, not yet hardware-validated), clamps the target to the floor rung while the existing die temperature stays at or over NVIDIA's 82 °C GPU Slowdown Temp with a 5 °C / 30 s release hysteresis (invalid/PRI reads refuse the move and hold the ceiling), and with `gp100_idle_s=1..3600` may drop to rung 0 (405 MHz) after that many quiet seconds and wake on activity through the same checked move, while the signed session, retained transport and parsed VBIOS tables are ready, and clears the plan state on runtime deactivation; with `gp100_pwr_cap=1` it accepts `0x2080e61e` only with a fresh board-power reading; otherwise the `NOT_SUPPORTED` refusals of SD-155/SD-158 stand. With `gp100_pmu_survey=1` it also sends
   one read-only `VOLT_RAIL_GET_VOLTAGE` request for each rail and one `CLK_MEASURE` request for each of the four report
   clock domains once at runtime start, through the same post-start allowlist (no SET, no `VOLT_LOAD` or `CLK_LOAD`, no
-  clock, voltage or table write), only after the board-table readiness check (`TableSetup::Required`) passes: until the
-  P100 VOLT/THERM/CLK board-table encoders exist the survey is refused before any request, a clean firmware refusal
+  clock, voltage or table write), only after the board-table readiness check (`TableSetup::Required`) passes: without a
+  guarded board-table upload the survey is refused before any request, a clean firmware refusal
   stops only the survey and leaves the shared transport and board-power poller running, while a transport, framing,
   timeout or voltage failure stops it at once and fails the session closed as for the I2C path.
   The start is refused when a retired page is where the region goes, when the list of retired pages

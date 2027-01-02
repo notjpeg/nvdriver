@@ -22,6 +22,7 @@ unsafe extern "C" {
     safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_gp100_pmu_i2c_set(on: bool);
     safe fn fixture_gp100_pmu_survey_set(on: bool);
+    safe fn fixture_gp100_volt_upload_set(on: bool);
     safe fn fixture_gp100_plan_set(mode: u32);
     safe fn fixture_gp100_plan_rails_set(on: bool);
     safe fn fixture_gp100_pwr_cap_set(on: bool);
@@ -485,6 +486,14 @@ fn the_pmu_survey_option_is_read_from_the_module_parameter() {
     fixture_gp100_pmu_survey_set(true);
     let _restore = Restore(|| fixture_gp100_pmu_survey_set(false));
     assert!(pmu_survey_enabled());
+}
+
+#[test]
+fn the_volt_upload_option_is_read_from_the_module_parameter() {
+    assert!(!volt_upload_enabled());
+    fixture_gp100_volt_upload_set(true);
+    let _restore = Restore(|| fixture_gp100_volt_upload_set(false));
+    assert!(volt_upload_enabled());
 }
 
 #[test]

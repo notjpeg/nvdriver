@@ -200,6 +200,79 @@ impl<'a> Gp100Tables<'a> {
     }
 }
 
+/// Read-only view of the parsed GP100 tables. The large `ClockTables`,
+/// `Pstates` and `VoltageTables` may be owned on the heap by the kernel and
+/// borrowed here, so the table consumer need not hold them on the stack.
+pub struct Gp100TableRefs<'a, 'r> {
+    pub gpio: &'a super::gp100_voltage::GpioVoltage,
+    pub voltage: &'a super::gp100_voltage::VoltageTables,
+    pub clocks: &'a super::gp100_clock_tables::ClockTables,
+    pub pstates: &'a super::gp100_perf_tables::Pstates,
+    pub base_clocks: &'a super::gp100_perf_tables::BaseClocks<'r>,
+    pub thermal: &'a super::gp100_perf_tables::Thermal<'r>,
+    pub vfe: &'a super::gp100_perf_tables::Vfe<'r>,
+}
+
+/// Shared read access to the parsed GP100 tables, implemented by the owned
+/// [`Gp100Tables`] and the borrowed [`Gp100TableRefs`].
+pub trait Gp100TableSource<'r> {
+    fn gpio(&self) -> &super::gp100_voltage::GpioVoltage;
+    fn voltage(&self) -> &super::gp100_voltage::VoltageTables;
+    fn clocks(&self) -> &super::gp100_clock_tables::ClockTables;
+    fn pstates(&self) -> &super::gp100_perf_tables::Pstates;
+    fn base_clocks(&self) -> &super::gp100_perf_tables::BaseClocks<'r>;
+    fn thermal(&self) -> &super::gp100_perf_tables::Thermal<'r>;
+    fn vfe(&self) -> &super::gp100_perf_tables::Vfe<'r>;
+}
+
+impl<'r> Gp100TableSource<'r> for Gp100Tables<'r> {
+    fn gpio(&self) -> &super::gp100_voltage::GpioVoltage {
+        &self.gpio
+    }
+    fn voltage(&self) -> &super::gp100_voltage::VoltageTables {
+        &self.voltage
+    }
+    fn clocks(&self) -> &super::gp100_clock_tables::ClockTables {
+        &self.clocks
+    }
+    fn pstates(&self) -> &super::gp100_perf_tables::Pstates {
+        &self.pstates
+    }
+    fn base_clocks(&self) -> &super::gp100_perf_tables::BaseClocks<'r> {
+        &self.base_clocks
+    }
+    fn thermal(&self) -> &super::gp100_perf_tables::Thermal<'r> {
+        &self.thermal
+    }
+    fn vfe(&self) -> &super::gp100_perf_tables::Vfe<'r> {
+        &self.vfe
+    }
+}
+
+impl<'a, 'r> Gp100TableSource<'r> for Gp100TableRefs<'a, 'r> {
+    fn gpio(&self) -> &super::gp100_voltage::GpioVoltage {
+        self.gpio
+    }
+    fn voltage(&self) -> &super::gp100_voltage::VoltageTables {
+        self.voltage
+    }
+    fn clocks(&self) -> &super::gp100_clock_tables::ClockTables {
+        self.clocks
+    }
+    fn pstates(&self) -> &super::gp100_perf_tables::Pstates {
+        self.pstates
+    }
+    fn base_clocks(&self) -> &super::gp100_perf_tables::BaseClocks<'r> {
+        self.base_clocks
+    }
+    fn thermal(&self) -> &super::gp100_perf_tables::Thermal<'r> {
+        self.thermal
+    }
+    fn vfe(&self) -> &super::gp100_perf_tables::Vfe<'r> {
+        self.vfe
+    }
+}
+
 /// Split `count` records of `stride` bytes after a `header`-byte header.
 pub(super) fn records(
     table: Table,
