@@ -1065,7 +1065,10 @@ mod tests {
         );
         let total = reading.total_mw.unwrap();
         assert!(total.abs_diff(34_025) <= 2, "{total}");
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(
+            io.seen_regs,
+            std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]
+        );
         assert_eq!(io.requests.len(), 7);
         // flags = 0x0f | (1 << 5) | 0x100 | 0x600 (100 kHz) | (2 << 12) = 0x272f
         for (&reg, request) in io.seen_regs.iter().zip(io.requests.iter()) {
@@ -1095,7 +1098,10 @@ mod tests {
         io.custom_reply = Some(p100_bad_bus_reply);
         let reading = p100_read_board_power(&mut io, &mut transport, &layout, 100).unwrap();
         assert_eq!(reading.total_mw, None);
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(
+            io.seen_regs,
+            std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]
+        );
     }
 
     #[test]
@@ -1112,7 +1118,10 @@ mod tests {
         let total = reading.total_mw.unwrap();
         assert!(total.abs_diff(60_654) <= 2, "{total}");
         assert_eq!(io.requests.len(), 7);
-        assert_eq!(io.seen_regs, std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]);
+        assert_eq!(
+            io.seen_regs,
+            std::vec![0xfe, 0xff, 0x00, 0x01, 0x02, 0x05, 0x06]
+        );
         for request in &io.requests {
             assert_eq!(u16::from_le_bytes([request[0x10], request[0x11]]), 0x82);
         }
@@ -1241,7 +1250,10 @@ mod tests {
         };
         let mw = board.total_mw.expect("believable reading");
         assert!(mw.abs_diff(34_025) <= 2, "{mw}");
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 0, 0));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 0, 0)
+        );
         assert_eq!(poller.last_mw(), Some(mw));
         assert_eq!(poller.last_error(), None);
         assert_eq!(poller.stop_reason(), None);
@@ -1253,7 +1265,10 @@ mod tests {
         );
         assert_eq!(poller.last_error(), Some(I2cError::NoAck));
         assert_eq!(poller.last_mw(), Some(mw));
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 1, 1)
+        );
         assert_eq!(poller.stop_reason(), None);
 
         io.fw_error = None;
@@ -1262,7 +1277,10 @@ mod tests {
             P100Poll::Reading(board)
         );
         assert_eq!(poller.last_error(), None);
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (2, 1, 0));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (2, 1, 0)
+        );
     }
 
     #[test]
@@ -1289,7 +1307,10 @@ mod tests {
             P100Poll::Stopped(P100_STOP_NO_ACK)
         );
         assert_eq!(poller.stop_reason(), Some(P100_STOP_NO_ACK));
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 3, 3));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 3, 3)
+        );
         assert_eq!(poller.last_mw(), None);
         let requests = io.requests.len();
         assert_eq!(
@@ -1321,7 +1342,10 @@ mod tests {
             );
             assert_eq!(poller.last_error(), Some(error));
             assert_eq!(poller.last_mw(), None);
-            assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
+            assert_eq!(
+                (poller.good(), poller.failed(), poller.consecutive()),
+                (1, 1, 1)
+            );
             assert_eq!(poller.stop_reason(), Some(stop));
             let requests = io.requests.len();
             assert_eq!(
@@ -1393,7 +1417,10 @@ mod tests {
             poller.poll(&mut io, &mut transport, &layout, 100),
             P100Poll::Stopped(P100_STOP_IMPLAUSIBLE)
         );
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (0, 3, 3));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (0, 3, 3)
+        );
         assert_eq!(poller.last_mw(), None);
         assert_eq!(io.requests.len(), 12);
     }
@@ -1444,12 +1471,18 @@ mod tests {
         );
         assert_eq!(poller.last_mw(), None);
         assert_eq!(poller.stop_reason(), Some(P100_STOP_IMPLAUSIBLE));
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 1, 1)
+        );
 
         // A second stop keeps the first reason and does not count another failure.
         assert_eq!(poller.stop(P100_STOP_BUS_ERROR), P100Poll::AlreadyStopped);
         assert_eq!(poller.stop_reason(), Some(P100_STOP_IMPLAUSIBLE));
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 1, 1)
+        );
         let requests = io.requests.len();
         assert_eq!(
             poller.poll(&mut io, &mut transport, &layout, 100),
@@ -1472,7 +1505,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(poller.last_mw(), board.total_mw);
-        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 0, 0));
+        assert_eq!(
+            (poller.good(), poller.failed(), poller.consecutive()),
+            (1, 0, 0)
+        );
 
         // A reader error is classified like the RPC error of the same kind.
         let mut calls = 0u32;

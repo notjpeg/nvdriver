@@ -187,7 +187,10 @@ fn layouts_that_are_not_the_recorded_one_are_refused() {
     });
     assert_eq!(integer_too_large, Refusal::Shunt);
     // The topology offset's upper half is not dropped.
-    assert_eq!(refused(&|i| i.rom[TOPOLOGY + 6 + 12] = 1), Refusal::Topology);
+    assert_eq!(
+        refused(&|i| i.rom[TOPOLOGY + 6 + 12] = 1),
+        Refusal::Topology
+    );
     // A third I2C sensor, or only one.
     assert_eq!(refused(&|i| i.rail(2, 1, 2, [0x100, 0, 0])), Refusal::Rails);
     assert_eq!(refused(&|i| i.rail(1, 2, 1, [0x100, 0, 0])), Refusal::Rails);
