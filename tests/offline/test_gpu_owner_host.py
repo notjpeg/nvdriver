@@ -384,8 +384,13 @@ MOCK_JIFFIES_H = """\
 #define _MOCK_LINUX_JIFFIES_H
 unsigned long mock_jiffies(void);
 #define jiffies (mock_jiffies())
-static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
-static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (unsigned int)j; }
+/* 1 ms per jiffy, except on the thread that runs a jiffies script (HZ=250 there). */
+unsigned int mock_ms_per_jiffy(void);
+static inline unsigned long msecs_to_jiffies(const unsigned int m)
+{
+    return (m + mock_ms_per_jiffy() - 1) / mock_ms_per_jiffy();
+}
+static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (unsigned int)j * mock_ms_per_jiffy(); }
 #ifndef min_t
 #define min_t(type, x, y) ((type)(x) < (type)(y) ? (type)(x) : (type)(y))
 #endif
@@ -820,6 +825,7 @@ static struct {
     pthread_t jiffies_script_thread;
     unsigned int msleep_calls;
     unsigned int msleep_max_ms;
+    unsigned int msleep_total_ms;
 } M;
 
 static void reset_mock(void)
@@ -887,6 +893,12 @@ static void reset_mock(void)
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
+unsigned int mock_ms_per_jiffy(void) {
+    if (M.jiffies_script && pthread_equal(pthread_self(), M.jiffies_script_thread))
+        return 4;
+    return 1;
+}
+
 unsigned long mock_jiffies(void) {
     struct timespec ts;
     if (M.jiffies_script && pthread_equal(pthread_self(), M.jiffies_script_thread)) {
@@ -924,6 +936,7 @@ void mock_abs_deadline(struct timespec *ts, unsigned long ms) {
 void msleep(unsigned int msecs) {
     if (M.jiffies_script && pthread_equal(pthread_self(), M.jiffies_script_thread)) {
         M.msleep_calls++;
+        M.msleep_total_ms += msecs;
         if (msecs > M.msleep_max_ms)
             M.msleep_max_ms = msecs;
         return;
@@ -1599,21 +1612,24 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
             assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 0));
             assert(M.signed_gr_cancel && M.signed_gr_publish_cancel_calls > 0);
             /* While it waits for runtime_lock, a bounded stop sleeps at most
-             * 10 ms per poll and computes that sleep from one clock read: reads
-             * of 99 then 101 against a deadline of 100 must not wrap into a
-             * ~49-day msleep. */
+             * 10 ms per poll and computes that sleep from one clock read in
+             * milliseconds. With 4 ms jiffies the 100 ms deadline is jiffy 25:
+             * at jiffy 2 the 92 ms left are capped to 10, at jiffy 24 the one
+             * jiffy left is 4 ms, and the read of 26 after it must time out, not
+             * wrap into a ~49-day msleep. */
             {
-                static const unsigned long script[] = { 0, 95, 99, 101, 1000 };
+                static const unsigned long script[] = { 0, 2, 24, 26, 1000 };
 
                 M.jiffies_script_thread = pthread_self();
                 M.jiffies_script_len = sizeof(script) / sizeof(script[0]);
                 M.jiffies_script_pos = 0;
                 M.msleep_calls = 0;
                 M.msleep_max_ms = 0;
+                M.msleep_total_ms = 0;
                 M.jiffies_script = script;
                 assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 100));
                 M.jiffies_script = NULL;
-                assert(M.msleep_calls == 2 && M.msleep_max_ms == 5);
+                assert(M.msleep_calls == 2 && M.msleep_max_ms == 10 && M.msleep_total_ms == 14);
                 assert(M.signed_gr_cancel);
             }
             assert(mock_hwmon_state() == MOCK_HWMON_STAGED);
