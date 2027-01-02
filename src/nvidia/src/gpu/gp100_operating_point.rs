@@ -12,6 +12,9 @@
 //!   asked for after the GPC clock was measured at its new value. A rail that has to rise while
 //!   the other one has to fall is refused.
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
+//! - A message the adapter reports as uncertain, because it timed out without cancelling it or
+//!   guaranteeing its order before later messages, also stops the move: no restore is sent, since
+//!   the message could still land after the restore's read-backs.
 //! - [`move_reversible`] wraps the move with a boot snapshot: a validation check and the rail
 //!   direction run before any message, and any failure after the first message is answered with
 //!   one restore to the snapshot. The restore reads the rails and the GPC clock first, so its order
@@ -79,11 +82,29 @@ const STEADY: u32 = 14;
 /// [O] A clock was reached after about two seconds. This gives up after eight.
 const MEASUREMENTS: u32 = 80;
 
+/// What became of a message sent to the PMU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// The PMU answered with status 0.
+    Done,
+    /// The PMU answered with another status, or did not answer and the message was cancelled or
+    /// is guaranteed to be processed before any later message.
+    Failed,
+    /// The PMU did not answer and the adapter cannot guarantee that the message was cancelled or
+    /// will be processed before any later message.
+    Uncertain,
+}
+
 /// What the move needs from the driver.
 pub trait Firmware {
-    /// Sends a message to the PMU and puts the reply in its place. True if the PMU answered with
-    /// status 0.
-    fn call(&mut self, message: &mut [u8]) -> bool;
+    /// Sends a message to the PMU and puts the reply in its place.
+    ///
+    /// [`Call::Done`] and [`Call::Failed`] require that when this returns, the message has either
+    /// completed or been cancelled, or is guaranteed to be processed before any later message: the
+    /// move's ordering and its restore's read-backs rely on it. An adapter that times out without
+    /// that guarantee returns [`Call::Uncertain`] instead, and the move stops without sending a
+    /// restore rather than treat the card's state as settled.
+    fn call(&mut self, message: &mut [u8]) -> Call;
     /// Waits [`MEASURE_GAP_MS`].
     fn wait(&mut self);
 }
@@ -96,6 +117,9 @@ pub enum Error {
     Mixed,
     /// The PMU refused or did not answer this function, or answered it for another domain.
     Reply(u8),
+    /// The PMU did not answer this function and the adapter cannot guarantee that the message is
+    /// cancelled or will be processed before any later message.
+    Uncertain(u8),
     /// This rail does not have the voltage it should have, or the PMU has no value for it.
     ReadBack {
         rail: u8,
@@ -234,11 +258,13 @@ pub struct Outcome {
     pub changed: bool,
     /// The boot snapshot was restored and verified after a failed move. For a boot clock at or
     /// below the open-loop clock, the verified clock is checked for an upper bound and a nonzero
-    /// reading only, not a lower one.
+    /// reading only, not a lower one. False when no restore was attempted because a message was
+    /// reported [`Call::Uncertain`].
     pub restored: bool,
     /// Why the move did not finish.
     pub error: Option<Error>,
-    /// Why the restore did not finish, if it was needed and failed.
+    /// Why the restore did not finish, if it was needed and failed; `None` when no restore was
+    /// needed or none was attempted because a message was reported [`Call::Uncertain`].
     pub restore_error: Option<Error>,
 }
 
@@ -263,7 +289,9 @@ impl Outcome {
 /// anything; the rail direction is checked before any message too. A mixed rail direction sends
 /// nothing. After any failure once the move has started, one restore to `boot` is attempted in the
 /// order that the card's state asks for and verified; if a restore message is refused, no further
-/// message is sent. `message` is only used during the transaction.
+/// message is sent. If a message is reported [`Call::Uncertain`], no restore is sent and the move
+/// ends with [`Error::Uncertain`], because a message that can still take effect later could land
+/// after the restore's read-backs. `message` is only used during the transaction.
 pub fn move_reversible<F: Firmware>(
     firmware: &mut F,
     message: &mut [u8; MESSAGE_BYTES],
@@ -287,6 +315,13 @@ pub fn move_reversible<F: Firmware>(
             changed: true,
             restored: false,
             error: None,
+            restore_error: None,
+        },
+        Err(stopped) if matches!(stopped.error, Error::Uncertain(_)) => Outcome {
+            moved: false,
+            changed: stopped.changed,
+            restored: false,
+            error: Some(stopped.error),
             restore_error: None,
         },
         Err(stopped) => {
@@ -374,10 +409,10 @@ impl<F: Firmware> Run<'_, F> {
 
     fn call(&mut self, bytes: usize) -> Result<(), Error> {
         let function = self.message[2];
-        if self.firmware.call(&mut self.message[..bytes]) {
-            Ok(())
-        } else {
-            Err(Error::Reply(function))
+        match self.firmware.call(&mut self.message[..bytes]) {
+            Call::Done => Ok(()),
+            Call::Failed => Err(Error::Reply(function)),
+            Call::Uncertain => Err(Error::Uncertain(function)),
         }
     }
 
@@ -419,8 +454,10 @@ impl<F: Firmware> Run<'_, F> {
     fn read_rail(&mut self, rail: u8, expected_uv: u32) -> Result<u32, Error> {
         let mut message = build_volt_rail_get_voltage_rpc(rail);
         let function = message[2];
-        if !self.firmware.call(&mut message) {
-            return Err(Error::Reply(function));
+        match self.firmware.call(&mut message) {
+            Call::Done => {}
+            Call::Failed => return Err(Error::Reply(function)),
+            Call::Uncertain => return Err(Error::Uncertain(function)),
         }
         let read_uv = parse_volt_rail_get_voltage_reply(&message);
         if read_uv == 0 {
@@ -584,6 +621,8 @@ mod tests {
         refused: usize,
         /// The first message (counted from 0) that is refused, and every message after it.
         refuse_from: usize,
+        /// The message (counted from 0) that is reported uncertain.
+        uncertain: usize,
         /// A rail that does not change.
         stuck: usize,
         /// The first message (counted from 0) at which `stuck` applies.
@@ -609,6 +648,7 @@ mod tests {
                 sent: Vec::new(),
                 refused: usize::MAX,
                 refuse_from: usize::MAX,
+                uncertain: usize::MAX,
                 stuck: usize::MAX,
                 stuck_from: 0,
                 until_stopped: None,
@@ -653,9 +693,9 @@ mod tests {
     struct Record(u32);
 
     impl Firmware for Record {
-        fn call(&mut self, message: &mut [u8]) -> bool {
+        fn call(&mut self, message: &mut [u8]) -> Call {
             self.0 = checksum(message);
-            true
+            Call::Done
         }
 
         fn wait(&mut self) {}
@@ -720,15 +760,18 @@ mod tests {
     }
 
     impl Firmware for Pmu {
-        fn call(&mut self, message: &mut [u8]) -> bool {
+        fn call(&mut self, message: &mut [u8]) -> Call {
             let kind = (message[1], message[2]);
             let index = self.sent.len();
             self.sent.push((kind, checksum(message)));
             if kind == STOP_CONTROLLERS {
                 self.restore_start = Some((self.gpc2_khz, self.rails_uv));
             }
+            if index == self.uncertain {
+                return Call::Uncertain;
+            }
             if index == self.refused || index >= self.refuse_from {
-                return false;
+                return Call::Failed;
             }
             match kind {
                 STOP_CONTROLLERS => {
@@ -767,7 +810,7 @@ mod tests {
             }
             let needed = needed_uv(self.gpc2_khz.max(self.wanted_khz));
             assert!(self.rails_uv.iter().all(|uv| *uv >= needed));
-            true
+            Call::Done
         }
 
         fn wait(&mut self) {
@@ -1335,6 +1378,43 @@ mod tests {
         assert!(outcome.restored);
         assert_eq!(outcome.restore_error, None);
         assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, LOW_UV));
+    }
+
+    #[test]
+    fn gp100_transaction_uncertain_message_stops_without_restore() {
+        let boot = point(810_000, LOW_UV);
+        let target = point(1_037_000, [681_250; 2]);
+
+        // An uncertain forward set message: no restore is sent.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.uncertain = 4;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Uncertain(SET_VOLTAGE.1)));
+        assert!(!outcome.moved && outcome.changed && !outcome.restored);
+        assert_eq!(outcome.restore_error, None);
+        assert_eq!(pmu.sent.len(), 5);
+
+        // An uncertain forward rail read: no restore is sent either.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.uncertain = 2;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Uncertain(READ_RAIL.1)));
+        assert!(!outcome.moved && !outcome.changed && !outcome.restored);
+        assert_eq!(outcome.restore_error, None);
+        assert_eq!(pmu.sent.len(), 3);
+
+        // An uncertain restore message stops the restore without more RPC.
+        let mut pmu = Pmu::at(810_000, LOW_UV);
+        pmu.refused = 4;
+        pmu.uncertain = 5;
+        let outcome = pmu.go_reversible(&boot, &target, |_| Ok(()));
+        assert_eq!(outcome.error, Some(Error::Reply(SET_VOLTAGE.1)));
+        assert!(!outcome.moved && outcome.changed && !outcome.restored);
+        assert_eq!(
+            outcome.restore_error,
+            Some(Error::Uncertain(STOP_CONTROLLERS.1))
+        );
+        assert_eq!(pmu.sent.len(), 6);
     }
 
     #[test]
