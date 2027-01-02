@@ -476,10 +476,7 @@ mod tests {
             );
         }
         assert_eq!(Temperature::from_celsius(MIN_TEMP_C).unwrap().celsius(), 1);
-        assert_eq!(
-            Temperature::from_celsius(MAX_TEMP_C).unwrap().celsius(),
-            125
-        );
+        assert_eq!(Temperature::from_celsius(MAX_TEMP_C).unwrap().celsius(), 125);
         for raw in [
             0,
             u32::MAX,
