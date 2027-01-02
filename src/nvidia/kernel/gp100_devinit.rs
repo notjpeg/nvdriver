@@ -11,7 +11,7 @@ use core::ffi::c_void;
 
 use nv_rs_core::gpu::gp100_cold_devinit_pio::Io;
 use nv_rs_core::gpu::gp100_cold_fb::{self as cold_fb, FbIo};
-use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Outcome, PROM_BYTES};
+use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Latch, Outcome, PROM_BYTES};
 
 use crate::devinit_bringup::HeapBuf;
 use crate::gpu::LockedGpuRegisters;
@@ -68,6 +68,18 @@ impl FbIo for KernelIo<'_> {
     fn note(&mut self, code: u32, value: u32) {
         // SAFETY: `self.pci` is the live `nv_rs_pci` token owned by `self.guard`.
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
+    }
+}
+
+/// True when this module load already tried a cold POST on this card (its latch is set, success
+/// or not), so the PMU may still be running PRE_OS from that attempt. Reads no registers beyond
+/// the probe identity.
+pub(crate) fn attempted_this_load(guard: &LockedGpuRegisters) -> bool {
+    match guard.probe_inputs() {
+        Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device())
+            .attempted()
+            .is_some(),
+        Err(_) => false,
     }
 }
 

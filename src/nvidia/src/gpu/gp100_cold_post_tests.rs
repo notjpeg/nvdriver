@@ -835,13 +835,15 @@ fn cold_post_mode_auto_admits_only_exact_p100_pcie_16gb() {
 
 #[test]
 fn cold_post_mode_acr_pmu_reset_covers_force_and_the_auto_board() {
-    assert!(!ColdPostMode::Off.resets_pmu_before_acr(0x15f8));
-    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f8));
-    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f7));
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(0x15f8));
+    assert!(!ColdPostMode::Off.resets_pmu_before_acr(0x15f8, true));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f8, false));
+    assert!(ColdPostMode::Force.resets_pmu_before_acr(0x15f7, false));
+    // Auto resets only after this load tried a cold POST on the 15f8 board.
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(0x15f8, false));
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(0x15f8, true));
     for device in [0x15f7u16, 0x15f9, 0x1b06, 0x1db5, 0] {
         assert!(
-            !ColdPostMode::Auto.resets_pmu_before_acr(device),
+            !ColdPostMode::Auto.resets_pmu_before_acr(device, true),
             "{device:#x}"
         );
     }
@@ -851,8 +853,7 @@ fn cold_post_mode_acr_pmu_reset_covers_force_and_the_auto_board() {
 fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_the_retry() {
     // The first open cold POSTs the card and leaves PRE_OS running on the PMU, then fails
     // before the ACR upload. The next open reads the card as warm and writes nothing, so the
-    // reset cannot be decided by what this open posted: in auto it follows from the board,
-    // which also covers a module reload after the failed open.
+    // reset is decided by the latch: this load tried the card, so auto resets on the retry.
     let mut m = Model::cold();
     let mut latch = FakeLatch::default();
     assert!(matches!(
@@ -862,8 +863,13 @@ fn a_posted_open_that_failed_before_the_acr_upload_still_resets_on_the_retry() {
     m.writes.clear();
     assert_eq!(run(&mut m, &mut latch), Ok(Outcome::Warm));
     assert!(m.writes.is_empty());
-    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID));
-    assert!(!ColdPostMode::Off.resets_pmu_before_acr(P100_DEVICE_ID));
+    assert!(latch.attempted().is_some());
+    let tried = latch.attempted().is_some();
+    assert!(ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID, tried));
+    assert!(!ColdPostMode::Off.resets_pmu_before_acr(P100_DEVICE_ID, tried));
+    // A card this load never tried (no latch entry) is not reset in auto.
+    let untried = FakeLatch::default().attempted().is_some();
+    assert!(!ColdPostMode::Auto.resets_pmu_before_acr(P100_DEVICE_ID, untried));
 }
 
 #[test]

@@ -218,9 +218,10 @@ class Gp100ColdPostParamTests(unittest.TestCase):
         # Cold-post gate: Auto admits 15f8 only (via admits), Force any GP100, Off never.
         self.assertIn("gp100_cold_post_mode.admits(lease.device()?)", adapter)
         self.assertIn("if let Err(error) = crate::gp100_devinit::post_if_cold(&mut guard) {", adapter)
-        # ACR reset gate delegated to the pure mode: which board this is, not what this
-        # open posted, so a retry open or a reload after a failed open still resets.
-        self.assertIn("cold_post.resets_pmu_before_acr(pci_device)", adapter)
+        # ACR reset gate delegated to the pure mode, fed by the device latch: this module load
+        # tried a cold POST on the card (a failed open's retry included).
+        self.assertIn("cold_post.resets_pmu_before_acr(pci_device, cold_post_attempted)", adapter)
+        self.assertIn("crate::gp100_devinit::attempted_this_load(&guard)", adapter)
         self.assertNotIn("posted_this_load", adapter)
         # VRAM hint: admitted boards suppress the hint (already tried), others name it.
         self.assertIn("gp100_cold_post_mode.admits(pci_device)", adapter)
