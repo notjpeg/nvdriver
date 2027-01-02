@@ -15,7 +15,8 @@
 //! - BIT `P` v2 +0x28 → power sensor table v2.0: entry byte 0 type (1 = I2C device), byte 1 the
 //!   external device, then per INA3221 input a u16 shunt at +5, +7, +9. nouveau reads one byte per
 //!   input there; the u16 is the shunt in mΩ, 8.8 fixed point when entry byte 2 bit 0 is set
-//!   (0x0200 = 2.0 mΩ), else whole mΩ, normalized to 8.8. On the P100 the currents NVIDIA's driver reported for these inputs on our cards are whole multiples of
+//!   (0x0200 = 2.0 mΩ), else whole mΩ, normalized to 8.8. On the P100 the currents NVIDIA's
+//!   driver reported for these inputs on our cards are whole multiples of
 //!   40 µV / 2.0 mΩ = 20 mA (sensor 0) and 40 µV / 1.0 mΩ = 40 mA (sensor 1) (report 35 §1).
 //! - BIT `P` v2 +0x3c → power topology table v2.0 (NVIDIA's channels; `nvidia-smi -q` reads channel
 //!   0 as the board's power draw). Type-1 entries name a sensor table entry (byte 14) and input

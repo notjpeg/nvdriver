@@ -1241,10 +1241,7 @@ mod tests {
         };
         let mw = board.total_mw.expect("believable reading");
         assert!(mw.abs_diff(34_025) <= 2, "{mw}");
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 0, 0)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 0, 0));
         assert_eq!(poller.last_mw(), Some(mw));
         assert_eq!(poller.last_error(), None);
         assert_eq!(poller.stop_reason(), None);
@@ -1256,10 +1253,7 @@ mod tests {
         );
         assert_eq!(poller.last_error(), Some(I2cError::NoAck));
         assert_eq!(poller.last_mw(), Some(mw));
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 1, 1)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
         assert_eq!(poller.stop_reason(), None);
 
         io.fw_error = None;
@@ -1268,10 +1262,7 @@ mod tests {
             P100Poll::Reading(board)
         );
         assert_eq!(poller.last_error(), None);
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (2, 1, 0)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (2, 1, 0));
     }
 
     #[test]
@@ -1298,10 +1289,7 @@ mod tests {
             P100Poll::Stopped(P100_STOP_NO_ACK)
         );
         assert_eq!(poller.stop_reason(), Some(P100_STOP_NO_ACK));
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 3, 3)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 3, 3));
         assert_eq!(poller.last_mw(), None);
         let requests = io.requests.len();
         assert_eq!(
@@ -1333,10 +1321,7 @@ mod tests {
             );
             assert_eq!(poller.last_error(), Some(error));
             assert_eq!(poller.last_mw(), None);
-            assert_eq!(
-                (poller.good(), poller.failed(), poller.consecutive()),
-                (1, 1, 1)
-            );
+            assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
             assert_eq!(poller.stop_reason(), Some(stop));
             let requests = io.requests.len();
             assert_eq!(
@@ -1408,10 +1393,7 @@ mod tests {
             poller.poll(&mut io, &mut transport, &layout, 100),
             P100Poll::Stopped(P100_STOP_IMPLAUSIBLE)
         );
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (0, 3, 3)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (0, 3, 3));
         assert_eq!(poller.last_mw(), None);
         assert_eq!(io.requests.len(), 12);
     }
@@ -1462,18 +1444,12 @@ mod tests {
         );
         assert_eq!(poller.last_mw(), None);
         assert_eq!(poller.stop_reason(), Some(P100_STOP_IMPLAUSIBLE));
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 1, 1)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
 
         // A second stop keeps the first reason and does not count another failure.
         assert_eq!(poller.stop(P100_STOP_BUS_ERROR), P100Poll::AlreadyStopped);
         assert_eq!(poller.stop_reason(), Some(P100_STOP_IMPLAUSIBLE));
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 1, 1)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 1, 1));
         let requests = io.requests.len();
         assert_eq!(
             poller.poll(&mut io, &mut transport, &layout, 100),
@@ -1496,10 +1472,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(poller.last_mw(), board.total_mw);
-        assert_eq!(
-            (poller.good(), poller.failed(), poller.consecutive()),
-            (1, 0, 0)
-        );
+        assert_eq!((poller.good(), poller.failed(), poller.consecutive()), (1, 0, 0));
 
         // A reader error is classified like the RPC error of the same kind.
         let mut calls = 0u32;
