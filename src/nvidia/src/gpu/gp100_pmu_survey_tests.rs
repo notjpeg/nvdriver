@@ -222,6 +222,7 @@ fn survey_maps_failures_and_sends_nothing_after_them() {
 #[test]
 fn survey_error_codes_name_the_failure_and_slot() {
     assert_eq!(SurveyError::NotReady.code(), 0x0100);
+    assert_eq!(SurveyError::TableEncoders.code(), 0x0800);
     assert_eq!(SurveyError::Timeout(Request::Rail(0)).code(), 0x0200);
     assert_eq!(SurveyError::Timeout(Request::Clock(1)).code(), 0x0203);
     assert_eq!(

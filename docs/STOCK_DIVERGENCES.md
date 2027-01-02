@@ -469,7 +469,10 @@ Existing entries keep their original numbers.
   the boot rails; bounded 4.5 s arrival watch per move or restore, not yet hardware-validated), clamps the target to the floor rung while the existing die temperature stays at or over NVIDIA's 82 °C GPU Slowdown Temp with a 5 °C / 30 s release hysteresis (invalid/PRI reads refuse the move and hold the ceiling), and with `gp100_idle_s=1..3600` may drop to rung 0 (405 MHz) after that many quiet seconds and wake on activity through the same checked move, while the signed session, retained transport and parsed VBIOS tables are ready, and clears the plan state on runtime deactivation; with `gp100_pwr_cap=1` it accepts `0x2080e61e` only with a fresh board-power reading; otherwise the `NOT_SUPPORTED` refusals of SD-155/SD-158 stand. With `gp100_pmu_survey=1` it also sends
   one read-only `VOLT_RAIL_GET_VOLTAGE` request for each rail and one `CLK_MEASURE` request for each of the four report
   clock domains once at runtime start, through the same post-start allowlist (no SET, no `VOLT_LOAD` or `CLK_LOAD`, no
-  clock, voltage or table write); a failure stops the survey at once and fails the session closed as for the I2C path.
+  clock, voltage or table write), only after the board-table readiness check (`TableSetup::Required`) passes: until the
+  P100 VOLT/THERM/CLK board-table encoders exist the survey is refused before any request, a clean firmware refusal
+  stops only the survey and leaves the shared transport and board-power poller running, while a transport, framing,
+  timeout or voltage failure stops it at once and fails the session closed as for the I2C path.
   The start is refused when a retired page is where the region goes, when the list of retired pages
   does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
   Once the machine goes down (reboot, power off, kexec), any nonzero `gp100_signed_gr` (1 force or 2 auto) makes

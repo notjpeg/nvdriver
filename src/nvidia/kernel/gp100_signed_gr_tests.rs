@@ -673,6 +673,8 @@ fn a_pmu_survey_without_a_started_session_sends_nothing_and_keeps_the_transport(
         assert_eq!(gr.survey_pmu(&mut host), Err(SurveyError::NotReady));
         assert!(!gr.pmu.as_ref().session.pmu_runs());
         assert!(!gr.pmu.as_ref().session.distrusted());
+        assert!(!gr.pmu.as_ref().session.unreadable());
+        assert!(!gr.pmu.as_ref().session.voltage_changed());
         assert!(gr.pmu.as_ref().transport.is_ready());
         gr.shut_down_transport();
         assert!(!gr.pmu.as_ref().transport.is_ready());

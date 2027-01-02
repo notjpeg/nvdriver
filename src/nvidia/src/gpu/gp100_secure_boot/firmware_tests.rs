@@ -942,7 +942,6 @@ fn a_pmu_survey_reads_the_two_rails_and_four_clocks_over_the_post_start_session(
 
 #[test]
 fn a_pmu_survey_failure_stops_at_the_failing_request_and_fails_closed() {
-    let refusal = |firmware| SurveyError::Refused(SurveyRequest::Rail(0), firmware);
     for (wrong, expected) in [
         (
             Wrong::NoReply(3),
@@ -964,8 +963,6 @@ fn a_pmu_survey_failure_stops_at_the_failing_request_and_fails_closed() {
             Wrong::Event(3),
             SurveyError::Transport(SurveyRequest::Rail(0)),
         ),
-        (Wrong::Refuses(3), refusal(NvStatus(0x56))),
-        (Wrong::FwStatus(0x30, 3), refusal(NvStatus(0x14))),
     ] {
         let mut card = Card::with(wrong);
         with_start_keeping(&mut card, |card, session, unload, transport, result| {
@@ -982,6 +979,74 @@ fn a_pmu_survey_failure_stops_at_the_failing_request_and_fails_closed() {
             card.assert_restored();
         });
     }
+}
+
+#[test]
+fn a_pmu_survey_clean_refusal_stops_without_distrusting_the_session() {
+    for (wrong, expected, sent) in [
+        (
+            Wrong::Refuses(3),
+            SurveyError::Refused(SurveyRequest::Rail(0), NvStatus(0x56)),
+            4,
+        ),
+        (
+            Wrong::FwStatus(0x30, 3),
+            SurveyError::Refused(SurveyRequest::Rail(0), NvStatus(0x14)),
+            4,
+        ),
+        (
+            Wrong::Refuses(5),
+            SurveyError::Refused(SurveyRequest::Clock(0), NvStatus(0x56)),
+            6,
+        ),
+        (
+            Wrong::FwStatus(0x30, 8),
+            SurveyError::Refused(SurveyRequest::Clock(3), NvStatus(0x14)),
+            9,
+        ),
+    ] {
+        let mut card = Card::with(wrong);
+        with_start_keeping(&mut card, |card, session, unload, transport, result| {
+            assert!(result.is_ok(), "{wrong:?}");
+            let survey = {
+                let mut post = session.post_start(transport).unwrap();
+                gp100_pmu_survey::survey_post_start(&mut post, card)
+            };
+            assert_eq!(survey, Err(expected), "{wrong:?}");
+            assert_eq!(card.requests.len(), sent, "{wrong:?}");
+            assert!(transport.is_ready(), "{wrong:?}");
+            assert!(
+                !session.distrusted()
+                    && !session.unreadable()
+                    && !session.voltage_changed()
+                    && session.pmu_runs(),
+                "{wrong:?}"
+            );
+            assert!(session.post_start(transport).is_ok(), "{wrong:?}");
+            transport.shut_down();
+            assert_eq!(stop(card, session, Some(unload)), Ok(()), "{wrong:?}");
+            card.assert_restored();
+        });
+    }
+}
+
+#[test]
+fn a_pmu_survey_session_refuses_for_board_tables_without_sending_a_request() {
+    let mut card = Card::new();
+    with_start_keeping(&mut card, |card, session, unload, transport, result| {
+        assert!(result.is_ok());
+        let before = card.requests.len();
+        let survey = gp100_pmu_survey::survey_session(session, transport, card);
+        assert_eq!(survey, Err(SurveyError::TableEncoders));
+        assert_eq!(card.requests.len(), before);
+        assert!(transport.is_ready());
+        assert!(session.pmu_runs());
+        assert!(!session.distrusted() && !session.unreadable() && !session.voltage_changed());
+        assert!(session.post_start(transport).is_ok());
+        transport.shut_down();
+        assert_eq!(stop(card, session, Some(unload)), Ok(()));
+        card.assert_restored();
+    });
 }
 
 #[test]

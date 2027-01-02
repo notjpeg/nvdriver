@@ -5391,8 +5391,10 @@ fn p100_board_power(
 }
 
 /// Runs the one-shot read-only P100 PMU survey when `gp100_pmu_survey` is on and a signed session
-/// is running. Parameter off, no running session, or registers that cannot be locked send
-/// nothing; a failure is recorded and logged without failing the open.
+/// is running. Parameter off, no running session, unready transport or required board-table setup
+/// (`TableSetup::Required`, refused before any request while the P100 VOLT/THERM/CLK board-table
+/// encoders are unproven), or registers that cannot be locked send nothing; a failure is recorded
+/// and logged without failing the open.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn start_gp100_pmu_survey(
