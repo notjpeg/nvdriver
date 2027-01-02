@@ -250,10 +250,10 @@ pub const fn i2c_error_code(error: I2cError) -> u32 {
 /// Stateful P100 board power reader over an active LS PMU `RM_PMU_UNIT_I2C` session.
 ///
 /// One call reads the primary sensor's two IDs, its configuration and the four board-input
-/// registers (seven RPCs). A
-/// NACK, a wrong identity or an implausible reading is retried up to [`P100_MAX_SENSOR_FAILURES`]
-/// times in a row; a timeout, a firmware bus error or a failed transport stops polling at once, so
-/// an unsupported I2C unit or a wedged PMU never keeps a slow request in the once-a-second wake.
+/// registers (seven RPCs). A NACK, a wrong identity or an implausible reading is retried up to
+/// [`P100_MAX_SENSOR_FAILURES`] times in a row; a timeout, a firmware bus error or a failed
+/// transport stops polling at once, so an unsupported I2C unit or a wedged PMU never keeps a slow
+/// request in the once-a-second wake.
 /// `last_mw` is kept only across sensor-level retries and cleared when polling stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct P100PowerPoller {
